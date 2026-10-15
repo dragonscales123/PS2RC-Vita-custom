@@ -49,6 +49,10 @@ extern uint32_t hle_ram_end;              /* end of the guest RAM actually prese
                                              HLE_PACK_RAM_END_PSP on the PSP (and with the host's --psp-layout) */
 #define HLE_KERNEL_BASE   0x00080000u     /* 0x80000-0xFFFFF: HLE kernel area (the real EE kernel lives below 0x100000;
                                              the game never touches it) */
+#define HLE_KSYSCALL_TABLE 0x00070000u    /* model of the EE kernel's syscall table (256 words, in the real kernel's
+                                             RAM): SetSyscall writes it, so a game that finds the table with
+                                             FindAddress(0x80000000, 0x80080000, its handler) and reads it with Copy
+                                             sees what it would on the console */
 #define HLE_INTR_STACK_TOP 0x000F0000u    /* interrupt-context guest stack (64 KB below) */
 #define HLE_FAKE_SERVER   0x000F8000u     /* fake SIF RPC server records (one 64-byte record per bound client) */
 #define HLE_SPR_SIZE      0x4000u

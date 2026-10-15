@@ -11,6 +11,12 @@ static uint32_t main_stack_base, main_stack_size, heap_end;
 static uint32_t gs_imr = 0x7F00;
 static uint32_t sif_reg[32];
 static uint32_t custom_syscall[256];
+
+/* KSEG0/KSEG1 (0x80000000-0xBFFFFFFF) -> physical: how the kernel's own addresses reach RAM */
+static uint32_t kseg_phys(uint32_t a)
+{
+    return (a >= 0x80000000u && a < 0xC0000000u) ? (a & 0x1FFFFFFFu) : a;
+}
 static uint32_t vsync_flag1, vsync_flag2;
 
 static const char *names[256] = {
@@ -309,13 +315,24 @@ static void sys_entry(R5900Ctx *c)
     case 86: case 130:
         r = 0;
         break;
-    case 90:                                                 /* Copy(dst, src, n) (kernel memcpy) */
-        if (a0 < hle_ram_end && a1 < hle_ram_end && a2 <= hle_ram_end - a0 && a2 <= hle_ram_end - a1)
-            memmove(hle_ram + a0, hle_ram + a1, a2);
+    case 90: {                                               /* Copy(dst, src, n) (kernel memcpy) */
+        uint32_t d = kseg_phys(a0), s = kseg_phys(a1);
+        if (d < hle_ram_end && s < hle_ram_end && a2 <= hle_ram_end - d && a2 <= hle_ram_end - s)
+            memmove(hle_ram + d, hle_ram + s, a2);
         else LOG("Copy(%08x, %08x, %x) outside RAM ignored\n", a0, a1, a2);
         r = 0;
         break;
-    case 91: case 131:
+    }
+    case 131: {                                              /* FindAddress(start, end, value): first word == value */
+        uint32_t s = kseg_phys(a0 & ~3u), e = kseg_phys(a1);
+        r = 0;
+        if (e > hle_ram_end) e = hle_ram_end;
+        for (uint32_t p = s; p + 4 <= e; p += 4)
+            if (gw(p) == a2) { r = (int32_t)((a0 & ~3u) + (p - s)); break; }
+        VLOG("FindAddress(%08x, %08x, %08x) -> %08x\n", a0, a1, a2, (uint32_t)r);
+        break;
+    }
+    case 91:
         r = 0;
         break;
     case 100: case -104:
@@ -344,6 +361,7 @@ static void sys_entry(R5900Ctx *c)
     case 116:
         LOG("SetSyscall(%u, %08x)\n", a0, a1);
         custom_syscall[a0 & 255] = a1;
+        sw_(HLE_KSYSCALL_TABLE + (a0 & 255) * 4, a1);
         r = 0;
         break;
     case 117:
