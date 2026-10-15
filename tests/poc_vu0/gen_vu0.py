@@ -204,6 +204,18 @@ t("clipw", "fl", loads(1, 4) + ["lw $8,64($4)", "andi $8,$8,0xfff", W("ctc2", 8,
     W("vclipw.xyz", 1, 2), W("cfc2", 9, 18), "sd $9,0($5)", W("vclipw.xyz", 3, 4), W("vclipw.xyz", 2, 1),
     W("cfc2", 9, 18), "sd $9,8($5)", W("vclipw.xyz", 4, 3), W("vclipw.xyz", 1, 1), W("vclipw.xyz", 2, 2),
     W("vclipw.xyz", 3, 3), W("cfc2", 9, 18), "sd $9,16($5)"])
+t("clipw_xz", "fl", loads(1, 4) + ["lw $8,64($4)", "andi $8,$8,0xfff", W("ctc2", 8, 18),   # compiled code has .xz
+    W("vclipw.xz", 1, 2), W("vclipw.xyz", 3, 4), W("vclipw.y", 2, 1), W("cfc2", 9, 18), "sd $9,0($5)"])
+# VU0 data memory in macro mode (0x11004000 from the EE): VI1 in 2..63, VI2 in 128..191 (outside VU1's window)
+t("vumem", "raw", ["lw $8,64($4)", "andi $8,$8,0x3f", "ori $8,$8,0x2", W("ctc2", 8, 1),
+    "lw $8,68($4)", "andi $8,$8,0x3f", "addiu $8,$8,0x80", W("ctc2", 8, 2)] + loads(1, 4) + [lqc2(6, 96),
+    W("vsqi.xyzw", 1, 1), W("vsqi.xyzw", 2, 1), W("vsqd.xyzw", 3, 2), W("vsqd.yw", 4, 1),
+    W("vlqi.xyzw", 5, 2), W("vlqd.xz", 6, 1), W("viswr.y", 1, 2), W("vilwr.y", 3, 2)] + stores([5, 6]) + [
+    W("cfc2", 9, 1), "sd $9,32($5)", W("cfc2", 9, 2), "sd $9,40($5)", W("cfc2", 9, 3), "sd $9,48($5)",
+    "lui $10,0x1100", "ori $10,$10,0x4000",
+    W("cfc2", 9, 1), "sll $9,$9,4", "addu $9,$9,$10", "lq $11,0($9)", "sq $11,64($5)",
+    W("cfc2", 9, 2), "sll $9,$9,4", "addu $9,$9,$10", "lq $11,0($9)", "sq $11,80($5)",
+    W("cfc2", 9, 2), "addiu $9,$9,-1", "sll $9,$9,4", "addu $9,$9,$10", "lq $11,0($9)", "sq $11,96($5)"], ref="rec")   # PCSX2 interpreter: VILWR leaves 32 bits in the VI register (16 on the VU)
 t("mfir_mtir", "raw", ["lw $8,0($4)", W("ctc2", 8, 1), "lw $8,4($4)", W("ctc2", 8, 2), lqc2(3, 16), lqc2(4, 32),
     W("vmfir.xyzw", 3, 1), W("vmfir.yz", 4, 2), W("vmfir.x", 5, 0), sqc2(3, 0), sqc2(4, 16),
     W("vmtir", 5, 3, "y"), W("vmtir", 6, 4, "w"), W("cfc2", 9, 5), "sd $9,32($5)", W("cfc2", 9, 6), "sd $9,40($5)"])

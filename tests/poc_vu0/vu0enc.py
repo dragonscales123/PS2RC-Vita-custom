@@ -7,7 +7,7 @@ word against the objdump-validated decoder.
     asm("vmaddaz.xyz", "ACC", 4, 1)      -> word of vmaddaz.xyz $ACCxyz,$vf4xyz,$vf1z
 Operand conventions (registers as ints): FMAC  fd|"ACC", fs, ft ; vmove/vmr32/vabs  ft, fs ; vrget/vrnext  ft ;
 vrinit/vrxor  fs, field ; vcallms  byte address ; qmfc2/qmtc2/cfc2/ctc2 (".i" suffix = interlock)  rt, reg ;
-lqc2/sqc2  ft, offset, base.
+lqc2/sqc2  ft, offset, base ; vlqi/vlqd  ft, is ; vsqi/vsqd  fs, it ; vilwr/viswr  it, is.
 """
 COP2 = 0x12
 FIELDS = "xyzw"
@@ -34,7 +34,8 @@ SP2.update({"vmulaq": 0x1C, "vabs": 0x1D, "vmulai": 0x1E, "vaddaq": 0x20, "vmadd
             "vmr32": 0x31, "vwaitq": 0x3B, "vrnext": 0x40, "vrget": 0x41, "vrinit": 0x42, "vrxor": 0x43,
             "vitof0": 0x10, "vitof4": 0x11, "vitof12": 0x12, "vitof15": 0x13, "vftoi0": 0x14, "vftoi4": 0x15,
             "vftoi12": 0x16, "vftoi15": 0x17, "vclipw": 0x1F, "vopmula": 0x2E, "vdiv": 0x38, "vsqrt": 0x39,
-            "vrsqrt": 0x3A, "vmtir": 0x3C, "vmfir": 0x3D})
+            "vrsqrt": 0x3A, "vmtir": 0x3C, "vmfir": 0x3D, "vlqi": 0x34, "vsqi": 0x35, "vlqd": 0x36, "vsqd": 0x37,
+            "vilwr": 0x3E, "viswr": 0x3F})
 
 
 def _dest(comps):
@@ -78,9 +79,18 @@ def asm(mnem, *ops):
         ft, ftf = ops[0], ops[1]
         fsf = FIELDS.index(ops[2]) if len(ops) > 2 else 0
         return _special2(SP2[name], fsf | FIELDS.index(ftf) << 2, ft, 0)
-    if name == "vclipw":                             # fs.xyz, ft.w
+    if name == "vclipw":                             # fs.xyz, ft.w (dest as written; normally .xyz)
         fs, ft = ops
-        return _special2(SP2[name], 0xE, ft, fs)
+        return _special2(SP2[name], _dest(comps) if comps else 0xE, ft, fs)
+    if name in ("vlqi", "vlqd"):                     # ft.dest, (is++) / (--is)
+        ft, vi = ops
+        return _special2(SP2[name], _dest(comps), ft, vi)
+    if name in ("vsqi", "vsqd"):                     # fs.dest, (it++) / (--it)
+        fs, vi = ops
+        return _special2(SP2[name], _dest(comps), vi, fs)
+    if name in ("vilwr", "viswr"):                   # it.dest (one field), (is)
+        it, vi = ops
+        return _special2(SP2[name], _dest(comps), it, vi)
     if name == "vmfir":                              # ft.dest, is
         ft, vi = ops
         return _special2(SP2[name], _dest(comps), ft, vi)

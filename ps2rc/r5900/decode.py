@@ -511,7 +511,9 @@ def _cop2(w, pc):
         return _bad(w, pc)
     if form in ("q", "i", "accq", "acci") and ft:
         return _bad(w, pc)
-    if (name in ("vopmsub", "vopmula") or form == "clip") and dest_bits != 0xE:
+    if name in ("vopmsub", "vopmula") and dest_bits != 0xE:
+        return _bad(w, pc)
+    if form == "clip" and not dest_bits:          # CLIP judges x, y, z whatever the dest bits (compiled code has .xz)
         return _bad(w, pc)
     if form == "callr" and (dest_bits or ft or fs != 27 or fd):
         return _bad(w, pc)

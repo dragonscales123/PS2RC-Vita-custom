@@ -31,6 +31,7 @@ int main(int argc, char **argv)
     static R5900Ctx ctx;
     ctx.ram = ram;
     ctx.ram_mask = sizeof ram - 1;
+    rt_vu0_mem = ram + 0x4000;                          /* VU0 data memory: the EE sees it at 0x11004000 (& mask) */
     for (int k = 0; k < VU0_NTESTS; k++) {
         for (int v = 0; v < VU0_NVEC; v++) {
             size_t i = (size_t)k * VU0_NVEC + v;

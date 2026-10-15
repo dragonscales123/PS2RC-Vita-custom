@@ -8,8 +8,9 @@ references: the "VU0 macro mode" section of r5900_rt.h.
 Supported: FMAC add/sub/mul/madd/msub in every form (lane-wise, x/y/z/w broadcast, I, Q; Fd and ACC destinations),
 VMOVE, VMR32, VABS, VNOP, VWAITQ, VRINIT/VRGET/VRNEXT/VRXOR, VCALLMS/VCALLMSR (rt_vu0_callms hook), LQC2, SQC2,
 QMTC2, QMFC2, CFC2, CTC2 (+ .I/.NI), MAX/MINI (lane-wise, broadcast, I), OPMULA/OPMSUB, CLIPw (into the clip flag
-VI18), ITOF0/4/12/15, FTOI0/4/12/15, DIV/SQRT/RSQRT (into Q), MFIR, MTIR. Everything else (the other integer and VU-memory
-instructions, BC2x, CTC2 to CMSAR1) is reported unsupported (stmt returns None).
+VI18), ITOF0/4/12/15, FTOI0/4/12/15, DIV/SQRT/RSQRT (into Q), MFIR, MTIR, the VU0 data-memory LQI/LQD/SQI/SQD/ILWR/ISWR
+(rt_vu0_mem). Everything else (the other integer instructions, BC2x, CTC2 to CMSAR1) is reported unsupported (stmt
+returns None).
 """
 FIELDS = "xyzw"
 _FAMILIES = ("vmadd", "vmsub", "vmul", "vadd", "vsub")          # longest prefixes first
@@ -113,7 +114,44 @@ def _extra(insn, get, put):
         t, vi = o[0][1], o[1][1]
         v = "(uint32_t)(int32_t)(int16_t)c->vu0.vi[%d]" % vi if vi else "0u"
         return lanes(t, o[0][2], lambda i: v)
+    if base in _VUMEM:
+        # VU0 data memory (rt_vu0_mem), as the micro translator: quadword (VI & 0xFFFF), bit 0x400 = VU1's registers
+        # (not modelled: rt_fatal), else & 0xFF. LQI/SQI post-increment, LQD/SQD pre-decrement the VI register.
+        vi = o[1][1]
+        step = o[1][2]
+        cur = "c->vu0.vi[%d]" % vi if vi else "0u"
+        addr = "(%s - 1u)" % cur if step == "--" else cur
+        pc = getattr(insn, "pc", getattr(insn, "addr", 0))
+        pre = ("uint32_t a0_ = %s & 0xFFFFu; if (a0_ & 0x400u) rt_fatal(c, \"vu0 data address in the VU1 register "
+               "window\", 0x%08xu, a0_); uint32_t a_ = a0_ & 0xFFu;" % (addr, pc))
+        post = ""
+        if step and vi:
+            post = " c->vu0.vi[%d] = (%s %s 1u) & 0xFFFFu;" % (vi, cur, "+" if step == "++" else "-")
+        if base in ("vlqi", "vlqd"):
+            t = o[0][1]
+            ls = _lanes(o[0][2]) if t else []
+            body = " ".join(put(t, i, "x%d_" % i) for i in ls)
+            loads = " ".join("uint32_t x%d_; memcpy(&x%d_, rt_vu0_mem + a_ * 16u + %du, 4);" % (i, i, 4 * i)
+                             for i in ls)
+            return "{ %s %s %s%s }" % (pre, loads, body, post)
+        if base in ("vsqi", "vsqd"):
+            s = o[0][1]
+            st_ = " ".join("{ uint32_t x_ = %s; memcpy(rt_vu0_mem + a_ * 16u + %du, &x_, 4); }" % (get(s, i), 4 * i)
+                           for i in _lanes(o[0][2]))
+            return "{ %s %s%s }" % (pre, st_, post)
+        lane = _lanes(m.split(".")[1])[0] if "." in m else 0
+        it = o[0][1]
+        if base == "vilwr":
+            if not it:
+                return "{ %s (void)a_; }" % pre
+            return "{ %s uint32_t x_; memcpy(&x_, rt_vu0_mem + a_ * 16u + %du, 4); c->vu0.vi[%d] = x_ & 0xFFFFu; }" % (
+                pre, 4 * lane, it)
+        v = "(c->vu0.vi[%d] & 0xFFFFu)" % it if it else "0u"
+        return "{ %s uint32_t x_ = %s; memcpy(rt_vu0_mem + a_ * 16u + %du, &x_, 4); }" % (pre, v, 4 * lane)
     return None
+
+
+_VUMEM = ("vlqi", "vlqd", "vsqi", "vsqd", "vilwr", "viswr")
 
 
 def _ctx_get(n, i):
@@ -250,7 +288,7 @@ def vf_writes(insn):
     f = fmac(base) if m.startswith("v") else None
     if f is not None:
         return {ACC if o[0][0] == "acc" else o[0][1]} - {0}
-    if base in ("vmove", "vmr32", "vabs", "vrget", "vrnext", "vmfir") or base in _CONV or base in _MINMAX:
+    if base in ("vmove", "vmr32", "vabs", "vrget", "vrnext", "vmfir", "vlqi", "vlqd") or base in _CONV or             base in _MINMAX:
         return {o[0][1]} - {0}
     if base == "vopmula":
         return {ACC}
@@ -385,7 +423,7 @@ def transfer(insn, st):
         return st | sum(1 << (4 * ACC + i) for i in range(3))
     if base == "vopmsub" and o[0][1]:
         return st | sum(1 << (4 * o[0][1] + i) for i in range(3))
-    if (base in _CONV or base in _MINMAX or base == "vmfir") and o[0][1]:
+    if (base in _CONV or base in _MINMAX or base in ("vmfir", "vlqi", "vlqd")) and o[0][1]:
         bits = sum(1 << (4 * o[0][1] + i) for i in _lanes(o[0][2]))
         return st | bits if _CONV.get(base, ("",))[0] == "itof" else st & ~bits
     return st
