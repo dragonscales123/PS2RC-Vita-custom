@@ -35,6 +35,13 @@ def test_encoder_and_decoder_agree():
     assert decode(lo("BAL", it=15, imm=-3), up("NOP")).lo.imm == -3
 
 
+def test_mr32_reads_the_next_lane():
+    # mask bits: x 8, y 4, z 2, w 1; lane i reads lane (i + 1) & 3: z <- w, w <- x, x <- y
+    assert decode(lo("MR32", dest=2, ft=5, fs=20), up("NOP")).lo.vf_reads() == [(20, 1)]
+    assert decode(lo("MR32", dest=1, ft=5, fs=20), up("NOP")).lo.vf_reads() == [(20, 8)]
+    assert decode(lo("MR32", dest=12, ft=5, fs=20), up("NOP")).lo.vf_reads() == [(20, 6)]
+
+
 def test_vif_chain_extraction():
     prog = [(LOWER_NOP, up("NOP")) for _ in range(5)]
     code = to_bytes(prog)
