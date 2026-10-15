@@ -114,6 +114,9 @@ uint32_t iop_rt_alloc(IopRt *rt, uint32_t size, int mode, uint32_t addr)
     return got;
 }
 
+uint32_t iop_rt_heap_alloc(IopRt *rt, uint32_t size) { return iop_rt_alloc(rt, size, 0, 0); }
+int iop_rt_heap_free(IopRt *rt, uint32_t addr) { return iop_rt_free(rt, addr); }
+
 int iop_rt_free(IopRt *rt, uint32_t addr)
 {
     for (int i = 0; i < rt->nblocks; i++) {
@@ -211,7 +214,11 @@ void iop_rt_call(IopCpu *c, uint32_t addr)
         for (uint32_t k = 0; k < m->nimports; k++)
             if (m->imports[k].stub == addr) { m->imp[k](c); return; }
     }
-    iop_rt_log(rt, 0, "IOP: indirect call to 0x%08x: no translated function there - ignored\n", addr);
+    static uint64_t nbad;                       /* the first 20 are logged with the caller, then every 2^k-th */
+    nbad++;
+    if (nbad <= 20 || !(nbad & (nbad - 1)))
+        iop_rt_log(rt, 0, "IOP: indirect call to 0x%08x (ra 0x%08x): no translated function there - ignored "
+                   "(%llu so far)\n", addr, c->r[31], (unsigned long long)nbad);
 }
 
 void iop_rt_trap(IopCpu *c, uint32_t pc, uint32_t word)

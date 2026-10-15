@@ -212,6 +212,9 @@ void iop_rt_set_vblank_hz(IopRt *rt, int hz);            /* cfg.vblank_hz change
 /* access for embeddings and bindings */
 int iop_rt_disc_read(IopRt *rt, uint32_t lsn, uint32_t nsect, void *dst);   /* 0 = ok (IopDiscOps.read) */
 uint8_t *iop_rt_mem(IopRt *rt);
+/* the IOP heap (sysmem's first fit) for the embedding: EE-side sceSifAllocIopHeap / sceSifFreeIopHeap */
+uint32_t iop_rt_heap_alloc(IopRt *rt, uint32_t size);   /* 0 = no room */
+int iop_rt_heap_free(IopRt *rt, uint32_t addr);
 uint32_t iop_rt_mem_size(IopRt *rt);
 const IopModule *iop_rt_module(IopRt *rt, const char *name);
 uint32_t iop_arg(IopCpu *c, int k);                     /* argument k of the current call (o32: a0-a3, then stack) */

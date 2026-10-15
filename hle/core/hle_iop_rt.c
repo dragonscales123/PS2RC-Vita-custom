@@ -289,6 +289,9 @@ int hle_iop_rt_dma_to_iop(uint32_t iop_addr, uint32_t ee_addr, uint32_t n)
     return 1;
 }
 
+uint32_t hle_iop_rt_heap_alloc(uint32_t size) { return rt ? iop_rt_heap_alloc(rt, size) : 0; }
+int hle_iop_rt_heap_free(uint32_t addr) { return rt ? iop_rt_heap_free(rt, addr) : -1; }
+
 void hle_iop_rt_vblank(void)
 {
     if (!rt) return;
@@ -346,6 +349,8 @@ int hle_iop_rt_dma_to_iop(uint32_t iop_addr, uint32_t ee_addr, uint32_t n)
     (void)iop_addr; (void)ee_addr; (void)n;
     return 0;
 }
+uint32_t hle_iop_rt_heap_alloc(uint32_t size) { (void)size; return 0; }
+int hle_iop_rt_heap_free(uint32_t addr) { (void)addr; return -1; }
 void hle_iop_rt_vblank(void) {}
 void hle_iop_rt_report(void) {}
 

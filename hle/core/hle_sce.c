@@ -307,12 +307,23 @@ HLE_SCE(sceSifUnloadModule)
 }
 static uint32_t iop_heap = 0x00100000;
 HLE_SCE(sceSifInitIopHeap) { RET(0); }                                     /* sceSifInitIopHeap */
-HLE_SCE(sceSifAllocIopHeap)                                                 /* sceSifAllocIopHeap(size): fake IOP address */
+/* sceSifAllocIopHeap(size): with the IOP runtime, a block of its heap (the modules' memory: an EE->IOP DMA into it
+   must not land on a module); without it a fake, never-freed IOP address */
+HLE_SCE(sceSifAllocIopHeap)
 {
-    uint32_t a = iop_heap;
-    iop_heap += (ARG(0) + 255) & ~255u;
+    uint32_t a = hle_iop_rt_heap_alloc(ARG(0));
+    if (!a) {
+        a = iop_heap;
+        iop_heap += (ARG(0) + 255) & ~255u;
+    }
     VLOG("sceSifAllocIopHeap(%x) = %08x\n", ARG(0), a);
     RET(a);
+}
+HLE_SCE(sceSifFreeIopHeap)                                                  /* sceSifFreeIopHeap(addr) */
+{
+    int r = hle_iop_rt_heap_free(ARG(0));
+    VLOG("sceSifFreeIopHeap(%08x) = %d\n", ARG(0), r);
+    RET(r < 0 ? 0 : r);
 }
 HLE_SCE(sceSifLoadIopHeap) { LOG("sceSifLoadIopHeap(%s, %08x)\n", gstr(ARG(0)), ARG(1)); RET(0); }
 
