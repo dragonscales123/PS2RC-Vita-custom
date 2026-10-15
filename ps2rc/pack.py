@@ -136,6 +136,7 @@ SHELL_VARS = [
     ("PACK_PSP_LDFLAGS", "build.psp_ldflags", False),
     ("PACK_SOURCES", "build.sources", True),
     ("PACK_AUDIO_SOURCES", "build.audio_sources", True),
+    ("PACK_IOP_MODULES", "build.iop_modules", True),
     ("PACK_DEFINES", "build.defines", False),
     ("PACK_Y_HDR", "build.y_hdr", False),
     ("PACK_Y_GEN", "build.y_gen", False),

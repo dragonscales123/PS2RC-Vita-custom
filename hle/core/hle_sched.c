@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "hle_iop_rt.h"
 #include "hle_prof.h"                          /* build 22: zones (thread switches, interrupts, pacing) */
 #include "hle_bootpace.h"                      /* x_bootpace (loading screens at real time) */
 
@@ -472,6 +473,7 @@ static void process_due_events(void)
             hle_intc_raise(2);
             hle_vsync_flag_update();
             hle_frame_event();
+            hle_iop_rt_vblank();
             next_vblank_start += frame_cycles();
         } else {
             hle_intc_raise(3);

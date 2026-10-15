@@ -1,0 +1,273 @@
+/* hle_iop_rt.c - hosts the game's own IOP modules, translated to C by the IOP static recompiler (ps2rc/iop), inside
+ * the HLE run: the IOP runtime (ps2rc/iop/rt) runs them in lockstep with the EE's virtual time.
+ *
+ *   - loading: the game's sceSifLoadModule of a module the pack lists ([build] iop_modules, the table hle_iop_modules
+ *     written by mk/build.sh) starts the translated module with the game's own arguments, in the game's own order;
+ *     modules the pack does not list keep the EE-side HLE answer;
+ *   - SIF RPC: a call to a server no pack handler claims goes to iop_rt_sif_call (the send buffer is copied in, the
+ *     IOP runs until the server has answered, the reply is copied back);
+ *   - time: before every RPC and at every EE vblank the IOP clock moves to the EE's virtual time; at a vblank the
+ *     IOP's vblank waiters are released and each started hardware timer expires as often as its period fits into the
+ *     elapsed time (granularity: one frame - an approximation, the report counts the expiries);
+ *   - IOP threads are coroutines of the platform layer (hle_plat_ctx_*): the same code on every platform;
+ *   - disc: cdvdman / ioman of the modules read through hle_disc (the EE side's map and sector reads);
+ *   - sound: a silent back-end for libsd (registers kept, key on / off counted, SPU RAM kept); the SPU2 model
+ *     (audio/) is a later step;
+ *   - every reply is fingerprinted (FNV-1a 64 over the reply bytes, chained), logged every 1024 calls and at the end,
+ *     so runs on different platforms can be compared.
+ * Without HLE_HAVE_IOP_RT (the pack lists no module) every entry point is a no-op.
+ */
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "hle.h"
+#include "hle_iop_rt.h"
+
+#ifdef HLE_HAVE_IOP_RT
+
+#ifdef HLE_PSP
+#define IOP_THREAD_STACK (32u * 1024u)
+#else
+#define IOP_THREAD_STACK (256u * 1024u)
+#endif
+#define IOP_START_PRIO 8                          /* priority of the loader thread that runs a module's start */
+#define IOP_MAX_TIMERS 16
+#define IOP_MAX_EXPIRE 4096                       /* expiries of one timer per vblank before the backlog is dropped */
+#define SPU_RAM_SIZE (2u << 20)
+
+static IopRt *rt;
+static hle_hostctx iop_main_ctx;
+static uint64_t iop_us;                           /* IOP clock already given to the runtime */
+static uint64_t timer_acc_ns[IOP_MAX_TIMERS], timer_expiries, timer_dropped;
+static uint32_t n_calls, n_loaded;
+static uint64_t reply_fp = 1469598103934665603ull;
+
+/* ------------------------------------------------------------------ coroutines: the platform layer's contexts */
+static void *coro_create(void *user, size_t bytes, void (*entry)(void))
+{
+    (void)user;
+    hle_hostctx *k = calloc(1, sizeof *k);
+    void *stack = hle_plat_stack_alloc(bytes);
+    if (!k || !stack) {
+        LOG("IOP: no memory for a thread context (%u bytes of stack)\n", (unsigned)bytes);
+        hle_exit(3);
+    }
+    hle_plat_ctx_make(k, stack, bytes, entry);
+    return k;
+}
+
+static void coro_swap(void *user, void *from, void *to)
+{
+    (void)user;
+    hle_plat_ctx_swap((hle_hostctx *)from, (hle_hostctx *)to);
+}
+
+static void *coro_main(void *user)
+{
+    (void)user;
+    return &iop_main_ctx;
+}
+
+/* ------------------------------------------------------------------ disc: the EE side's map */
+static int disc_lookup(void *user, const char *path, uint32_t *lsn, uint32_t *size)
+{
+    (void)user;
+    return hle_disc_lookup(path, lsn, size) ? 0 : -1;
+}
+
+static int disc_read(void *user, uint32_t lsn, uint32_t nsect, void *dst)
+{
+    (void)user;
+    return hle_disc_read_lsn(lsn, nsect, dst);
+}
+
+/* ------------------------------------------------------------------ sound: silent back-end */
+static struct {
+    uint16_t param[48][5];
+    uint32_t addr[48][2];
+    uint32_t key_on, key_off, irq_addr;
+    int irq_on;
+} sd;
+
+static void sd_set_param(void *u, unsigned v, unsigned p, uint16_t val) { (void)u; if (v < 48 && p < 5) sd.param[v][p] = val; }
+static void sd_set_addr(void *u, unsigned v, unsigned w, uint32_t a) { (void)u; if (v < 48 && w < 2) sd.addr[v][w] = a; }
+static uint16_t sd_get_envx(void *u, unsigned v) { (void)u; (void)v; return 0; }
+static uint32_t sd_get_nax(void *u, unsigned v) { (void)u; return v < 48 ? sd.addr[v][0] : 0; }
+static void sd_key_on(void *u, unsigned core, uint32_t m) { (void)u; (void)core; sd.key_on += (uint32_t)__builtin_popcount(m); }
+static void sd_key_off(void *u, unsigned core, uint32_t m) { (void)u; (void)core; sd.key_off += (uint32_t)__builtin_popcount(m); }
+static void sd_set_irq(void *u, uint32_t a, int en) { (void)u; sd.irq_addr = a; sd.irq_on = en; }
+
+/* ------------------------------------------------------------------ log */
+static void rt_log(void *user, int level, const char *fmt, ...)
+{
+    (void)user;
+    if (level >= 2 && hle_verbose < level - 1) return;    /* 2: verbose 1, 3: verbose 2 */
+    char b[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    size_t n = strlen(b);
+    LOG("IOP%s: %s%s", level == 0 ? " ERROR" : "", b, n && b[n - 1] == '\n' ? "" : "\n");
+}
+
+/* ------------------------------------------------------------------ time */
+static void sync_time(void)
+{
+    uint64_t us = hle_vtime * 1000000ull / EE_HZ;
+    if (us > iop_us) {
+        iop_rt_advance_us(rt, us - iop_us);
+        iop_us = us;
+    }
+}
+
+void hle_iop_rt_init(void)
+{
+    int n = 0;
+    while (hle_iop_modules[n].file) n++;
+    if (!n) return;
+    static uint8_t *spu_ram;
+    spu_ram = hle_plat_big_alloc(SPU_RAM_SIZE);
+    IopRtConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.host_stack = IOP_THREAD_STACK;
+    cfg.coro.create = coro_create;
+    cfg.coro.swap = coro_swap;
+    cfg.coro.main_ctx = coro_main;
+    cfg.disc.lookup = disc_lookup;
+    cfg.disc.read = disc_read;
+    cfg.sd.ram = spu_ram;
+    cfg.sd.ram_size = SPU_RAM_SIZE;
+    cfg.sd.set_param = sd_set_param;
+    cfg.sd.set_addr = sd_set_addr;
+    cfg.sd.get_envx = sd_get_envx;
+    cfg.sd.get_nax = sd_get_nax;
+    cfg.sd.key_on = sd_key_on;
+    cfg.sd.key_off = sd_key_off;
+    cfg.sd.set_irq = sd_set_irq;
+    cfg.sd_dma_round64 = 1;
+    cfg.log = rt_log;
+    rt = iop_rt_create(&cfg);
+    if (!rt) {
+        LOG("IOP: runtime not created\n");
+        return;
+    }
+    LOG("IOP runtime: %d translated module(s) available:", n);
+    for (int i = 0; i < n; i++) LOG(" %s (%s)", hle_iop_modules[i].file, hle_iop_modules[i].mod->name);
+    LOG("\n");
+}
+
+/* "cdrom0:\DIR\IOPSOUND.IRX;1" -> "IOPSOUND.IRX" compared case-insensitively */
+static const HleIopModuleEntry *find_module(const char *path)
+{
+    const char *b = path;
+    for (const char *p = path; *p; p++)
+        if (*p == '\\' || *p == '/' || *p == ':') b = p + 1;
+    char name[64];
+    size_t k = 0;
+    for (; b[k] && b[k] != ';' && k + 1 < sizeof name; k++) name[k] = (char)toupper((unsigned char)b[k]);
+    name[k] = 0;
+    for (const HleIopModuleEntry *e = hle_iop_modules; e->file; e++) {
+        char f[64];
+        size_t j = 0;
+        for (; e->file[j] && j + 1 < sizeof f; j++) f[j] = (char)toupper((unsigned char)e->file[j]);
+        f[j] = 0;
+        if (strcmp(f, name) == 0) return e;
+    }
+    return NULL;
+}
+
+int hle_iop_rt_load(const char *path, uint32_t arglen, const char *args, int *result)
+{
+    const HleIopModuleEntry *e = rt ? find_module(path) : NULL;
+    if (!e) return 0;
+    /* argv[0] = the module's file name, then the NUL-separated strings of the argument block */
+    const char *argv[16];
+    int argc = 0;
+    argv[argc++] = e->file;
+    for (uint32_t i = 0; args && i < arglen && argc < 16;) {
+        argv[argc++] = args + i;
+        while (i < arglen && args[i]) i++;
+        i++;
+    }
+    sync_time();
+    int r = iop_rt_load(rt, e->mod, argc, argv, IOP_START_PRIO);
+    iop_rt_run(rt);
+    n_loaded++;
+    LOG("IOP: loaded %s (%s, md5 %s) argc %d -> start result %d\n", e->file, e->mod->name, e->mod->md5, argc, r);
+    if (result) *result = r;
+    return 1;
+}
+
+int hle_iop_rt_call(uint32_t sid, uint32_t fno, const void *send, uint32_t ssize, void *recv, uint32_t rsize)
+{
+    if (!rt) return -1;
+    sync_time();
+    int r = iop_rt_sif_call(rt, sid, fno, send, ssize, recv, rsize);
+    if (r != 0) return r;
+    const uint8_t *p = recv;
+    for (uint32_t i = 0; p && i < rsize; i++) reply_fp = (reply_fp ^ p[i]) * 1099511628211ull;
+    reply_fp = (reply_fp ^ sid ^ ((uint64_t)fno << 32)) * 1099511628211ull;
+    if (++n_calls % 1024 == 0)
+        LOG("IOP RPC %u: fingerprint %016llx (vtime %.3f s)\n", n_calls, (unsigned long long)reply_fp,
+            (double)hle_vtime / EE_HZ);
+    return 0;
+}
+
+void hle_iop_rt_vblank(void)
+{
+    if (!rt) return;
+    uint64_t before = iop_us;
+    sync_time();
+    uint64_t dns = (iop_us - before) * 1000ull;
+    int nt = iop_rt_timer_count(rt);
+    for (int k = 0; k < nt && k < IOP_MAX_TIMERS; k++) {
+        uint64_t period = iop_rt_timer_active(rt, k) ? iop_rt_timer_period_ns(rt, k) : 0;
+        if (!period) { timer_acc_ns[k] = 0; continue; }
+        timer_acc_ns[k] += dns;
+        int n = 0;
+        while (timer_acc_ns[k] >= period && n < IOP_MAX_EXPIRE) {
+            iop_rt_timer_expire(rt, k);
+            timer_acc_ns[k] -= period;
+            n++;
+        }
+        timer_expiries += (uint64_t)n;
+        if (n == IOP_MAX_EXPIRE) { timer_dropped += timer_acc_ns[k] / period; timer_acc_ns[k] = 0; }
+    }
+    iop_rt_vblank(rt);
+    iop_rt_run(rt);
+}
+
+void hle_iop_rt_report(void)
+{
+    if (!rt) return;
+    const IopRtStats *s = iop_rt_stats(rt);
+    LOG("IOP runtime: %u module(s) loaded, %u RPC calls answered, reply fingerprint %016llx\n", n_loaded, n_calls,
+        (unsigned long long)reply_fp);
+    LOG("IOP runtime: threads %u, switches %u, semas %u, evflags %u, unresolved imports %u, unimplemented calls %u, "
+        "interrupt calls %u, heap %u (peak %u) bytes, clock %.3f s\n", s->threads, s->switches, s->semas, s->evflags,
+        s->imports_unresolved, s->unimpl_calls, s->intr_calls, s->mem_used, s->mem_peak, (double)iop_us / 1e6);
+    LOG("IOP runtime: timer expiries %llu (dropped %llu), SPU key on %u / off %u, SPU DMA %u (%u bytes) [silent "
+        "sound back-end]\n", (unsigned long long)timer_expiries, (unsigned long long)timer_dropped, sd.key_on,
+        sd.key_off, s->sd_dmas, s->sd_dma_bytes);
+}
+
+#else /* no translated IOP module in this build */
+
+void hle_iop_rt_init(void) {}
+int hle_iop_rt_load(const char *path, uint32_t arglen, const char *args, int *result)
+{
+    (void)path; (void)arglen; (void)args; (void)result;
+    return 0;
+}
+int hle_iop_rt_call(uint32_t sid, uint32_t fno, const void *send, uint32_t ssize, void *recv, uint32_t rsize)
+{
+    (void)sid; (void)fno; (void)send; (void)ssize; (void)recv; (void)rsize;
+    return -1;
+}
+void hle_iop_rt_vblank(void) {}
+void hle_iop_rt_report(void) {}
+
+#endif

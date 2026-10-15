@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "hle_iop_rt.h"
 #include "hle_prof.h"                          /* build 22: PZ_SCOPE zones */
 #include "hle_fast.h"                          /* x_pal50 */
 
@@ -195,6 +196,12 @@ HLE_SCE(sceSifLoadFileReset) { RET(0); }                                     /* 
 static int next_module_id = 1;
 HLE_SCE(_sceSifLoadModule)                                    /* _sceSifLoadModule(path, argc, argv, int *modres, mode) */
 {
+    int res = 0;
+    if (hle_iop_rt_load(gstr(ARG(0)), ARG(1), ARG(1) ? (const char *)gptr(ARG(2), ARG(1)) : NULL, &res)) {
+        if (ARG(3)) sw_(ARG(3), (uint32_t)res);                /* the module's start result */
+        RET(next_module_id++);
+        return;
+    }
     LOG("IOP module load: %s (HLE: services provided by hle_iop.c)\n", gstr(ARG(0)));
     if (ARG(3)) sw_(ARG(3), 0);
     RET(next_module_id++);
