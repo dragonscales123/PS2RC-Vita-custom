@@ -1,6 +1,8 @@
 """Synthetic material for the IOP recompiler tests: a small MIPS I assembler, an IRX writer and a reference R3000
 interpreter. Everything is generated here; no game or SDK data."""
 import os
+
+from ps2rc import config  # noqa: E402
 import random
 import struct
 import subprocess
@@ -331,15 +333,15 @@ RT_DIR = os.path.join(ROOT, "ps2rc", "iop", "rt")
 
 
 def wsl_path(p):
-    p = os.path.abspath(p)
-    return "/mnt/" + p[0].lower() + p[2:].replace("\\", "/")
+    """The path as the shell that runs the test sees it (WSL form on Windows, unchanged on Linux)."""
+    return config.posix_path(os.path.abspath(p))
 
 
 def wsl_run(script_text, workdir):
     script = os.path.join(workdir, "run.sh")
     open(script, "w", newline="\n").write("set -e\ncd %s\n%s\n" % (wsl_path(workdir), script_text))
     env = dict(os.environ, MSYS_NO_PATHCONV="1")
-    p = subprocess.run(["wsl.exe", "-d", "Debian", "--", "bash", wsl_path(script)], env=env, capture_output=True)
+    p = subprocess.run(config.bash_argv(script), env=env, capture_output=True)   # WSL on Windows, bash on Linux
     return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
 
 

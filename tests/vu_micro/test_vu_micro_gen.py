@@ -2,6 +2,8 @@
 C (both register modes) against a cycle-level reference simulator with exact arithmetic on random microprograms and
 random register states. Synthetic only."""
 import os
+
+from ps2rc import config  # noqa: E402
 import struct
 import subprocess
 
@@ -16,8 +18,8 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 
 
 def wsl_path(p):
-    p = os.path.abspath(p)
-    return "/mnt/" + p[0].lower() + p[2:].replace("\\", "/")
+    """The path as the shell that runs the test sees it (WSL form on Windows, unchanged on Linux)."""
+    return config.posix_path(os.path.abspath(p))
 
 
 # ---------------------------------------------------------------------------------------------- decoder / chain
@@ -175,8 +177,8 @@ def test_generated_c_matches_the_reference(tmp_path, seed, mode):
     script = ("set -e\ncd %s\ngcc -O2 -std=gnu11 -frounding-math -ffp-contract=off -fno-fast-math -fno-math-errno "
               "-Wall -Wno-unused-label -I%s -I. -o t driver.c tprog.c -lm\n./t\n" % (wsl_path(str(d)), rt))
     (d / "run.sh").write_text(script, newline="\n")
-    p = subprocess.run(["wsl.exe", "-d", "Debian", "--", "bash", wsl_path(str(d / "run.sh"))],
-                       env=dict(os.environ, MSYS_NO_PATHCONV="1"), capture_output=True)
+    p = subprocess.run(config.bash_argv(str(d / "run.sh")), env=dict(os.environ, MSYS_NO_PATHCONV="1"),
+                       capture_output=True)
     assert p.returncode == 0, p.stderr.decode(errors="replace")[-3000:]
     got = dict(l.split(" ", 1) for l in p.stdout.decode().splitlines() if l.startswith("K"))
     bad = [k for k in exp if got.get(k) != exp[k]]
