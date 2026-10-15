@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "hle_iop_rt.h"
 #include "hle_prof.h"                          /* build 22: PZ_SCOPE zones */
 
 static uint32_t main_stack_base, main_stack_size, heap_end;
@@ -382,9 +383,11 @@ static void sys_entry(R5900Ctx *c)
         break;
     case 119: case -119: {                                   /* sceSifSetDma(SifDmaTransfer_t *, n) */
         static int dma_id;
-        for (uint32_t i = 0; i < a1; i++)
+        for (uint32_t i = 0; i < a1; i++) {
             VLOG("  SIF DMA %u: src %08x -> IOP %08x size %x attr %x\n", i, gw(a0 + 16 * i), gw(a0 + 16 * i + 4),
                  gw(a0 + 16 * i + 8), gw(a0 + 16 * i + 12));
+            hle_iop_rt_dma_to_iop(gw(a0 + 16 * i + 4), gw(a0 + 16 * i), gw(a0 + 16 * i + 8));   /* hosted modules */
+        }
         r = ++dma_id;
         break;
     }

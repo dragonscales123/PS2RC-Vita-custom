@@ -56,6 +56,7 @@ static uint64_t reply_fp = 1469598103934665603ull;
 static uint8_t loaded[32];                        /* hle_iop_modules[i] is resident */
 static uint32_t dup_loads;
 static uint64_t rpc_wait_us;                      /* EE time spent waiting for IOP answers */
+static uint64_t dma_to_iop_bytes;                 /* EE -> IOP SIF DMA (sceSifSetDma) */
 
 /* ------------------------------------------------------------------ coroutines: the platform layer's contexts */
 static void *coro_create(void *user, size_t bytes, void (*entry)(void))
@@ -275,6 +276,19 @@ int hle_iop_rt_call(uint32_t sid, uint32_t fno, const void *send, uint32_t ssize
     return 0;
 }
 
+int hle_iop_rt_dma_to_iop(uint32_t iop_addr, uint32_t ee_addr, uint32_t n)
+{
+    if (!rt) return 0;
+    uint32_t size = iop_rt_mem_size(rt), ia = iop_addr & 0x1FFFFFu, ea = ee_addr & (HLE_RAM_SIZE - 1);
+    if (n > size || ia > size - n || ea >= hle_ram_end || n > hle_ram_end - ea) {
+        LOG("IOP: SIF DMA EE %08x -> IOP %08x (%u bytes) outside memory ignored\n", ee_addr, iop_addr, n);
+        return 0;
+    }
+    memcpy(iop_rt_mem(rt) + ia, hle_ram + ea, n);
+    dma_to_iop_bytes += n;
+    return 1;
+}
+
 void hle_iop_rt_vblank(void)
 {
     if (!rt) return;
@@ -308,8 +322,9 @@ void hle_iop_rt_report(void)
         "interrupt calls %u, heap %u (peak %u) bytes, clock %.3f s\n", s->threads, s->switches, s->semas, s->evflags,
         s->imports_unresolved, s->unimpl_calls, s->intr_calls, s->mem_used, s->mem_peak, (double)iop_us / 1e6);
     LOG("IOP runtime: timer expiries %llu (dropped %llu), SPU key on %u / off %u, SPU DMA %u (%u bytes) [silent "
-        "sound back-end], EE time blocked in RPC waits %.3f s\n", (unsigned long long)timer_expiries,
-        (unsigned long long)timer_dropped, sd.key_on, sd.key_off, s->sd_dmas, s->sd_dma_bytes, (double)rpc_wait_us / 1e6);
+        "sound back-end], EE time blocked in RPC waits %.3f s, EE -> IOP SIF DMA %llu bytes\n",
+        (unsigned long long)timer_expiries, (unsigned long long)timer_dropped, sd.key_on, sd.key_off, s->sd_dmas,
+        s->sd_dma_bytes, (double)rpc_wait_us / 1e6, (unsigned long long)dma_to_iop_bytes);
     iop_rt_report_threads(rt);
 }
 
@@ -325,6 +340,11 @@ int hle_iop_rt_call(uint32_t sid, uint32_t fno, const void *send, uint32_t ssize
 {
     (void)sid; (void)fno; (void)send; (void)ssize; (void)recv; (void)rsize;
     return -1;
+}
+int hle_iop_rt_dma_to_iop(uint32_t iop_addr, uint32_t ee_addr, uint32_t n)
+{
+    (void)iop_addr; (void)ee_addr; (void)n;
+    return 0;
 }
 void hle_iop_rt_vblank(void) {}
 void hle_iop_rt_report(void) {}

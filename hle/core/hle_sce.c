@@ -194,14 +194,78 @@ HLE_SCE(sceSifResetIop) { RET(1); }                                     /* sceSi
 HLE_SCE(sceSifIsAliveIop) { RET(1); }                                     /* sceSifIsAliveIop */
 HLE_SCE(sceSifLoadFileReset) { RET(0); }                                     /* sceSifLoadFileReset */
 static int next_module_id = 1;
+/* the IOP modules the game loaded, by their module name (the IRX's .iopmod name, e.g. "mcman" - what
+   sceSifSearchModuleByName looks for); an unloaded module leaves the list */
+#define HLE_MAX_MODS 48
+static struct { int id; char name[32]; } mods[HLE_MAX_MODS];
+static int nmods;
+
+/* the module name of an IRX image: section ".iopmod" = { moduleinfo, entry, gp, text, data, bss sizes, u16 version,
+   name } (the documented IOP module format) */
+static void irx_name(const uint8_t *b, uint32_t n, char *out, size_t cap)
+{
+    out[0] = 0;
+    #define RD32(o) ((uint32_t)b[o] | (uint32_t)b[(o) + 1] << 8 | (uint32_t)b[(o) + 2] << 16 | (uint32_t)b[(o) + 3] << 24)
+    #define RD16(o) ((uint32_t)b[o] | (uint32_t)b[(o) + 1] << 8)
+    if (n < 52 || memcmp(b, "\x7f" "ELF", 4)) return;
+    uint32_t shoff = RD32(32), shentsize = RD16(46), shnum = RD16(48), shstrndx = RD16(50);
+    if (shoff + shnum * shentsize > n || shstrndx >= shnum) return;
+    uint32_t stro = RD32(shoff + shstrndx * shentsize + 16);
+    for (uint32_t i = 0; i < shnum; i++) {
+        uint32_t sh = shoff + i * shentsize, nm = RD32(sh), off = RD32(sh + 16), sz = RD32(sh + 20);
+        if (stro + nm + 8 > n || memcmp(b + stro + nm, ".iopmod", 8) || off + 26 >= n || sz < 27) continue;
+        size_t k = 0;
+        for (uint32_t p = off + 26; p < off + sz && p < n && b[p] && k + 1 < cap; p++) out[k++] = (char)b[p];
+        out[k] = 0;
+        return;
+    }
+    #undef RD32
+    #undef RD16
+}
+
+static void mod_add(int id, const char *name)
+{
+    if (nmods < HLE_MAX_MODS) {
+        mods[nmods].id = id;
+        snprintf(mods[nmods].name, sizeof mods[0].name, "%s", name);
+        nmods++;
+    }
+    LOG("IOP module %d is \"%s\"\n", id, name);
+}
+
+/* the name of a disc module: read the file through hle_disc */
+static void disc_mod_name(const char *path, char *out, size_t cap)
+{
+    uint32_t lsn, size;
+    out[0] = 0;
+    if (!hle_disc_lookup(path, &lsn, &size) || size == 0 || size > (4u << 20)) return;
+    uint32_t ns = (size + 2047) / 2048;
+    uint8_t *b = malloc((size_t)ns * 2048);
+    if (b && hle_disc_read_lsn_quiet(lsn, ns, b) == 0) irx_name(b, size, out, cap);
+    free(b);
+}
+
+HLE_SCE(sceSifSearchModuleByName)                             /* sceSifSearchModuleByName(name): id, < 0 = none */
+{
+    const char *name = gstr(ARG(0));
+    int r = -1;
+    for (int i = 0; i < nmods; i++)
+        if (!strcmp(mods[i].name, name)) r = mods[i].id;
+    LOG("sceSifSearchModuleByName(\"%s\") = %d\n", name, r);
+    RET(r);
+}
 HLE_SCE(_sceSifLoadModule)                                    /* _sceSifLoadModule(path, argc, argv, int *modres, mode) */
 {
     int res = 0;
+    char nm[32];
+    disc_mod_name(gstr(ARG(0)), nm, sizeof nm);
     if (hle_iop_rt_load(gstr(ARG(0)), ARG(1), ARG(1) ? (const char *)gptr(ARG(2), ARG(1)) : NULL, &res)) {
         if (ARG(3)) sw_(ARG(3), (uint32_t)res);                /* the module's start result */
+        if (res != 1) mod_add(next_module_id, nm);             /* NO_RESIDENT_END: not kept */
         RET(next_module_id++);
         return;
     }
+    mod_add(next_module_id, nm);
     char argtxt[160] = "";
     for (uint32_t i = 0, k = 0; i < ARG(1) && i < 256 && k + 2 < sizeof argtxt; i++) {   /* NUL-separated args */
         char ch = *(const char *)gptr(ARG(2) + i, 1);
@@ -214,6 +278,14 @@ HLE_SCE(_sceSifLoadModule)                                    /* _sceSifLoadModu
 }
 HLE_SCE(_sceSifLoadModuleBuffer)                                    /* _sceSifLoadModuleBuffer(ptr, argc, argv, modres*, ...) */
 {
+    char nm[32];
+    irx_name((const uint8_t *)gptr(ARG(0), 64), 64, nm, sizeof nm);    /* header only: sections need the size */
+    {
+        uint32_t shoff = gw(ARG(0) + 32), shn = gh(ARG(0) + 48), she = gh(ARG(0) + 46);
+        uint32_t span = shoff + shn * she;
+        if (span > 64 && span < (4u << 20)) irx_name((const uint8_t *)gptr(ARG(0), span), span, nm, sizeof nm);
+    }
+    mod_add(next_module_id, nm);
     LOG("IOP module load from buffer %08x (HLE)\n", ARG(0));
     if (ARG(3)) sw_(ARG(3), 0);
     RET(next_module_id++);
@@ -226,7 +298,13 @@ HLE_SCE(sceSifStopModule)
     if (ARG(3)) sw_(ARG(3), 1);
     RET(ARG(0));
 }
-HLE_SCE(sceSifUnloadModule) { LOG("sceSifUnloadModule(%d) (HLE)\n", SARG(0)); RET(ARG(0)); }
+HLE_SCE(sceSifUnloadModule)
+{
+    LOG("sceSifUnloadModule(%d) (HLE)\n", SARG(0));
+    for (int i = 0; i < nmods; i++)
+        if (mods[i].id == SARG(0)) { mods[i] = mods[--nmods]; break; }
+    RET(ARG(0));
+}
 static uint32_t iop_heap = 0x00100000;
 HLE_SCE(sceSifInitIopHeap) { RET(0); }                                     /* sceSifInitIopHeap */
 HLE_SCE(sceSifAllocIopHeap)                                                 /* sceSifAllocIopHeap(size): fake IOP address */

@@ -240,6 +240,7 @@ int hle_disc_open(const char *guest_path, uint32_t *size_out);     /* host fd in
 int64_t hle_disc_read_fd(int fd, uint64_t off, void *dst, uint32_t n);
 void hle_disc_close(int fd);
 int hle_disc_read_lsn(uint32_t lsn, uint32_t nsect, void *dst);   /* 0 ok, -1 outside known files */
+int hle_disc_read_lsn_quiet(uint32_t lsn, uint32_t nsect, void *dst);   /* the same, no log or profiler zone */
 int hle_disc_lookup(const char *guest_path, uint32_t *lsn, uint32_t *size);
 const char *hle_disc_name_of_lsn(uint32_t lsn);
 void hle_disc_usage_dump(const char *path);                     /* files the run read (disc file list) */
