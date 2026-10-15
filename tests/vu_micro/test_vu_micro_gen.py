@@ -11,7 +11,8 @@ import pytest
 
 from ps2rc.vu import micro_gen as G
 from ps2rc.vu.micro_gen_isa import decode, decode_program, text
-from vu_testlib import (up, lo, LOWER_NOP, to_bytes, random_program, random_state, Sim, rnd, ONE, fmul, fadd)
+from vu_testlib import (up, lo, LOWER_NOP, to_bytes, random_program, random_state, Sim, Vu1Window, rnd, ONE, fmul,
+                        fadd)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -100,17 +101,27 @@ def test_reference_arithmetic_rounds_toward_zero():
 # ---------------------------------------------------------------------------------------------- generated C vs reference
 DRIVER = r"""
 #include <fenv.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
 #include <xmmintrin.h>
 #include "r5900_rt.h"
 #include "cases.h"
 int tprog(R5900Ctx *c, uint32_t addr);
+uint8_t *rt_vu0_mem;
+static jmp_buf fatal_jb;
+void rt_fatal(R5900Ctx *c, const char *what, uint32_t pc, uint32_t value)
+{
+    (void)c; (void)what; (void)pc; (void)value;
+    longjmp(fatal_jb, 1);
+}
 int main(void)
 {
     fesetround(FE_TOWARDZERO);
     _mm_setcsr((_mm_getcsr() & ~0x0040u) | 0x8000u);         /* flush to zero, no denormals-are-zero */
     static R5900Ctx c;
+    static uint8_t mem[4096];
+    rt_vu0_mem = mem;
     for (int k = 0; k < NCASES; k++) {
         const uint32_t *s = cases[k];
         memset(&c.vu0, 0, sizeof c.vu0);
@@ -119,13 +130,17 @@ int main(void)
         for (int r = 1; r < 16; r++) c.vu0.vi[r] = s[132 + r];
         c.vu0.vi[21] = s[148]; c.vu0.vi[22] = s[149]; c.vu0.vi[17] = s[150]; c.vu0.vi[18] = s[151];
         c.vu0.vi[16] = s[152];
+        memcpy(mem, s + 153, 4096);
+        if (setjmp(fatal_jb)) { printf("K%d fatal\n", k); continue; }
         if (tprog(&c, 0)) { printf("K%d unknown entry\n", k); continue; }
         printf("K%d", k);
         for (int r = 1; r < 32; r++) for (int i = 0; i < 4; i++) printf(" %08x", c.vu0.vf[r].w[i]);
         for (int i = 0; i < 4; i++) printf(" %08x", c.vu0.acc.w[i]);
         for (int r = 1; r < 16; r++) printf(" %04x", c.vu0.vi[r] & 0xFFFFu);
-        printf(" %08x %08x %04x %06x %x\n", c.vu0.vi[21], c.vu0.vi[22], c.vu0.vi[17] & 0xFFFFu,
+        printf(" %08x %08x %04x %06x %x", c.vu0.vi[21], c.vu0.vi[22], c.vu0.vi[17] & 0xFFFFu,
                c.vu0.vi[18] & 0xFFFFFFu, c.vu0.vi[26]);
+        for (int i = 0; i < 1024; i++) { uint32_t v; memcpy(&v, mem + 4 * i, 4); printf(" %08x", v); }
+        printf("\n");
     }
     return 0;
 }
@@ -136,11 +151,11 @@ def _expect(o):
     return " ".join(["%08x" % o["vf"][r][i] for r in range(1, 32) for i in range(4)] +
                     ["%08x" % v for v in o["acc"]] + ["%04x" % (o["vi"][r] & 0xFFFF) for r in range(1, 16)] +
                     ["%08x" % o["i"], "%08x" % o["q"], "%04x" % (o["mac"] & 0xFFFF), "%06x" % (o["clip"] & 0xFFFFFF),
-                     "%x" % o["tpc"]])
+                     "%x" % o["tpc"]] + ["%08x" % v for v in o["mem"]])
 
 
 def _flat(st):
-    w = [0] * 153
+    w = [0] * (153 + 1024)
     for r in range(32):
         for i in range(4):
             w[4 * r + i] = st["vf"][r][i]
@@ -148,17 +163,19 @@ def _flat(st):
     for r in range(16):
         w[132 + r] = st["vi"][r]
     w[148], w[149], w[150], w[151], w[152] = st["i"], st["q"], st["mac"], st["clip"], st["status"]
+    w[153:] = st["mem"]
     return w
 
 
 @pytest.mark.wsl
 @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5, 6])
 @pytest.mark.parametrize("mode", ["memory", "locals"])
-def test_generated_c_matches_the_reference(tmp_path, seed, mode):
+@pytest.mark.parametrize("mem", [0.0, 0.4], ids=["mixed", "memory-dense"])
+def test_generated_c_matches_the_reference(tmp_path, seed, mode, mem):
     r = rnd(seed)
     prog = None
     for attempt in range(20):                       # skip the (rare) programs the translator refuses
-        prog = random_program(r, n=80)
+        prog = random_program(r, n=80, mem=mem)
         code = to_bytes(prog)
         try:
             src, stats = G.translate(code, [0], "tprog", mode)
@@ -171,14 +188,17 @@ def test_generated_c_matches_the_reference(tmp_path, seed, mode):
     for k in range(64):
         st = random_state(r)
         cases.append(_flat(st))
-        exp["K%d" % k] = _expect(sim.run(st, 0))
+        try:
+            exp["K%d" % k] = _expect(sim.run(st, 0))
+        except Vu1Window:
+            exp["K%d" % k] = "fatal"
     d = tmp_path
     (d / "tprog.c").write_text(src, newline="\n")
     (d / "driver.c").write_text(DRIVER, newline="\n")
     NL = chr(10)
     with open(d / "cases.h", "w", newline=NL) as f:
         f.write("#define NCASES %d" % len(cases) + NL)
-        f.write("static const uint32_t cases[][153] = {%s};" % ",".join(
+        f.write("static const uint32_t cases[][153 + 1024] = {%s};" % ",".join(
             "{%s}" % ",".join("0x%xu" % v for v in c) for c in cases) + NL)
     rt = wsl_path(os.path.join(ROOT, "runtime"))
     script = ("set -e\ncd %s\ngcc -O2 -std=gnu11 -frounding-math -ffp-contract=off -fno-fast-math -fno-math-errno "
@@ -192,6 +212,7 @@ def test_generated_c_matches_the_reference(tmp_path, seed, mode):
     if bad:
         a, b = exp[bad[0]].split(), got.get(bad[0], "").split()
         names = ["vf%02d%s" % (r_, "xyzw"[i]) for r_ in range(1, 32) for i in range(4)] + \
-            ["acc" + c for c in "xyzw"] + ["vi%02d" % r_ for r_ in range(1, 16)] + ["I", "Q", "MAC", "clip", "TPC"]
+            ["acc" + c for c in "xyzw"] + ["vi%02d" % r_ for r_ in range(1, 16)] + ["I", "Q", "MAC", "clip", "TPC"] + \
+            ["mem%03x" % (4 * i) for i in range(1024)]
         diff = [(names[i], a[i], b[i] if i < len(b) else None) for i in range(len(a)) if i >= len(b) or a[i] != b[i]]
         pytest.fail("%d of %d states differ; first %s: %s" % (len(bad), len(exp), bad[0], diff[:8]))

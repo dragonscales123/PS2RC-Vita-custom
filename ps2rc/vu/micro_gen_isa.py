@@ -89,6 +89,8 @@ class Op:
             return [(self.ft, 8 >> self.ftf)]
         if n == "MTIR":
             return [(self.fs, 8 >> self.fsf)]
+        if n in ("SQ", "SQI", "SQD"):                            # the stored VF lanes
+            return [(self.fs, self.dest)]
         return []
 
     def vf_write(self):
@@ -99,7 +101,7 @@ class Op:
             return None if self.acc_dst else (self.fd, self.dest)
         if self.base == "OPMSUB":
             return (self.fd, 0xE)
-        if self.name in ("MOVE", "MR32", "MFIR"):
+        if self.name in ("MOVE", "MR32", "MFIR", "LQ", "LQI", "LQD"):
             return (self.ft, self.dest)
         return None
 

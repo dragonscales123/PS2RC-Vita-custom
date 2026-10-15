@@ -178,6 +178,13 @@ def lo(name, **k):
         return lo_sp(57, dest=g("ftf") << 2, ft=g("ft"))
     if name == "WAITQ":
         return lo_sp(59)
+    if name in ("LQ", "SQ", "ILW", "ISW"):                 # bits 20..16 ft / it, 15..11 fs / is, 10..0 imm
+        op = {"LQ": 0, "SQ": 1, "ILW": 4, "ISW": 5}[name]
+        return (op << 25) | (g("dest") << 21) | ((g("ft") | g("it")) << 16) | ((g("fs") | g("is_")) << 11) | \
+            (g("imm") & 0x7FF)
+    if name in ("LQI", "SQI", "LQD", "SQD", "ILWR", "ISWR"):
+        code = {"LQI": 52, "SQI": 53, "LQD": 54, "SQD": 55, "ILWR": 62, "ISWR": 63}[name]
+        return lo_sp(code, dest=g("dest"), ft=g("ft") | g("it"), fs=g("fs") | g("is_"))
     if name in ("FMAND", "FMOR"):
         return ((0x1A if name == "FMAND" else 0x1B) << 25) | (g("it") << 16) | (g("is_") << 11)
     if name == "FMEQ":
@@ -200,9 +207,10 @@ def lanes(mask):
     return [i for i in range(4) if mask & (8 >> i)]
 
 
-def random_program(r, n=40, sub=True):
-    """[(lower, upper)] words; entry at 0. Shapes: random arithmetic / flag / Q / integer instructions, forward
-    branches with ordinary delay slots, an optional BAL subroutine (ending with JR vi15), E-bit end."""
+def random_program(r, n=40, sub=True, mem=0.0):
+    """[(lower, upper)] words; entry at 0. Shapes: random arithmetic / flag / Q / integer / data-memory instructions,
+    forward branches with ordinary delay slots, an optional BAL subroutine (ending with JR vi15), E-bit end. mem: the
+    extra share of lower instructions that are data-memory operations."""
     body = []                                     # entries: (lower, upper) or ("BR", kind) placeholders
     vf = lambda: r.randrange(1, 32)
     vi = lambda: r.randrange(1, 14)
@@ -245,11 +253,15 @@ def random_program(r, n=40, sub=True):
             elif kind < 0.7:
                 lw = lo(r.choice(["DIV", "SQRT", "RSQRT", "WAITQ"]), ft=r.choice([0, vf()]), fs=r.choice([0, vf()]),
                         ftf=r.randrange(4), fsf=r.randrange(4))
+            elif kind < 0.78:
+                lw = _random_memop(r, vf, vi, dest)
             elif kind < 0.9:
                 nm = r.choice(["MOVE", "MR32", "MFIR", "MTIR"])
                 lw = lo(nm, dest=dest(), ft=vf(), fs=r.choice([0, vf()]), is_=vi(), it=vi(), fsf=r.randrange(4))
             else:
                 lw, uw = r.getrandbits(32), uw | (1 << 31)      # LOI
+        if r.random() < mem and not (uw >> 31):
+            lw = _random_memop(r, vf, vi, dest)
         if lw != LOWER_NOP and not (uw >> 31) and _vf_dst_lo(lw) and _vf_dst_lo(lw) == _vf_dst_up(uw):
             lw = LOWER_NOP                           # upper and lower must not write the same VF
         body.append((lw, uw))
@@ -287,6 +299,18 @@ def random_program(r, n=40, sub=True):
             t = min(end, at + 2 + r.randrange(0, 6))
             prog[at] = (lo(item[1], it=r.randrange(0, 14), is_=r.randrange(0, 14), imm=t - (at + 1)), up("NOP"))
     return prog
+
+
+def _random_memop(r, vf, vi, dest):
+    """a VU data-memory instruction; addresses mostly near quadword 0 (VI00 + small imm) so loads meet stores"""
+    nm = r.choice(["LQ", "SQ", "ILW", "ISW", "LQI", "SQI", "LQD", "SQD", "ILWR", "ISWR"])
+    one = 8 >> r.randrange(4)
+    if nm in ("LQ", "LQI", "LQD"):
+        return lo(nm, dest=dest(), ft=r.choice([0, vf(), vf()]), is_=r.choice([0, 0, vi()]), imm=r.randrange(-4, 12))
+    if nm in ("SQ", "SQI", "SQD"):
+        return lo(nm, dest=dest(), fs=r.choice([0, vf(), vf()]), it=r.choice([0, 0, vi()]), imm=r.randrange(-4, 12))
+    return lo(nm, dest=one if nm in ("ILW", "ILWR") else dest(), it=r.choice([0, vi()]), is_=r.choice([0, 0, vi()]),
+              imm=r.randrange(-4, 12))
 
 
 def _vf_dst_up(uw):
@@ -331,10 +355,14 @@ def random_state(r):
     return {"vf": [[0, 0, 0, ONE]] + [[random_word(r) for _ in range(4)] for _ in range(31)],
             "acc": [random_word(r) for _ in range(4)], "vi": [0] + [r.getrandbits(16) for _ in range(15)],
             "i": random_word(r), "q": random_word(r), "mac": r.getrandbits(8), "clip": r.getrandbits(24),
-            "status": r.getrandbits(12)}
+            "status": r.getrandbits(12), "mem": [random_word(r) for _ in range(1024)]}
 
 
 # ---------------------------------------------------------------------------------------------- reference simulator
+class Vu1Window(Exception):
+    """a data-memory address with bit 0x400: VU0's window on VU1's registers (the translator stops there)"""
+
+
 class Sim:
     def __init__(self, code):
         from ps2rc.vu.micro_gen_isa import decode_program
@@ -350,6 +378,7 @@ class Sim:
         self.I, self.Q = st["i"], st["q"]
         self.mac = st["mac"]                 # visible MAC (16 bits; Z/S modelled)
         self.clip = st["clip"]               # visible clip register
+        self.mem = list(st.get("mem", [0] * 1024))   # VU0 data memory, 1024 words (quadword index & 0xFF)
         run_mac, run_clip = self.mac, self.clip
         cycle = 0
         fmac = []                            # [s, writes [(reg, mask)], mac snapshot, clip value or None]
@@ -367,11 +396,13 @@ class Sim:
             lname = lo.name if lo is not None else "LOI"
             lo_pipe = None
             if lo is not None:
-                if lname in ("MOVE", "MR32", "MFIR", "FMAND", "FMOR", "FMEQ", "FCAND", "FCOR", "FCEQ", "FCGET"):
-                    lo_pipe = "fmac" if not (lname in ("MOVE", "MR32", "MFIR") and lo.ft == 0) else None
+                if lname in ("MOVE", "MR32", "MFIR", "LQ", "LQI", "LQD", "FMAND", "FMOR", "FMEQ", "FCAND", "FCOR",
+                             "FCEQ", "FCGET"):
+                    lo_pipe = "fmac" if not (lname in ("MOVE", "MR32", "MFIR", "LQ", "LQI", "LQD") and lo.ft == 0) \
+                        else None
                 elif lname in ("DIV", "SQRT", "RSQRT", "WAITQ"):
                     lo_pipe = "fdiv"
-                if lo_pipe or lname == "MTIR":
+                if lo_pipe or lname in ("MTIR", "SQ", "SQI", "SQD"):
                     reads += lo.vf_reads()
             for reg, mask in reads:
                 if not reg:
@@ -438,6 +469,33 @@ class Sim:
                 elif lname == "MTIR":
                     setvi(lo.it, self.rd(lo.fs, lo.fsf))
                     ialu = lo.it
+                elif lname in ("LQ", "SQ", "ILW", "ISW", "LQI", "SQI", "LQD", "SQD", "ILWR", "ISWR"):
+                    rv = lambda r_: vi[r_] if r_ else 0
+                    base = lo.it if lname in ("SQ", "SQI", "SQD") else lo.is_
+                    a = rv(base) + (lo.imm if lname in ("LQ", "SQ", "ILW", "ISW") else 0)
+                    if lname in ("LQD", "SQD"):
+                        a -= 1
+                    if a & 0x400:
+                        raise Vu1Window(a & 0xFFFF)
+                    a &= 0xFF
+                    if lname in ("LQ", "LQI", "LQD"):
+                        for i in lanes(lo.dest) if lo.ft else []:          # a load into VF00 is dropped
+                            lout.append((lo.ft, i, self.mem[4 * a + i]))
+                    elif lname in ("SQ", "SQI", "SQD"):
+                        for i in lanes(lo.dest):
+                            self.mem[4 * a + i] = self.rd(lo.fs, i)
+                    elif lname in ("ILW", "ILWR"):
+                        setvi(lo.it, self.mem[4 * a + lanes(lo.dest)[0]] if lo.dest else self.mem[4 * a])
+                        ialu = lo.it or None
+                    else:                                       # ISW / ISWR
+                        for i in lanes(lo.dest):
+                            self.mem[4 * a + i] = rv(lo.it) & 0xFFFF
+                    if lname in ("LQI", "LQD") and lo.is_:
+                        setvi(lo.is_, rv(lo.is_) + (1 if lname == "LQI" else -1))
+                        ialu = lo.is_
+                    elif lname in ("SQI", "SQD") and lo.it:
+                        setvi(lo.it, rv(lo.it) + (1 if lname == "SQI" else -1))
+                        ialu = lo.it
                 elif lname in ("IADD", "ISUB", "IAND", "IOR"):
                     a, b = (vi[lo.is_] if lo.is_ else 0), (vi[lo.it] if lo.it else 0)
                     setvi(lo.id_, {"IADD": a + b, "ISUB": a - b, "IAND": a & b, "IOR": a | b}[lname])
@@ -529,7 +587,7 @@ class Sim:
                     if last_q is not None:
                         self.Q = last_q
                     return {"vf": self.vf, "acc": self.acc, "vi": self.vi, "i": self.I, "q": self.Q,
-                            "mac": self.mac, "clip": self.clip, "tpc": npc}
+                            "mac": self.mac, "clip": self.clip, "tpc": npc, "mem": self.mem}
             pc = npc
         raise RuntimeError("program did not end")
 

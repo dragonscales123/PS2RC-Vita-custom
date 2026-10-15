@@ -706,6 +706,9 @@ static inline void mmi_phmadh(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R590
 #define VU0_MSUB 4
 #define VU0_INLINE static inline __attribute__((always_inline))
 
+/* VU0 data memory (4 KB) for translated VU0 micro programs (LQ / SQ / ILW / ISW ...): set by the embedding (the HLE
+   core: its VU memory at 0x11004000; test harnesses: their own buffer) */
+extern uint8_t *rt_vu0_mem;
 /* lane i (0 = x .. 3 = w) of VF[n] (VF00 constant), or the I/Q register */
 VU0_INLINE uint32_t vu0_lane(const R5900Ctx *c, int n, int i)
 {

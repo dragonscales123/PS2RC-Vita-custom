@@ -51,6 +51,7 @@ void hle_mmio_init(void)
         vumem = hle_plat_big_alloc(0x10000);
         gspriv = hle_plat_big_alloc(0x2000);
     }
+    rt_vu0_mem = vumem + 0x4000;                     /* VU0 data memory for translated micro programs */
     rt_cpcond0_hook = cpcond0;
     R(0xF520) = 0x1201;                              /* D_ENABLER: DMA enabled (ps2sdk default value) */
     R(0xF590) = 0x1201;

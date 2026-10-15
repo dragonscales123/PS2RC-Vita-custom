@@ -20,7 +20,10 @@ How (all decided at translation time, nothing interpreted at run time):
      only where the paths to that exit may have written it), the flag / Q producers as locals; a dispatcher
      `int SYM(R5900Ctx *c, uint32_t addr)` (byte address of the entry, as VCALLMS passes it; returns 1 for an
      unknown address) and `int SYM_is_code(const void *code, uint32_t nbytes)` (FNV-1a check of an uploaded copy).
-  Not supported (refused with a message, never guessed): VU data memory (LQ/SQ/ILW/...), XGKICK/XTOP, EFU (P),
+  VU data memory: LQ/SQ/ILW/ISW and the I/D/R forms on the 4 KB at rt_vu0_mem (quadword index & 0xFF; loads into VF
+  take the FMAC pipe as MOVE, the stepped / loaded VI registers the integer pipe). An address with bit 0x400 (VU0's
+  window on VU1's registers) is rt_fatal("vu0 data address in the VU1 register window", byte pc, address).
+  Not supported (refused with a message, never guessed): XGKICK/XTOP, EFU (P),
   status-flag instructions, FCSET, MAX/MINI/FTOI, the R register, a branch that reads a VI written by the integer
   op right before it, a branch in a delay slot, D/T bits, programs whose expansion does not converge.
 The output is code translated from the microcode it was generated from: generate it on the user's machine.
@@ -30,6 +33,7 @@ from dataclasses import dataclass, field
 
 from .micro_gen_isa import decode_program, text, XYZW
 
+MEMOPS = ("LQ", "SQ", "ILW", "ISW", "LQI", "SQI", "LQD", "SQD", "ILWR", "ISWR")
 FDIV_LAT = {"DIV": 7, "SQRT": 7, "RSQRT": 13}
 MAX_NODES = 20000
 
@@ -127,8 +131,7 @@ class Expander:
         if u.base in ("MAX", "MINI", "FTOI"):
             raise Unsupported("0x%03x: %s not supported (semantics not verified)" % (m.index, u.name))
         lname = lo.name if lo is not None else "LOI"
-        if lname in ("LQ", "SQ", "ILW", "ISW", "LQI", "SQI", "LQD", "SQD", "ILWR", "ISWR", "XTOP", "XITOP", "XGKICK",
-                     "MFP", "WAITP", "RNEXT", "RGET", "RINIT", "RXOR", "FSEQ", "FSSET", "FSAND", "FSOR", "FCSET") \
+        if lname in ("XTOP", "XITOP", "XGKICK", "MFP", "WAITP", "RNEXT", "RGET", "RINIT", "RXOR", "FSEQ", "FSSET", "FSAND", "FSOR", "FCSET") \
                 or lname.startswith("E"):
             raise Unsupported("0x%03x: %s not supported" % (m.index, lname))
         if s.br and s.br[0] == 1 and lo is not None and lo.is_branch:
@@ -139,13 +142,14 @@ class Expander:
         reads = list(u.vf_reads()) if up_fmac else []
         lo_pipe = None
         if lo is not None:
-            if lname in ("MOVE", "MR32", "MFIR", "FMAND", "FMOR", "FMEQ", "FCAND", "FCOR", "FCEQ", "FCGET"):
-                lo_pipe = "fmac"
-                if lname in ("MOVE", "MR32", "MFIR") and lo.ft == 0:
+            if lname in ("MOVE", "MR32", "MFIR", "LQ", "LQI", "LQD", "FMAND", "FMOR", "FMEQ", "FCAND", "FCOR", "FCEQ",
+                         "FCGET"):
+                lo_pipe = "fmac"                          # loads into VF: the FMAC pipe, as MOVE
+                if lname in ("MOVE", "MR32", "MFIR", "LQ", "LQI", "LQD") and lo.ft == 0:
                     lo_pipe = None
             elif lname in FDIV_LAT or lname == "WAITQ":
                 lo_pipe = "fdiv"
-            reads += lo.vf_reads() if lo_pipe in ("fmac", "fdiv") or lname == "MTIR" else []
+            reads += lo.vf_reads() if lo_pipe in ("fmac", "fdiv") or lname in ("MTIR", "SQ", "SQI", "SQD") else []
         d = self._stall(fmac, reads)
         if lo_pipe == "fdiv" and fdiv and fdiv[0] + d < fdiv[1]:
             d = fdiv[1] - fdiv[0]
@@ -196,7 +200,14 @@ class Expander:
                 vi_written = lo.it
             elif lname in ("BAL", "JALR"):
                 vi_written = lo.it
-            if lname in ("IADD", "ISUB", "IADDI", "IAND", "IOR", "IADDIU", "ISUBIU", "MTIR") and vi_written:
+            elif lname in ("ILW", "ILWR"):
+                vi_written = lo.it
+            elif lname in ("LQI", "LQD"):                 # the address register steps
+                vi_written = lo.is_
+            elif lname in ("SQI", "SQD"):
+                vi_written = lo.it
+            if lname in ("IADD", "ISUB", "IADDI", "IAND", "IOR", "IADDIU", "ISUBIU", "MTIR", "ILW", "ILWR", "LQI", "LQD",
+                         "SQI", "SQD") and vi_written:
                 last_ialu = vi_written
             if vi_written:
                 links.pop(vi_written, None)
@@ -294,8 +305,14 @@ def _defs(m):
             vi = lo.it
         elif nm in ("FMEQ", "FCAND", "FCOR", "FCEQ"):
             vi = 1
+        elif nm in ("ILW", "ILWR", "SQI", "SQD"):
+            vi = lo.it
+        elif nm in ("LQI", "LQD"):
+            vi = lo.is_
         if vi:
             out.add(("vi", vi, 0))
+        if nm in ("SQ", "SQI", "SQD", "ISW", "ISWR"):
+            out.add(("mem", 0, 0))
     if m.ibit:
         out.add(("I", 0, 0))
     if u.base == "CLIP":
@@ -321,9 +338,9 @@ def _clean_out(m, inset):
     if lo is not None and lo.name in ("MOVE", "MR32") and lo.ft:
         for i in _lanes(lo.dest):
             raw[("vf", lo.ft, i)] = ("vf", lo.fs, i if lo.name == "MOVE" else (i + 1) & 3)
-    if lo is not None and lo.name == "MFIR" and lo.ft:
+    if lo is not None and lo.name in ("MFIR", "LQ", "LQI", "LQD") and lo.ft:
         for i in _lanes(lo.dest):
-            raw[("vf", lo.ft, i)] = None
+            raw[("vf", lo.ft, i)] = None                  # integers / memory bits: not known to be clean
     new = set(s)
     for k, src in raw.items():                    # raw copies: clean iff the source lane is clean (VF00 is)
         if src is not None and (src[1] == 0 or src in s):
@@ -426,7 +443,7 @@ class Emit:
                 for r in (lo.is_, lo.it):
                     if r and lo.name in ("IADD", "ISUB", "IAND", "IOR", "IADDI", "IADDIU", "ISUBIU", "IBEQ", "IBNE",
                                          "IBLTZ", "IBGTZ", "IBLEZ", "IBGEZ", "JR", "JALR", "FMAND", "FMOR",
-                                         "FMEQ", "MFIR"):
+                                         "FMEQ", "MFIR") + MEMOPS:
                         uses.add(("vi", r, 0))
         # producers referenced; for MAC also which bits (a lane's Z/S bits: x 0x88, y 0x44, z 0x22, w 0x11)
         mac_bits, clip_need, q_need = {}, set(), set()
@@ -662,6 +679,49 @@ class Emit:
                       "IBGEZ": "%s >= 0" % a}[nm]
             elif nm in ("BAL", "JALR") and lo.it:
                 post.append("vi%d = %du;" % (lo.it, m.index + 2))
+            elif nm in MEMOPS:
+                # VU0 data memory (rt_vu0_mem): quadword index (VI + imm) & 0xFF; loads / stores read the old registers
+                if nm in ("LQ", "ILW", "ISW"):
+                    a = "(%s + %du)" % (vi(lo.is_), lo.imm & 0xFFFF)
+                elif nm == "SQ":
+                    a = "(%s + %du)" % (vi(lo.it), lo.imm & 0xFFFF)
+                elif nm in ("LQI", "ILWR", "ISWR"):
+                    a = vi(lo.is_)
+                elif nm == "LQD":
+                    a = "(%s - 1u)" % vi(lo.is_)
+                elif nm == "SQI":
+                    a = vi(lo.it)
+                else:                                     # SQD
+                    a = "(%s - 1u)" % vi(lo.it)
+                # VU0 quadword addresses with bit 0x400 reach VU1's registers (not modelled): stop, never wrap
+                fatal = "rt_fatal(c, \"vu0 data address in the VU1 register window\", 0x%xu, " % (8 * m.index)
+                base = lo.it if nm in ("SQ", "SQI", "SQD") else lo.is_
+                if base == 0:                             # VI00: the address is known here
+                    k = ((lo.imm if nm in ("LQ", "SQ", "ILW", "ISW") else 0) - (nm in ("LQD", "SQD"))) & 0xFFFF
+                    if k & 0x400:
+                        w("        %s0x%xu);\n" % (fatal, k))
+                    w("        const u32 ma = 0x%xu;\n" % (k & 0xFF))
+                else:
+                    w("        const u32 ma0 = %s & 0xFFFFu;\n" % a)
+                    w("        if (ma0 & 0x400u) %sma0);\n" % fatal)
+                    w("        const u32 ma = ma0 & 0xFFu;\n")
+                if nm in ("LQ", "LQI", "LQD") and lo.ft:
+                    for i in _lanes(lo.dest):
+                        post.append("%s = U(VML(ma, %d));" % (_v(lo.ft, i), i))
+                elif nm in ("SQ", "SQI", "SQD"):
+                    for i in _lanes(lo.dest):
+                        x = ("B(%s)" % _v(lo.fs, i)) if lo.fs else ("0x3F800000u" if i == 3 else "0u")
+                        w("        VMS(ma, %d, %s);\n" % (i, x))
+                elif nm in ("ILW", "ILWR") and lo.it:
+                    i = _lanes(lo.dest)[0] if lo.dest else 0
+                    w("        vi%d = VML(ma, %d) & 0xFFFFu;\n" % (lo.it, i))
+                elif nm in ("ISW", "ISWR"):
+                    for i in _lanes(lo.dest):
+                        w("        VMS(ma, %d, %s & 0xFFFFu);\n" % (i, vi(lo.it)))
+                if nm in ("LQI", "LQD") and lo.is_:
+                    w("        vi%d = (%s %s 1u) & 0xFFFFu;\n" % (lo.is_, vi(lo.is_), "+" if nm == "LQI" else "-"))
+                elif nm in ("SQI", "SQD") and lo.it:
+                    w("        vi%d = (%s %s 1u) & 0xFFFFu;\n" % (lo.it, vi(lo.it), "+" if nm == "SQI" else "-"))
         # ---------------------------------------------------------------- commit
         for name, e, dst, i in tmp:
             if dst:
@@ -744,6 +804,8 @@ typedef float mg_f32a __attribute__((may_alias));
 #define MG_INLINE static inline __attribute__((always_inline))
 MG_INLINE float U(u32 x) { float f; memcpy(&f, &x, 4); return f; }
 MG_INLINE u32 B(float f) { u32 u; memcpy(&u, &f, 4); return u; }
+MG_INLINE u32 VML(u32 qw, int lane) { u32 v; memcpy(&v, rt_vu0_mem + (qw << 4) + 4 * lane, 4); return v; }
+MG_INLINE void VMS(u32 qw, int lane, u32 v) { memcpy(rt_vu0_mem + (qw << 4) + 4 * lane, &v, 4); }
 MG_INLINE float LDF(u32 x) { return U(x); }
 #define STF(dst, f) ((dst) = B(f))
 MG_INLINE float CLF(float x) { return U(vu0_clamp(B(x))); }      /* operand clamp of a value not computed here */

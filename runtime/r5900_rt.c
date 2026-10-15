@@ -2,6 +2,8 @@
  * the EE syscall table (handlers are HLE, installed by the platform layer); the VU0 micro-call and CPCOND0 hooks. */
 #include "r5900_rt.h"
 
+uint8_t *rt_vu0_mem;                    /* VU0 data memory (4 KB), set by the embedding */
+
 int rc_overlay_current;
 uint32_t rc_overlay_lo, rc_overlay_hi;
 rc_lookup_fn rc_overlay_lookup[RC_MAX_OVERLAYS];
