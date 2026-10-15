@@ -278,6 +278,10 @@ void hle_pack_trace(const char *name, uint32_t addr, R5900Ctx *c, int flags, int
                                          /* TRACE flags other than 1 / 8: the pack's debug views */
 int hle_pack_host_arg(int argc, char **argv, int *i) __attribute__((weak));   /* host harness options of the pack */
 void hle_pack_hitch_report(void) __attribute__((weak));   /* hitch report lines of the pack's timed hooks */
+/* graphics DMA (the pack's renderer boundary): every piece of data the DMAC sends to VIF0 (ch 0), VIF1 (1) or the
+   GIF (2), in order - tag = the chain tag when the channel has TTE set (its upper 64 bits are VIF codes), else NULL;
+   data = n quadwords (contiguous: a piece that wraps the MFIFO ring comes as two calls) */
+void hle_pack_gfx(int ch, const uint8_t *tag, const uint8_t *data, uint32_t n) __attribute__((weak));
 void hle_pack_frame_tick(void) __attribute__((weak));      /* a main-loop iteration starts */
 void hle_pack_timing_report(void) __attribute__((weak));  /* end of run: after the main-loop timing lines */
 /* real-time pacing of the main loop (the pack's frame cap / game-time modes): the core counts time charges while

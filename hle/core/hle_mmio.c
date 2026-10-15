@@ -181,6 +181,36 @@ static uint64_t tagword(uint32_t a)
 static int mfifo_drain(void) { static const int ch[4] = {-1, -1, 1, 2}; return ch[(R(0xE000) >> 2) & 3]; }
 static uint32_t ring(uint32_t a) { return (a & R(0xE040)) | R(0xE050); }
 
+/* hand one transfer's data to the pack's renderer boundary (hle_pack_gfx), splitting it where it wraps the MFIFO ring
+   or leaves memory */
+static void gfx_out(int ch, const uint8_t *tag, uint32_t addr, uint32_t n, int mfifo)
+{
+    if (!hle_pack_gfx) return;
+    if (tag) hle_pack_gfx(ch, tag, NULL, 0);
+    while (n) {
+        uint32_t k = n;
+        if (mfifo) {
+            addr = ring(addr);
+            uint32_t end = R(0xE050) + R(0xE040) + 16;     /* ring end */
+            if (addr + 16 * k > end) k = (end - addr) / 16;
+            if (!k) k = 1;
+        }
+        const uint8_t *p = dma_qw(addr);
+        if (!p) { addr += 16; n--; continue; }
+        if (!mfifo) {                                     /* contiguous host memory: RAM / SPR / VU regions */
+            uint32_t a = addr & 0x1FFFFFF0u, lim;
+            if ((addr & 0x80000000u) || (addr & 0x70000000u) == 0x70000000u || (a >= 0x10000000u && a < 0x10004000u))
+                lim = (0x4000u - (addr & 0x3FF0u)) / 16;
+            else if (a < hle_ram_end) lim = (hle_ram_end - a) / 16;
+            else lim = (0x11010000u - a) / 16;
+            if (k > lim) k = lim ? lim : 1;
+        }
+        hle_pack_gfx(ch, NULL, p, k);
+        addr += 16 * k;
+        n -= k;
+    }
+}
+
 static uint32_t chain_ret[16][2];
 static int chain_asp[16];
 static int chain_walk(int ch, int stall, uint32_t limit, int mfifo)
@@ -197,6 +227,7 @@ static int chain_walk(int ch, int stall, uint32_t limit, int mfifo)
         }
         uint64_t tag = tagword(tadr);
         uint32_t n = (uint32_t)(tag & 0xFFFF), id = (uint32_t)(tag >> 28) & 7, addr = (uint32_t)(tag >> 32);
+        uint32_t tag_at = tadr;
         lasttag = (uint32_t)tag & 0xFFFF0000u;
         switch (id) {
         case 0: madr = addr + 16 * n; tadr += 16; end = 1; break;                  /* refe */
@@ -215,6 +246,11 @@ static int chain_walk(int ch, int stall, uint32_t limit, int mfifo)
         default: madr = tadr + 16 + 16 * n; end = 1; break;                       /* end: TADR stays */
         }
         dma_qwords[ch] += n;
+        if (hle_pack_gfx) {
+            const uint8_t *tq = (chcr & 0x40) && ch < 2 ? dma_qw(mfifo ? ring(tag_at) : tag_at) : NULL;
+            uint32_t data = (id == 0 || id == 3 || id == 4) ? addr : tag_at + 16;
+            gfx_out(ch, tq, data, n, mfifo && !(id == 0 || id == 3 || id == 4));
+        }
         if ((tag >> 31) & 1 && (chcr & 0x80)) end = 1;                             /* IRQ bit with TIE */
     }
     R(b + 0x30) = tadr;
@@ -332,6 +368,7 @@ void hle_dma_kick(R5900Ctx *c, int ch)
     } else if (mode != 0 && (ch <= 2 || ch == 4)) {
         /* VIF0/VIF1/GIF/toIPU source chain (any MOD but normal, as the DMAC treats them) */
         dma_qwords[ch] += qwc;                       /* the packet before the first tag (MADR / QWC set by the game) */
+        if (qwc) gfx_out(ch, NULL, madr, qwc, 0);
         R(b + 0x10) = madr + 16 * qwc;
         R(b + 0x20) = 0;
         chain_asp[ch] = (int)((chcr >> 4) & 3);      /* ASP as the game set it (normally 0) */
@@ -346,7 +383,9 @@ void hle_dma_kick(R5900Ctx *c, int ch)
         dma_finish(ch);
         return;
     } else {
-        /* VIF0/VIF1/GIF/IPU/SIF: graphics/MPEG/IOP data is dropped; the transfer completes immediately */
+        /* VIF0/VIF1/GIF/IPU/SIF: graphics data goes to the pack (hle_pack_gfx), the rest is dropped; the transfer
+           completes immediately */
+        if (ch <= 2 && qwc) gfx_out(ch, NULL, madr, qwc, 0);
         dma_qwords[ch] += qwc;
         madr += 16 * qwc;
         if (ch == 2 && path3_masked) gif_fifo_parked = 1;
