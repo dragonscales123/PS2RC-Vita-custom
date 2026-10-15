@@ -149,11 +149,14 @@ static void spr_copy_to(uint32_t sadr, uint32_t madr, uint32_t qwc)        /* RA
         if (src) memcpy(hle_spr + ((sadr + 16 * i) & 0x3FF0u), src, 16);
     }
 }
-static void spr_copy_from(uint32_t sadr, uint32_t madr, uint32_t qwc)      /* SPR -> RAM */
+static int mfifo_drain(void);
+static uint32_t ring(uint32_t a);
+static void spr_copy_from(uint32_t sadr, uint32_t madr, uint32_t qwc)      /* SPR -> RAM (MFIFO: inside the ring) */
 {
-    if (x_dma_on()) { x_spr_copy(sadr, madr, qwc, 0); return; }
+    int mf = mfifo_drain() >= 0;
+    if (x_dma_on() && !mf) { x_spr_copy(sadr, madr, qwc, 0); return; }
     for (uint32_t i = 0; i < qwc; i++) {
-        uint8_t *dst = dma_qw(madr + 16 * i);
+        uint8_t *dst = dma_qw(mf ? ring(madr + 16 * i) : madr + 16 * i);
         if (dst) memcpy(dst, hle_spr + ((sadr + 16 * i) & 0x3FF0u), 16);
     }
 }
@@ -164,6 +167,75 @@ static uint64_t tagword(uint32_t a)
     uint8_t *p = dma_qw(a);
     if (p) memcpy(&v, p, 8);
     return v;
+}
+
+/* Source-chain walk of VIF0/VIF1/GIF/toIPU (the data is dropped): from the channel's TADR, tag by tag, leaving
+   MADR / TADR / the CHCR tag field where the DMAC leaves them (END leaves TADR on the END tag; REFE / REF / REFS step
+   past the tag; an IRQ tag with TIE ends the chain). limit != 0 (stall control, this channel the drain): no tag at
+   or beyond limit is read - the walk stalls there and resumes when the stall source has written further (the
+   DMAC stalls on REFS data beyond D_STADR; in a producer / consumer chain that is the same point). Returns 1 when
+   the chain ended, 0 when stalled. With stall set, D_STADR 0 (no source transfer yet) stalls at once. */
+/* MFIFO (D_CTRL.MFD = 2 VIF1 / 3 GIF): fromSPR writes into the ring [D_RBOR, D_RBOR + D_RBSR + 16) and the drain
+   walks its chain inside it, the ring wrapping; the drain waits while its TADR equals fromSPR's MADR (empty) */
+static int mfifo_drain(void) { static const int ch[4] = {-1, -1, 1, 2}; return ch[(R(0xE000) >> 2) & 3]; }
+static uint32_t ring(uint32_t a) { return (a & R(0xE040)) | R(0xE050); }
+
+static uint32_t chain_ret[16][2];
+static int chain_asp[16];
+static int chain_walk(int ch, int stall, uint32_t limit, int mfifo)
+{
+    uint32_t b = chan_base[ch], tadr = R(b + 0x30), madr = R(b + 0x10), chcr = R(b), lasttag = chcr & 0xFFFF0000u;
+    int guard = 0, end = 0;
+    while (!end && guard++ < 100000) {
+        if (mfifo) tadr = ring(tadr);
+        if ((stall && tadr >= limit) || (mfifo && tadr == limit)) {   /* stalled / the MFIFO is empty */
+            R(b + 0x30) = tadr;
+            R(b + 0x10) = madr;
+            R(b) = (chcr & 0xFFFFu) | lasttag;
+            return 0;
+        }
+        uint64_t tag = tagword(tadr);
+        uint32_t n = (uint32_t)(tag & 0xFFFF), id = (uint32_t)(tag >> 28) & 7, addr = (uint32_t)(tag >> 32);
+        lasttag = (uint32_t)tag & 0xFFFF0000u;
+        switch (id) {
+        case 0: madr = addr + 16 * n; tadr += 16; end = 1; break;                  /* refe */
+        case 1: madr = tadr + 16 + 16 * n; tadr = madr; break;                    /* cnt */
+        case 2: madr = tadr + 16 + 16 * n; tadr = addr; break;                    /* next */
+        case 3: case 4: madr = addr + 16 * n; tadr += 16; break;                  /* ref / refs */
+        case 5:                                                                   /* call */
+            madr = tadr + 16 + 16 * n;
+            if (chain_asp[ch] < 2) chain_ret[ch][chain_asp[ch]++] = madr;
+            tadr = addr;
+            break;
+        case 6:                                                                   /* ret */
+            madr = tadr + 16 + 16 * n;
+            if (chain_asp[ch]) tadr = chain_ret[ch][--chain_asp[ch]]; else { tadr = madr; end = 1; }
+            break;
+        default: madr = tadr + 16 + 16 * n; end = 1; break;                       /* end: TADR stays */
+        }
+        dma_qwords[ch] += n;
+        if ((tag >> 31) & 1 && (chcr & 0x80)) end = 1;                             /* IRQ bit with TIE */
+    }
+    R(b + 0x30) = tadr;
+    R(b + 0x10) = madr;
+    R(b) = (chcr & 0xFFFFu) | lasttag;
+    return 1;
+}
+
+/* stall control (D_CTRL STS / STD): the source channel's MADR after each transfer becomes D_STADR (0xE060); the drain
+   channel's chain stalls there */
+static int stall_source(void) { static const int ch[4] = {-1, 5, 8, 3}; return ch[(R(0xE000) >> 4) & 3]; }
+static int stall_drain(void) { static const int ch[4] = {-1, 1, 2, 6}; return ch[(R(0xE000) >> 6) & 3]; }
+static int drain_stalled = -1;                       /* the drain channel waiting at D_STADR, -1 = none */
+
+static void dma_finish(int ch)
+{
+    uint32_t b = chan_base[ch];
+    R(b) &= ~0x100u;                                 /* STR off */
+    R(b + 0x20) = 0;
+    if (ch == 2 && path3_masked) gif_fifo_parked = 1;
+    if (ch == 1) path3_masked = gif_fifo_parked = 0;
+    hle_dmac_raise(ch);
 }
 
 void hle_dma_kick(R5900Ctx *c, int ch)
@@ -256,6 +328,22 @@ void hle_dma_kick(R5900Ctx *c, int ch)
             }
             sadr = spr;
         }
+    } else if (mode != 0 && (ch <= 2 || ch == 4)) {
+        /* VIF0/VIF1/GIF/toIPU source chain (any MOD but normal, as the DMAC treats them) */
+        dma_qwords[ch] += qwc;                       /* the packet before the first tag (MADR / QWC set by the game) */
+        R(b + 0x10) = madr + 16 * qwc;
+        R(b + 0x20) = 0;
+        chain_asp[ch] = (int)((chcr >> 4) & 3);      /* ASP as the game set it (normally 0) */
+        if (chain_asp[ch] > 2) chain_asp[ch] = 0;
+        int stall = ch == stall_drain() && stall_source() >= 0;
+        int mf = ch == mfifo_drain();
+        if (!chain_walk(ch, stall && !mf, mf ? ring(R(0xD010)) : R(0xE060), mf)) {
+            drain_stalled = ch;                      /* STR stays set until the source has written enough */
+            return;
+        }
+        if (drain_stalled == ch) drain_stalled = -1;
+        dma_finish(ch);
+        return;
     } else {
         /* VIF0/VIF1/GIF/IPU/SIF: graphics/MPEG/IOP data is dropped; the transfer completes immediately */
         dma_qwords[ch] += qwc;
@@ -268,6 +356,22 @@ void hle_dma_kick(R5900Ctx *c, int ch)
     R(b + 0x20) = 0;
     R(b + 0x80) = sadr;
     hle_dmac_raise(ch);
+    if (ch == stall_source()) {                      /* stall control: the drain may go on up to here */
+        R(0xE060) = madr;
+        if (drain_stalled >= 0 && drain_stalled == stall_drain() && chain_walk(drain_stalled, 1, madr, 0)) {
+            int d = drain_stalled;
+            drain_stalled = -1;
+            dma_finish(d);
+        }
+    }
+    if (ch == 8 && mfifo_drain() >= 0) {             /* MFIFO: fromSPR wrote into the ring - the drain goes on */
+        R(b + 0x10) = ring(madr);
+        if (drain_stalled >= 0 && drain_stalled == mfifo_drain() && chain_walk(drain_stalled, 0, ring(madr), 1)) {
+            int d = drain_stalled;
+            drain_stalled = -1;
+            dma_finish(d);
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ EE register file */
