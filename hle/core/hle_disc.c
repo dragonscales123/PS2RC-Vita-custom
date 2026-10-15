@@ -68,6 +68,14 @@ static char *slurp(const char *path, size_t *len)
     return b;
 }
 
+static int whole = -1;                               /* index of the whole-image entry, -1 = none */
+
+static int cmp_lsn(const void *a, const void *b)
+{
+    const DiscFile *x = a, *y = b;
+    return x->lsn < y->lsn ? -1 : x->lsn > y->lsn;
+}
+
 int hle_disc_init(const char *dir, const char *mapfile, const char *metafile)
 {
     hle_disc_dir = dir;
@@ -97,7 +105,14 @@ int hle_disc_init(const char *dir, const char *mapfile, const char *metafile)
         line = nl ? nl + 1 : NULL;
     }
     free(text);
-    LOG("disc: %d files mapped from %s, files in %s\n", nfiles, mapfile, dir);
+    /* sorted by LSN for file_of_lsn; an entry at LSN 0 maps the whole image (no file starts in the system area):
+       it serves every sector no file covers - a game whose data lies outside the file system */
+    qsort(files, (size_t)nfiles, sizeof *files, cmp_lsn);
+    whole = -1;
+    for (int i = 0; i < nfiles; i++)
+        if (files[i].lsn == 0) whole = i;
+    LOG("disc: %d files mapped from %s, files in %s%s\n", nfiles, mapfile, dir,
+        whole >= 0 ? " (with a whole-image entry)" : "");
     return nfiles > 0;
 }
 
@@ -190,10 +205,12 @@ static DiscFile *file_of_lsn(uint32_t lsn)
         int mid = (lo + hi) / 2;
         if (files[mid].lsn <= lsn) { best = mid; lo = mid + 1; } else hi = mid - 1;
     }
-    if (best < 0) return NULL;
-    DiscFile *f = &files[best];
-    uint32_t nsect = (f->size + 2047) / 2048;
-    if (lsn >= f->lsn + (nsect ? nsect : 1)) return NULL;
+    DiscFile *f = best >= 0 ? &files[best] : NULL;
+    if (f) {
+        uint32_t nsect = (f->size + 2047) / 2048;
+        if (lsn >= f->lsn + (nsect ? nsect : 1)) f = NULL;
+    }
+    if (!f && whole >= 0 && lsn < (files[whole].size + 2047u) / 2048u) f = &files[whole];
     return f;
 }
 

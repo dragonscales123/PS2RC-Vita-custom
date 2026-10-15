@@ -202,7 +202,13 @@ HLE_SCE(_sceSifLoadModule)                                    /* _sceSifLoadModu
         RET(next_module_id++);
         return;
     }
-    LOG("IOP module load: %s (HLE: services provided by hle_iop.c)\n", gstr(ARG(0)));
+    char argtxt[160] = "";
+    for (uint32_t i = 0, k = 0; i < ARG(1) && i < 256 && k + 2 < sizeof argtxt; i++) {   /* NUL-separated args */
+        char ch = *(const char *)gptr(ARG(2) + i, 1);
+        argtxt[k++] = ch ? ch : '|';
+        argtxt[k] = 0;
+    }
+    LOG("IOP module load: %s args [%s] (HLE: services provided by hle_iop.c)\n", gstr(ARG(0)), argtxt);
     if (ARG(3)) sw_(ARG(3), 0);
     RET(next_module_id++);
 }
@@ -212,6 +218,15 @@ HLE_SCE(_sceSifLoadModuleBuffer)                                    /* _sceSifLo
     if (ARG(3)) sw_(ARG(3), 0);
     RET(next_module_id++);
 }
+/* sceSifStopModule(id, arglen, args, int *result) / sceSifUnloadModule(id): the IOP side of the core's modules has
+   nothing to stop; the module answers NO_RESIDENT_END (1: stopped, removable) and the call returns the id */
+HLE_SCE(sceSifStopModule)
+{
+    LOG("sceSifStopModule(%d) (HLE: nothing to stop)\n", SARG(0));
+    if (ARG(3)) sw_(ARG(3), 1);
+    RET(ARG(0));
+}
+HLE_SCE(sceSifUnloadModule) { LOG("sceSifUnloadModule(%d) (HLE)\n", SARG(0)); RET(ARG(0)); }
 static uint32_t iop_heap = 0x00100000;
 HLE_SCE(sceSifInitIopHeap) { RET(0); }                                     /* sceSifInitIopHeap */
 HLE_SCE(sceSifAllocIopHeap)                                                 /* sceSifAllocIopHeap(size): fake IOP address */
@@ -331,9 +346,44 @@ HLE_SCE(sceCdLayerSearchFile)                                                 /*
     RET(1);
 }
 HLE_SCE(sceCdSync) { RET(0); }                                     /* sceCdSync */
+/* sceCdRead(lsn, sectors, buf, mode): the sectors are copied at once through hle_disc (the disc map: a pack whose data
+   lies outside the file system maps the whole image as its last entry); then the callback of sceCdCallback runs with
+   SCECdFuncRead (1), before the call returns - so sceCdSync finds the read done. Only 2048-byte sectors
+   (mode->datapattern 0). Returns 1 = started, 0 = refused (logged). */
+HLE_SCE(sceCdRead)
+{
+    uint32_t lsn = ARG(0), n = ARG(1), buf = ARG(2), mode = ARG(3);
+    uint32_t pattern = mode ? (gw(mode) >> 16) & 0xFF : 0;
+    if (pattern != 0 || n == 0 || n > 0x10000) {
+        LOG("sceCdRead(lsn %u, %u sectors, buf %08x, datapattern %u) refused\n", lsn, n, buf, pattern);
+        RET(0);
+        return;
+    }
+    if (hle_disc_read_lsn(lsn, n, gptr(buf, n * 2048u)) != 0) {
+        LOG("sceCdRead(lsn %u, %u sectors) outside the disc map\n", lsn, n);
+        RET(0);
+        return;
+    }
+    VLOG("sceCdRead(lsn %u, %u sectors) -> %08x\n", lsn, n, buf);
+    if (cd_callback) hle_call_intr(cd_callback, 1, (uint32_t)c->r[28].d[0]);
+    RET(1);
+}
 HLE_SCE(sceCdSyncS) { RET(0); }                                     /* sceCdSyncS */
 HLE_SCE(sceCdMmode) { RET(1); }                                     /* sceCdMmode */
+HLE_SCE(sceCdChangeThreadPriority) { RET(1); }                /* sceCdChangeThreadPriority(prio): S-command 0x23 */
 HLE_SCE(sceCdStandby) { RET(1); }                                     /* sceCdStandby */
+/* drive state as the open-source PS2 SDK headers document it: the disc spins and the drive pauses after a read */
+HLE_SCE(sceCdStatus) { RET(0x0A); }                                   /* SCECdStatPause */
+HLE_SCE(sceCdGetError) { RET(0); }                                    /* SCECdErNO */
+HLE_SCE(sceCdGetDiskType) { RET(0x14); }                              /* SCECdPS2DVD */
+HLE_SCE(sceCdSeek) { RET(1); }                                        /* sceCdSeek(lsn): accepted */
+HLE_SCE(sceCdStop) { RET(1); }                                        /* sceCdStop: accepted */
+HLE_SCE(sceCdGetReadPos) { RET(0); }                                  /* sceCdGetReadPos: no read in flight */
+HLE_SCE(sceCdTrayReq)                                                 /* sceCdTrayReq(param, u32 *traycnt): no change */
+{
+    if (ARG(1)) sw_(ARG(1), 0);
+    RET(1);
+}
 HLE_SCE(sceCdBreak) { RET(1); }                                     /* sceCdBreak */
 HLE_SCE(sceCdReadDvdDualInfo)                                                 /* sceCdReadDvdDualInfo(int *on_dual, u32 *layer1) */
 {
