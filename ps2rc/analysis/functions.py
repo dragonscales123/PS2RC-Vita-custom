@@ -110,25 +110,55 @@ def _ends_function(code, a):
     return fl.kind in ("return", "jump_indirect", "eret") or (fl.kind == "jump" and i.mnem == "j")
 
 
+_CALLEE_SAVED = (16, 17, 18, 19, 20, 21, 22, 23, 30)
+
+
 def _code_address_seeds(code):
-    """Function addresses built in code: lui r,hi followed (within 8 instructions) by addiu/ori x,r,lo."""
+    """Function addresses built in code: lui r,hi followed by addiu/ori x,r,lo in the same straight-line stretch of up
+    to 32 instructions. A branch's or call's delay slot still belongs to the stretch (it runs before control moves);
+    a direct call does not end it when r is callee-saved (the value survives the call) - compilers schedule the
+    halves of an address that far apart, the low half in a call's delay slot."""
     seeds = set()
+
+    def low_half(j, r, hv):
+        if j.mnem in ("addiu", "ori") and j.ops[1][1] == r:
+            v = ((hv << 16) + j.ops[2][1]) if j.mnem == "addiu" else ((hv << 16) | j.ops[2][1])
+            return v & 0xFFFFFFFF
+        return None
+
+    def writes(j, r):
+        return bool(j.ops) and j.ops[0][0] == "r" and j.ops[0][1] == r
+
     for lo, hi in code.ranges:
         for a in range(lo, hi, 4):
             i, _ = code.get(a)
             if i.mnem != "lui":
                 continue
             r, hv = i.ops[0][1], i.ops[1][1]
-            for b in range(a + 4, min(a + 36, hi), 4):
+            b, end = a + 4, min(a + 4 * 33, hi)
+            while b < end:
                 j, fl = code.get(b)
-                if j.mnem in ("addiu", "ori") and j.ops[1][1] == r:
-                    v = ((hv << 16) + j.ops[2][1]) if j.mnem == "addiu" else ((hv << 16) | j.ops[2][1])
-                    v &= 0xFFFFFFFF
+                v = low_half(j, r, hv)
+                if v is not None:
                     if code.inside(v) and _plausible_start(code, v):
                         seeds.add(v)
                     break
-                if j.ops and j.ops[0][0] == "r" and j.ops[0][1] == r or fl.kind in _BLOCK_END:
+                if writes(j, r):
                     break
+                if fl.kind in _BLOCK_END:
+                    if b + 4 >= hi:
+                        break
+                    d, _ = code.get(b + 4)                 # the delay slot
+                    v = low_half(d, r, hv)
+                    if v is not None:
+                        if code.inside(v) and _plausible_start(code, v):
+                            seeds.add(v)
+                        break
+                    if fl.kind == "call" and r in _CALLEE_SAVED and not writes(d, r):
+                        b += 8                             # r survives the call: go on after the delay slot
+                        continue
+                    break
+                b += 4
     return seeds
 
 
