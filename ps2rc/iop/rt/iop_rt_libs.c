@@ -635,7 +635,7 @@ static void sio2_transfer(IopCpu *c)
         unsigned port = reg & 3, n = (reg >> 8) & 0x1FF, keep = (reg >> 18) & 0x1FF;
         uint8_t r[512];
         uint16_t b;
-        uint8_t st[4];
+        uint8_t st[4] = {0x80, 0x80, 0x80, 0x80};
         int present = port < 2 && pos < ni && ib[pos] == 0x01 && rt->cfg.pad_read &&
                       rt->cfg.pad_read(rt->cfg.pad_user, port, &b, st) == 0;
         if (present && pos + n <= ni) ds2_exchange(rt, port, ib + pos, n, r);
