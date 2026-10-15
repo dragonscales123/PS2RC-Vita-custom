@@ -70,6 +70,7 @@ const char *hle_plat_disc_root(void);                    /* directory of the dis
 uint16_t hle_plat_pad_read(uint8_t sticks[4]);
 
 /* ------------------------------------------------------------------ diagnostics / end of run */
+void hle_plat_frame(void) __attribute__((weak));         /* every vblank (optional: host RAM dumps) */
 void hle_plat_backtrace(void);                           /* host call chain of the running guest code, if any */
 void hle_plat_note_mmio(void *ra, uint32_t addr);        /* trap-set profiling (host): who accessed hardware */
 void hle_plat_exit(int code) __attribute__((noreturn));  /* after the core's final report */

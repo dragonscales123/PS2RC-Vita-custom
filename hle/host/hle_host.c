@@ -424,6 +424,28 @@ void hle_plat_exit(int code)
    past --max-seconds, is reported with the host backtrace of the stuck guest thread (the handler runs on its stack) */
 static int stuck_seconds = 60;
 static int sample_seconds;                       /* --sample N: log the running guest call chain every N s */
+/* --ram-dump COUNTER:LO:HI:DIR:F1,F2,...: when the guest's 64-bit counter at COUNTER reaches Fk, guest RAM [LO, HI)
+   goes to DIR/host_f<Fk>.bin (to compare with a reference emulator's snapshots at the same game frame) */
+static uint32_t dump_counter, dump_lo, dump_hi;
+static char dump_dir[300];
+static uint64_t dump_frames[16];
+static int dump_n, dump_next;
+
+void hle_plat_frame(void)
+{
+    if (dump_next >= dump_n) return;
+    uint64_t v;
+    memcpy(&v, hle_ram + (dump_counter & (HLE_RAM_SIZE - 1)), 8);
+    while (dump_next < dump_n && v >= dump_frames[dump_next]) {
+        char path[400];
+        snprintf(path, sizeof path, "%s/host_f%05llu.bin", dump_dir, (unsigned long long)dump_frames[dump_next]);
+        FILE *f = fopen(path, "wb");
+        if (f) { fwrite(hle_ram + dump_lo, 1, dump_hi - dump_lo, f); fclose(f); }
+        LOG("RAM dump at counter %llu (vtime %.3f s, frame %llu) -> %s\n", (unsigned long long)v,
+            (double)hle_vtime / EE_HZ, (unsigned long long)hle_frame, f ? path : "(cannot write)");
+        dump_next++;
+    }
+}
 static uint32_t sample_words[8];                 /* --sample-word [*]HEX: guest word (or the 4 words it points to) */
 static int sample_deref[8], n_sample_words;
 static void sample_dump(void)
@@ -556,6 +578,14 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--verbose") && i + 1 < argc) hle_verbose = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--stuck-seconds") && i + 1 < argc) stuck_seconds = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--sample") && i + 1 < argc) sample_seconds = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--ram-dump") && i + 1 < argc) {
+            char fl[400];
+            if (sscanf(argv[++i], "%x:%x:%x:%299[^:]:%399s", &dump_counter, &dump_lo, &dump_hi, dump_dir, fl) == 5 &&
+                dump_lo < dump_hi && dump_hi <= HLE_RAM_SIZE)
+                for (char *p = strtok(fl, ","); p && dump_n < 16; p = strtok(NULL, ","))
+                    dump_frames[dump_n++] = strtoull(p, 0, 10);
+            else fprintf(stderr, "--ram-dump COUNTER:LO:HI:DIR:F1,F2,... (hex addresses)\n");
+        }
         else if (!strcmp(argv[i], "--selftest")) hle_selftest_pending = 1;
         else if (!strcmp(argv[i], "--watch") && i + 1 < argc && hle_watch_n < 4)
             hle_watch_addr[hle_watch_n++] = (uint32_t)strtoul(argv[++i], 0, 16);

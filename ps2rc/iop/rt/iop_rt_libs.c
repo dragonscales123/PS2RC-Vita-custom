@@ -489,6 +489,9 @@ void iop_rt_vblank(IopRt *rt)
     }
 }
 
+/* sceCdStatus: the disc spins and the drive pauses between commands (SCECdStatPause), as on the EE side */
+static void cd_status(IopCpu *c) { RET(0x0A); }
+
 /* ------------------------------------------------------------------ SIF DMA (sifman, sifcmd) */
 
 /* sceSifSetDma(SifDmaTransfer_t *td, int count): td[i] = { IOP src, EE dest, size, attr }; the copies complete at
@@ -714,7 +717,8 @@ static const Ent table[] = {
     {"sysclib", 30, l_strncpy, "strncpy"}, {"sysclib", 32, l_strrchr, "strrchr"}, {"sysclib", 36, l_strtol, "strtol"},
     {"ioman", 4, io_open, "open"}, {"ioman", 5, io_close, "close"}, {"ioman", 6, io_read, "read"},
     {"ioman", 7, io_write, "write"}, {"ioman", 8, io_lseek, "lseek"},
-    {"cdvdman", 4, hle_one, "sceCdInit"}, {"cdvdman", 6, cd_read, "sceCdRead"}, {"cdvdman", 8, cd_zero, "sceCdGetError"},
+    {"cdvdman", 4, hle_one, "sceCdInit"}, {"cdvdman", 5, hle_one, "sceCdStandby"},
+    {"cdvdman", 28, cd_status, "sceCdStatus"}, {"cdvdman", 39, hle_one, "sceCdBreak"}, {"cdvdman", 6, cd_read, "sceCdRead"}, {"cdvdman", 8, cd_zero, "sceCdGetError"},
     {"cdvdman", 10, cd_search_file, "sceCdSearchFile"}, {"cdvdman", 11, cd_zero, "sceCdSync"},
     {"cdvdman", 12, cd_disk_type, "sceCdGetDiskType"}, {"cdvdman", 13, cd_disk_ready, "sceCdDiskReady"},
     {"cdvdman", 83, cd_read_dual_info, "sceCdReadDvdDualInfo"},
