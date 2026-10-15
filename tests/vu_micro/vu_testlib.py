@@ -193,6 +193,10 @@ def lo(name, **k):
         return ({"FCAND": 0x12, "FCOR": 0x13, "FCEQ": 0x10}[name] << 25) | (g("imm") & 0xFFFFFF)
     if name == "FCGET":
         return (0x1C << 25) | (g("it") << 16)
+    if name in ("FSEQ", "FSSET", "FSAND", "FSOR"):          # 12-bit imm: bit 11 in bit 21, bits 10..0 low
+        imm = g("imm") & 0xFFF
+        op = {"FSEQ": 0x14, "FSSET": 0x15, "FSAND": 0x16, "FSOR": 0x17}[name]
+        return (op << 25) | ((imm >> 11) << 21) | (g("it") << 16) | (imm & 0x7FF)
     if name in ("IBEQ", "IBNE", "IBLTZ", "IBGTZ", "IBLEZ", "IBGEZ", "B", "BAL"):
         op = {"IBEQ": 0x28, "IBNE": 0x29, "IBLTZ": 0x2C, "IBGTZ": 0x2D, "IBLEZ": 0x2E, "IBGEZ": 0x2F, "B": 0x20,
               "BAL": 0x21}[name]
@@ -207,10 +211,11 @@ def lanes(mask):
     return [i for i in range(4) if mask & (8 >> i)]
 
 
-def random_program(r, n=40, sub=True, mem=0.0):
+def random_program(r, n=40, sub=True, mem=0.0, loop=0):
     """[(lower, upper)] words; entry at 0. Shapes: random arithmetic / flag / Q / integer / data-memory instructions,
     forward branches with ordinary delay slots, an optional BAL subroutine (ending with JR vi15), E-bit end. mem: the
-    extra share of lower instructions that are data-memory operations."""
+    extra share of lower instructions that are data-memory operations. loop: the body runs `loop` times (counter
+    VI14, a backward IBNE): flag / Q producers of one iteration are still in flight in the next (pipelined loops)."""
     body = []                                     # entries: (lower, upper) or ("BR", kind) placeholders
     vf = lambda: r.randrange(1, 32)
     vi = lambda: r.randrange(1, 14)
@@ -271,6 +276,9 @@ def random_program(r, n=40, sub=True, mem=0.0):
             body.append(("BAL", 0))
     # resolve: every branch gets a NOP-lower instruction before it (no VI-delay hazard) and an ordinary delay slot
     prog = []
+    if loop:
+        prog.append((lo("IADDIU", it=14, is_=0, imm=loop), up("NOP")))
+    loop_start = len(prog)
     fixups = []
     for item in body:
         if item[0] == "BR" or item[0] == "BAL":
@@ -280,6 +288,12 @@ def random_program(r, n=40, sub=True, mem=0.0):
             prog.append((LOWER_NOP, up("ADD", 15, r.randrange(1, 32), r.randrange(32), r.randrange(32))))  # delay slot
             continue
         prog.append(item)
+    if loop:                                       # counter step, a NOP (no VI-delay hazard), IBNE back, delay slot
+        prog.append((lo("ISUBIU", it=14, is_=14, imm=1), up("NOP")))
+        prog.append((LOWER_NOP, up("NOP")))
+        at = len(prog)
+        prog.append((lo("IBNE", it=0, is_=14, imm=loop_start - (at + 1)), up("NOP")))
+        prog.append((LOWER_NOP, up("ADD", 15, r.randrange(1, 32), r.randrange(32), r.randrange(32))))
     end = len(prog)
     prog.append((LOWER_NOP, up("NOP", e=True)))
     prog.append((LOWER_NOP, up("NOP")))

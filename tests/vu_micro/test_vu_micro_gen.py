@@ -170,12 +170,12 @@ def _flat(st):
 @pytest.mark.wsl
 @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5, 6])
 @pytest.mark.parametrize("mode", ["memory", "locals"])
-@pytest.mark.parametrize("mem", [0.0, 0.4], ids=["mixed", "memory-dense"])
-def test_generated_c_matches_the_reference(tmp_path, seed, mode, mem):
+@pytest.mark.parametrize("mem,loop", [(0.0, 0), (0.4, 0), (0.0, 3)], ids=["mixed", "memory-dense", "loop"])
+def test_generated_c_matches_the_reference(tmp_path, seed, mode, mem, loop):
     r = rnd(seed)
     prog = None
     for attempt in range(20):                       # skip the (rare) programs the translator refuses
-        prog = random_program(r, n=80, mem=mem)
+        prog = random_program(r, n=40 if loop else 80, mem=mem, loop=loop)
         code = to_bytes(prog)
         try:
             src, stats = G.translate(code, [0], "tprog", mode)

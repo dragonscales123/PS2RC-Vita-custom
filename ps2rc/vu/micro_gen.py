@@ -23,9 +23,16 @@ How (all decided at translation time, nothing interpreted at run time):
   VU data memory: LQ/SQ/ILW/ISW and the I/D/R forms on the 4 KB at rt_vu0_mem (quadword index & 0xFF; loads into VF
   take the FMAC pipe as MOVE, the stepped / loaded VI registers the integer pipe). An address with bit 0x400 (VU0's
   window on VU1's registers) is rt_fatal("vu0 data address in the VU1 register window", byte pc, address).
-  Not supported (refused with a message, never guessed): XGKICK/XTOP, EFU (P),
-  status-flag instructions, FCSET, MAX/MINI/FTOI, the R register, a branch that reads a VI written by the integer
-  op right before it, a branch in a delay slot, D/T bits, programs whose expansion does not converge.
+  FTOI0/4/12/15: truncation toward zero, saturating (exponent-255 operands as +-FLT_MAX first); raw-bit results.
+  Status flag: the sticky Z / S bits (ZS 0x40, SS 0x80) collect the Z / S of every flag-setting FMAC when it retires
+  (as its MAC becomes visible), FSSET writes the sticky bits at issue; FSAND / FSOR / FSEQ read sticky Z/S and the
+  visible MAC's Z / S (bits 0, 1); any other status bit (U, O, I, D and their sticky bits) is refused.
+  VU1 (vu=1): data memory = the 16 KB at rt_vu1_mem (quadword & 0x3FF), XGKICK = rt_vu1_xgkick(c, quadword),
+  XTOP / XITOP = rt_vu1_top / rt_vu1_itop (set by the embedding's VIF1); the register file is c->vu0 of the context
+  the caller passes (the VU1 registers, a context of their own).
+  Not supported (refused with a message, never guessed): EFU (P), FCSET, MAX/MINI, the R register, a branch that
+  reads a VI written by the integer op right before it, a branch in a delay slot, D/T bits, programs whose expansion
+  does not converge; XGKICK / XTOP on VU0.
 The output is code translated from the microcode it was generated from: generate it on the user's machine.
 """
 import io
@@ -70,21 +77,48 @@ class Node:
     clip_src: int = -1
     q_src: int = -1
     mac_prev: int = -1             # run_mac before this instruction (OPMULA/OPMSUB keep-w)
+    key_mac: int = -1              # producer keys this instance writes (pc | slot << 16)
+    key_clip: int = -1
+    key_q: int = -1
     succ: list = field(default_factory=list)   # [(kind, node id or None)] kind: "next", "taken", "fall", "exit"
+    retired: list = field(default_factory=list)  # flag-setting FMAC pcs whose results retire at this instance
     exit_st: St = None             # pipeline drained at an exit
     tpc: int = 0
     cond: str = ""                 # branch condition (C) for "taken"
+
+
+def _pc(key):
+    return key & 0xFFFF
+
+
+def _slot(used, pc):
+    """the producer key for a new instance of pc: the smallest slot no live reference to pc uses"""
+    taken = {k >> 16 for k in used if k >= 0 and (k & 0xFFFF) == pc}
+    s = 0
+    while s in taken:
+        s += 1
+    return pc | (s << 16)
+
+
+def pname(prefix, key):
+    """C name of a producer's value: mac_045, mac_045_1 (slot 1), ..."""
+    return "%s_%03x" % (prefix, key & 0xFFFF) + ("_%d" % (key >> 16) if key >> 16 else "")
 
 
 def _age(fmac, d):
     return tuple((e[0] + d,) + e[1:] for e in fmac)
 
 
+STATUS_OK = 0xC3                     # status bits modelled: Z, S, ZS, SS
+
+
 class Expander:
-    def __init__(self, prog):
+    def __init__(self, prog, vu=0):
         self.p = prog
+        self.vu = vu
         self.nodes = []
         self.key = {}
+        self.uses_status = any(m.lo is not None and m.lo.name in ("FSSET", "FSAND", "FSOR", "FSEQ") for m in prog)
 
     def node(self, st):
         n = self.key.get(st)
@@ -128,12 +162,15 @@ class Expander:
         if m.dbit or m.tbit:
             raise Unsupported("0x%03x: D/T bit (debug break) not supported" % m.index)
         u, lo = m.up, m.lo
-        if u.base in ("MAX", "MINI", "FTOI"):
+        if u.base in ("MAX", "MINI"):
             raise Unsupported("0x%03x: %s not supported (semantics not verified)" % (m.index, u.name))
         lname = lo.name if lo is not None else "LOI"
-        if lname in ("XTOP", "XITOP", "XGKICK", "MFP", "WAITP", "RNEXT", "RGET", "RINIT", "RXOR", "FSEQ", "FSSET", "FSAND", "FSOR", "FCSET") \
-                or lname.startswith("E"):
-            raise Unsupported("0x%03x: %s not supported" % (m.index, lname))
+        if lname in ("MFP", "WAITP", "RNEXT", "RGET", "RINIT", "RXOR", "FCSET") or lname.startswith("E") or \
+                (self.vu == 0 and lname in ("XTOP", "XITOP", "XGKICK")):
+            raise Unsupported("0x%03x: %s not supported%s" % (m.index, lname, " on VU0" if lname[0] == "X" else ""))
+        if lname in ("FSAND", "FSOR", "FSEQ") and lo.imm & ~STATUS_OK & 0xFFF:
+            raise Unsupported("0x%03x: %s 0x%x reads status bits that are not modelled (U/O/I/D)" % (
+                m.index, lname, lo.imm))
         if s.br and s.br[0] == 1 and lo is not None and lo.is_branch:
             raise Unsupported("0x%03x: branch in a branch delay slot" % m.index)
         # 1. a new cycle; stalls
@@ -159,13 +196,17 @@ class Expander:
         # 2. retire
         mac_vis, clip_vis, q_vis = s.mac_vis, s.clip_vis, s.q_vis
         keep = []
+        n.retired = []
         for e in fmac:
             if e[0] >= 4:
                 mac_vis = e[2]
                 if e[3] != -2:
                     clip_vis = e[3]
+                if e[5]:
+                    n.retired.append(e[4])                # its Z / S reach the sticky status bits now
             else:
                 keep.append(e)
+
         fmac = tuple(keep)
         if fdiv and fdiv[0] >= fdiv[1]:
             q_vis, fdiv = fdiv[2], ()
@@ -173,17 +214,14 @@ class Expander:
         n.mac_prev = s.run_mac
         # 3. execute (static effects)
         run_mac, run_clip, q_run = s.run_mac, s.run_clip, s.q_run
+        # a new producer instance takes a slot that no live reference (visible, newest, in flight, snapshots) uses:
+        # readers name (pc, slot), so pipelined loops whose newer instance is in flight stay unambiguous
         if u.sets_mac():
-            run_mac = m.index
+            n.key_mac = _slot({mac_vis, run_mac} | {e[2] for e in fmac} | {e[4] for e in fmac}, m.index)
+            run_mac = n.key_mac
         if u.base == "CLIP":
-            run_clip = m.index
-        # a reader names its producer by pc: a newer instance of that pc still in flight would be ambiguous
-        if mac_vis >= 0 and any(e[4] == mac_vis and e[5] for e in fmac):
-            raise Unsupported("0x%03x: MAC of 0x%03x read while a newer instance is in flight" % (m.index, mac_vis))
-        if clip_vis >= 0 and any(e[3] == clip_vis for e in fmac):
-            raise Unsupported("0x%03x: clip of 0x%03x read while a newer instance is in flight" % (m.index, clip_vis))
-        if q_vis >= 0 and fdiv and fdiv[2] == q_vis:
-            raise Unsupported("0x%03x: Q of 0x%03x read while a newer instance is in flight" % (m.index, q_vis))
+            n.key_clip = _slot({clip_vis, run_clip} | {e[3] for e in fmac}, m.index)
+            run_clip = n.key_clip
         links = dict(s.links)
         last_ialu = 0
         vi_written = None
@@ -206,6 +244,10 @@ class Expander:
                 vi_written = lo.is_
             elif lname in ("SQI", "SQD"):
                 vi_written = lo.it
+            elif lname in ("XTOP", "XITOP", "FSAND", "FSOR"):
+                vi_written = lo.it
+            elif lname == "FSEQ":
+                vi_written = 1
             if lname in ("IADD", "ISUB", "IADDI", "IAND", "IOR", "IADDIU", "ISUBIU", "MTIR", "ILW", "ILWR", "LQI", "LQD",
                          "SQI", "SQD") and vi_written:
                 last_ialu = vi_written
@@ -217,8 +259,9 @@ class Expander:
                     raise Unsupported("0x%03x: branch reads vi%02d written by the integer op right before it (VI "
                                       "delay)" % (m.index, s.last_ialu))
         if lo_pipe == "fdiv" and lname != "WAITQ":
-            fdiv = (0, FDIV_LAT[lname], m.index)
-            q_run = m.index
+            n.key_q = _slot({q_vis, q_run} | ({fdiv[2]} if fdiv else set()), m.index)
+            fdiv = (0, FDIV_LAT[lname], n.key_q)
+            q_run = n.key_q
         if up_fmac or lo_pipe == "fmac":
             ws = []
             w = u.vf_write() if up_fmac else None
@@ -230,7 +273,8 @@ class Expander:
                     if w and w[0] == w2[0]:
                         raise Unsupported("0x%03x: upper and lower write vf%02d" % (m.index, w2[0]))
                     ws.append(w2)
-            fmac = fmac + ((0, tuple(ws), run_mac, m.index if u.base == "CLIP" else -2, m.index, u.sets_mac()),)
+            fmac = fmac + ((0, tuple(ws), run_mac, n.key_clip if u.base == "CLIP" else -2,
+                            n.key_mac if u.sets_mac() else m.index, u.sets_mac()),)
         # 4. control flow
         br = s.br
         eb = s.eb
@@ -305,10 +349,12 @@ def _defs(m):
             vi = lo.it
         elif nm in ("FMEQ", "FCAND", "FCOR", "FCEQ"):
             vi = 1
-        elif nm in ("ILW", "ILWR", "SQI", "SQD"):
+        elif nm in ("ILW", "ILWR", "SQI", "SQD", "XTOP", "XITOP", "FSAND", "FSOR"):
             vi = lo.it
         elif nm in ("LQI", "LQD"):
             vi = lo.is_
+        elif nm == "FSEQ":
+            vi = 1
         if vi:
             out.add(("vi", vi, 0))
         if nm in ("SQ", "SQI", "SQD", "ISW", "ISWR"):
@@ -335,6 +381,9 @@ def _clean_out(m, inset):
     elif u.base == "ABS":
         for i in _lanes(u.dest):
             raw[("vf", u.ft, i)] = ("vf", u.fs, i)
+    elif u.base == "FTOI":
+        for i in _lanes(u.dest):
+            raw[("vf", u.ft, i)] = None                   # integer bits
     if lo is not None and lo.name in ("MOVE", "MR32") and lo.ft:
         for i in _lanes(lo.dest):
             raw[("vf", lo.ft, i)] = ("vf", lo.fs, i if lo.name == "MOVE" else (i + 1) & 3)
@@ -406,13 +455,14 @@ def _v(r, i):
 
 
 class Emit:
-    def __init__(self, prog, sym, code, mode="memory"):
+    def __init__(self, prog, sym, code, mode="memory", vu=0):
         if mode not in ("memory", "locals"):
             raise ValueError("mode is 'memory' or 'locals'")
         self.p = prog
         self.sym = sym
         self.code = code
         self.mode = mode
+        self.vu = vu
 
     def lane(self, key, clean):
         kind, r, i = key
@@ -425,7 +475,7 @@ class Emit:
         return v if key in clean else "CLF(%s)" % v
 
     def entry_fn(self, entry):
-        ex = Expander(self.p)
+        ex = Expander(self.p, self.vu)
         root = ex.expand(entry)
         nodes = ex.nodes
         order, cin, win = dataflow(nodes, root)
@@ -443,7 +493,7 @@ class Emit:
                 for r in (lo.is_, lo.it):
                     if r and lo.name in ("IADD", "ISUB", "IAND", "IOR", "IADDI", "IADDIU", "ISUBIU", "IBEQ", "IBNE",
                                          "IBLTZ", "IBGTZ", "IBLEZ", "IBGEZ", "JR", "JALR", "FMAND", "FMOR",
-                                         "FMEQ", "MFIR") + MEMOPS:
+                                         "FMEQ", "MFIR", "XGKICK") + MEMOPS:
                         uses.add(("vi", r, 0))
         # producers referenced; for MAC also which bits (a lane's Z/S bits: x 0x88, y 0x44, z 0x22, w 0x11)
         mac_bits, clip_need, q_need = {}, set(), set()
@@ -459,13 +509,27 @@ class Emit:
             if n.exit_st is not None:
                 mac_bits[n.exit_st.run_mac] = 0xFF
                 q_need.add(n.exit_st.q_run)
+        # status: sticky Z / S from every retiring flag-setting FMAC (and those still in flight at an exit)
+        self.status = any(nodes[v].m.lo is not None and nodes[v].m.lo.name in ("FSSET", "FSAND", "FSOR", "FSEQ")
+                          for v in order)
+        if self.status:
+            for v in order:
+                n = nodes[v]
+                for pc in n.retired:
+                    mac_bits[pc] = 0xFF
+                if n.m.lo is not None and n.m.lo.name in ("FSAND", "FSOR", "FSEQ"):
+                    mac_bits[n.mac_src] = 0xFF
+                if n.exit_st is not None:
+                    for e in n.exit_st.fmac:
+                        if e[5]:
+                            mac_bits[e[4]] = 0xFF
         # OPMULA/OPMSUB keep the w bits of the previous MAC: that producer is needed for its w bits only
         changed = True
         while changed:
             changed = False
             for v in order:
                 n = nodes[v]
-                need = mac_bits.get(n.m.index, 0)
+                need = mac_bits.get(n.key_mac, 0)
                 if need & 0x11 and n.m.up.base in ("OPMULA", "OPMSUB"):
                     old = mac_bits.get(n.mac_prev, 0)
                     if old | (need & 0x11) != old:
@@ -507,6 +571,9 @@ class Emit:
         if -1 in mac_need:
             w("    const u32 mac_entry = c->vu0.vi[17];\n")
             helpers.append("mac_entry")
+        if self.status:
+            w("    u32 stky = c->vu0.vi[16] & 0xFC0u;\n")
+            helpers.append("stky")
         if any(n.m.up.base == "CLIP" for n in nodes) or clip_need:
             w("    u32 clip = c->vu0.vi[18];\n")
             helpers.append("clip")
@@ -516,15 +583,15 @@ class Emit:
         if -1 in q_need:
             w("    const u32 q_entry = c->vu0.vi[22];\n")
             helpers.append("q_entry")
-        for pc in sorted(x for x in mac_need if x >= 0):
-            w("    u32 mac_%03x = 0;\n" % pc)
-            helpers.append("mac_%03x" % pc)
-        for pc in sorted(x for x in clip_need if x >= 0):
-            w("    u32 clip_%03x = 0;\n" % pc)
-            helpers.append("clip_%03x" % pc)
-        for pc in sorted(x for x in q_need if x >= 0):
-            w("    float q_%03x = 0.0f;\n" % pc)
-            helpers.append("q_%03x" % pc)
+        for k in sorted(x for x in mac_need if x >= 0):
+            w("    u32 %s = 0;\n" % pname("mac", k))
+            helpers.append(pname("mac", k))
+        for k in sorted(x for x in clip_need if x >= 0):
+            w("    u32 %s = 0;\n" % pname("clip", k))
+            helpers.append(pname("clip", k))
+        for k in sorted(x for x in q_need if x >= 0):
+            w("    float %s = 0.0f;\n" % pname("q", k))
+            helpers.append(pname("q", k))
         w("    %s;\n" % "; ".join("(void)%s" % h for h in helpers))
         self.mac_need, self.clip_need, self.q_need = mac_need, clip_need, q_need
         # body: nodes in reverse post-order, fall-through where possible; labels only where something jumps
@@ -570,6 +637,8 @@ class Emit:
         L = lambda key: self.lane(key, clean)
         tmp = []
         mac_parts = []
+        if self.status and n.retired:
+            w("    stky |= %s;\n" % " | ".join("stsk(%s)" % pname("mac", k) for k in n.retired))
         # ---------------------------------------------------------------- upper: compute into temporaries
         if u.base in ("ADD", "SUB", "MUL", "MADD", "MSUB"):
             for i in _lanes(u.dest):
@@ -577,7 +646,7 @@ class Emit:
                 if u.src2 == "i":
                     b = "CLU(ireg)"
                 elif u.src2 == "q":
-                    b = ("q_%03x" % n.q_src) if n.q_src >= 0 else "CLU(q_entry)"
+                    b = pname("q", n.q_src) if n.q_src >= 0 else "CLU(q_entry)"
                 else:
                     b = L(("vf", u.ft, u.bc if u.bc >= 0 else i))
                 if u.base == "ADD":
@@ -612,6 +681,10 @@ class Emit:
             for i in _lanes(u.dest):
                 x = ("B(%s)" % _v(u.fs, i)) if u.fs else ("0x3F800000u" if i == 3 else "0u")
                 tmp.append(("u%d" % i, "U(%s & 0x7FFFFFFFu)" % x, _v(u.ft, i) if u.ft else None, i))
+        elif u.base == "FTOI":
+            for i in _lanes(u.dest):
+                x = ("B(%s)" % _v(u.fs, i)) if u.fs else ("0x3F800000u" if i == 3 else "0u")
+                tmp.append(("u%d" % i, "U(ftoi(%s, %d))" % (x, u.shift), _v(u.ft, i) if u.ft else None, i))
         w("    {\n")
         for name, e, dst, i in tmp:
             w("        const float %s = %s;\n" % (name, e))
@@ -645,7 +718,7 @@ class Emit:
                 w("        vi%d = (%s %s %du) & 0xFFFFu;\n" % (lo.it, vi(lo.is_), "+" if nm == "IADDIU" else "-",
                                                          lo.imm))
             elif nm in ("FMAND", "FMOR", "FMEQ"):
-                mac = ("mac_%03x" % n.mac_src) if n.mac_src >= 0 else "mac_entry"
+                mac = pname("mac", n.mac_src) if n.mac_src >= 0 else "mac_entry"
                 if nm == "FMAND" and lo.it:
                     w("        vi%d = %s & %s & 0xFFFFu;\n" % (lo.it, vi(lo.is_), mac))
                 elif nm == "FMOR" and lo.it:
@@ -653,7 +726,7 @@ class Emit:
                 elif nm == "FMEQ":
                     w("        vi1 = (%s & 0xFFFFu) == %s;\n" % (mac, vi(lo.is_)))
             elif nm in ("FCAND", "FCOR", "FCEQ", "FCGET"):
-                cl = ("clip_%03x" % n.clip_src) if n.clip_src >= 0 else "clip_entry"
+                cl = pname("clip", n.clip_src) if n.clip_src >= 0 else "clip_entry"
                 if nm == "FCAND":
                     w("        vi1 = (%s & 0x%xu) != 0;\n" % (cl, lo.imm))
                 elif nm == "FCOR":
@@ -669,9 +742,9 @@ class Emit:
                 else:
                     s_ = self.lane(("vf", lo.fs, lo.fsf), clean)
                     e = "%s(%s, %s)" % ("fdivq" if nm == "DIV" else "frsqrt", s_, t)
-                if m.index in self.q_need:                    # computed only when a reader / an exit uses it
+                if n.key_q in self.q_need:                    # computed only when a reader / an exit uses it
                     w("        const float qn = %s;\n" % e)
-                    post.append("q_%03x = qn;" % m.index)
+                    post.append("%s = qn;" % pname("q", n.key_q))
             elif nm in ("IBEQ", "IBNE", "IBLTZ", "IBGTZ", "IBLEZ", "IBGEZ"):
                 a = "(int16_t)%s" % vi(lo.is_)
                 br = {"IBEQ": "%s == %s" % (vi(lo.is_), vi(lo.it)), "IBNE": "%s != %s" % (vi(lo.is_), vi(lo.it)),
@@ -679,6 +752,21 @@ class Emit:
                       "IBGEZ": "%s >= 0" % a}[nm]
             elif nm in ("BAL", "JALR") and lo.it:
                 post.append("vi%d = %du;" % (lo.it, m.index + 2))
+            elif nm == "XGKICK":                              # VU1: the GIF packet at VI[is] (synchronous here)
+                w("        rt_vu1_xgkick(c, %s & 0x3FFu);\n" % vi(lo.is_))
+            elif nm in ("XTOP", "XITOP") and lo.it:
+                w("        vi%d = %s & 0x3FFu;\n" % (lo.it, "rt_vu1_top" if nm == "XTOP" else "rt_vu1_itop"))
+            elif nm == "FSSET":
+                w("        stky = 0x%xu;\n" % (lo.imm & 0xFC0))
+            elif nm in ("FSAND", "FSOR", "FSEQ"):
+                mac = pname("mac", n.mac_src) if n.mac_src >= 0 else "mac_entry"
+                st_ = "(stky | stzs(%s))" % mac
+                if nm == "FSAND" and lo.it:
+                    w("        vi%d = %s & 0x%xu;\n" % (lo.it, st_, lo.imm & 0xFFF))
+                elif nm == "FSOR" and lo.it:
+                    w("        vi%d = (%s | 0x%xu) & 0xFFFu;\n" % (lo.it, st_, lo.imm & 0xFFF))
+                elif nm == "FSEQ":
+                    w("        vi1 = (%s & 0xFFFu) == 0x%xu;\n" % (st_, lo.imm & 0xFFF))
             elif nm in MEMOPS:
                 # VU0 data memory (rt_vu0_mem): quadword index (VI + imm) & 0xFF; loads / stores read the old registers
                 if nm in ("LQ", "ILW", "ISW"):
@@ -696,7 +784,9 @@ class Emit:
                 # VU0 quadword addresses with bit 0x400 reach VU1's registers (not modelled): stop, never wrap
                 fatal = "rt_fatal(c, \"vu0 data address in the VU1 register window\", 0x%xu, " % (8 * m.index)
                 base = lo.it if nm in ("SQ", "SQI", "SQD") else lo.is_
-                if base == 0:                             # VI00: the address is known here
+                if self.vu == 1:                          # VU1: 16 KB, the address wraps
+                    w("        const u32 ma = %s & 0x3FFu;\n" % a)
+                elif base == 0:                           # VI00: the address is known here
                     k = ((lo.imm if nm in ("LQ", "SQ", "ILW", "ISW") else 0) - (nm in ("LQD", "SQD"))) & 0xFFFF
                     if k & 0x400:
                         w("        %s0x%xu);\n" % (fatal, k))
@@ -731,15 +821,15 @@ class Emit:
                 w("        %s\n" % p)
         if u.base == "CLIP":
             w("        clip = ((clip << 6) | cj) & 0xFFFFFFu;\n")
-            if m.index in self.clip_need:
-                w("        clip_%03x = clip;\n" % m.index)
-        if u.sets_mac() and m.index in self.mac_need:
-            need = self.mac_bits[m.index]
+            if n.key_clip in self.clip_need:
+                w("        %s = clip;\n" % pname("clip", n.key_clip))
+        if u.sets_mac() and n.key_mac in self.mac_need:
+            need = self.mac_bits[n.key_mac]
             parts = ["macl(B(u%d), %d)" % (i, i) for _, _, _, i in tmp if (0x88 >> i) & need]
             if u.base in ("OPMULA", "OPMSUB") and need & 0x11:
-                prev = ("mac_%03x" % n.mac_prev) if n.mac_prev >= 0 else "mac_entry"
+                prev = pname("mac", n.mac_prev) if n.mac_prev >= 0 else "mac_entry"
                 parts.append("(%s & 0x1111u)" % prev)
-            w("        mac_%03x = %s;\n" % (m.index, " | ".join(parts) or "0u"))
+            w("        %s = %s;\n" % (pname("mac", n.key_mac), " | ".join(parts) or "0u"))
         if m.ibit:
             w("        ireg = 0x%08xu;\n" % m.lower)
         if br is not None:
@@ -762,9 +852,15 @@ class Emit:
             elif kind == "clip":
                 w("    c->vu0.vi[18] = clip;\n")
         if st.run_mac >= 0:
-            w("    c->vu0.vi[17] = mac_%03x;\n" % st.run_mac)
+            w("    c->vu0.vi[17] = %s;\n" % pname("mac", st.run_mac))
         if st.q_run >= 0:
-            w("    c->vu0.vi[22] = B(q_%03x);\n" % st.q_run)
+            w("    c->vu0.vi[22] = B(%s);\n" % pname("q", st.q_run))
+        if self.status:                                   # the pipeline drains: in-flight FMACs reach the flags
+            late = [e[4] for e in st.fmac if e[5]]
+            last = late[-1] if late else st.mac_vis
+            mac = pname("mac", last) if last >= 0 else "mac_entry"
+            w("    c->vu0.vi[16] = (stky%s) | stzs(%s);\n" % ("".join(" | stsk(%s)" % pname("mac", p) for p in late),
+                                                         mac))
         w("    c->vu0.vi[26] = 0x%xu;\n    return;\n" % n.tpc)
 
     def file(self, entries):
@@ -779,7 +875,7 @@ class Emit:
           " * Needs the EE runtime's FPU mode (round toward zero + flush-to-zero) and -ffp-contract=off. */\n"
           % (self.sym, len(self.code), h))
         w("#include <string.h>\n#include \"r5900_rt.h\"\n\n")
-        w(PRELUDE)
+        w(PRELUDE.replace("rt_vu0_mem", "rt_vu0_mem" if self.vu == 0 else "rt_vu1_mem"))
         fns = []
         stats = []
         for e in entries:
@@ -830,6 +926,16 @@ MG_INLINE u32 clipj(u32 x, u32 y, u32 z, u32 w)
     if ((z & 0x7FFFFFFFu) > a) r |= (z >> 31) ? 32u : 16u;
     return r;
 }
+MG_INLINE u32 ftoi(u32 x, int shift)          /* toward zero, saturating; exponent 255 = +-FLT_MAX */
+{
+    if ((x & 0x7F800000u) == 0x7F800000u) x = (x & 0x80000000u) | 0x7F7FFFFFu;
+    float f = U(x) * (shift == 0 ? 1.0f : shift == 4 ? 16.0f : shift == 12 ? 4096.0f : 32768.0f);
+    if (f >= 2147483648.0f) return 0x7FFFFFFFu;
+    if (f <= -2147483648.0f) return 0x80000000u;
+    return (u32)(int32_t)f;
+}
+MG_INLINE u32 stsk(u32 mac) { return ((mac & 0xFu) ? 0x40u : 0u) | ((mac & 0xF0u) ? 0x80u : 0u); }  /* ZS, SS */
+MG_INLINE u32 stzs(u32 mac) { return ((mac & 0xFu) ? 1u : 0u) | ((mac & 0xF0u) ? 2u : 0u); }        /* Z, S */
 MG_INLINE u32 macl(u32 r, int lane)
 {
     u32 sh = 3u - (u32)lane;
@@ -839,13 +945,13 @@ MG_INLINE u32 macl(u32 r, int lane)
 """
 
 
-def translate(code, entries, sym, mode="memory"):
+def translate(code, entries, sym, mode="memory", vu=0):
     """microcode bytes, entry instruction indices, C name -> (C source, [(entry, instances)]).
     mode "memory": the VU0 register file stays in R5900Ctx (each lane read / written there, like the EE runtime's
     macro mode - cheap on the Allegrex's D-cache); "locals": every lane in a C local (loaded at the start, stored at
     the exits) - fewer memory operations, more live values."""
     prog = decode_program(code)
-    return Emit(prog, sym, code, mode).file(entries)
+    return Emit(prog, sym, code, mode, vu).file(entries)
 
 
 # ---------------------------------------------------------------------------------------------- VIF0 chain
@@ -956,6 +1062,7 @@ def main(argv=None):
     ap.add_argument("--entries", required=True, help="comma-separated VCALLMS byte addresses, e.g. 0x20,0x68")
     ap.add_argument("--sym", required=True, help="C name of the dispatcher (int SYM(R5900Ctx *, uint32_t))")
     ap.add_argument("-o", "--output", required=True)
+    ap.add_argument("--vu", type=int, default=0, choices=(0, 1), help="1: VU1 microcode")
     ap.add_argument("--mode", default="memory", choices=("memory", "locals"))
     ap.add_argument("--listing")
     ap.add_argument("--save-code")
@@ -981,7 +1088,7 @@ def main(argv=None):
             for m in decode_program(code):
                 f.write(text(m) + "\n")
     try:
-        c_src, stats = translate(code, entries, a.sym, a.mode)
+        c_src, stats = translate(code, entries, a.sym, a.mode, a.vu)
     except Unsupported as ex:
         print("cannot translate: %s" % ex)
         return 1
