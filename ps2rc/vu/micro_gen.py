@@ -30,9 +30,13 @@ How (all decided at translation time, nothing interpreted at run time):
   VU1 (vu=1): data memory = the 16 KB at rt_vu1_mem (quadword & 0x3FF), XGKICK = rt_vu1_xgkick(c, quadword),
   XTOP / XITOP = rt_vu1_top / rt_vu1_itop (set by the embedding's VIF1); the register file is c->vu0 of the context
   the caller passes (the VU1 registers, a context of their own).
-  Not supported (refused with a message, never guessed): EFU (P), FCSET, MAX/MINI, the R register, a branch that
-  reads a VI written by the integer op right before it, a branch in a delay slot, D/T bits, programs whose expansion
-  does not converge; XGKICK / XTOP on VU0.
+  MAX / MINI: the runtime's vu0_max / vu0_mini on the raw lanes (raw-bit results). R register: RINIT / RXOR / RGET /
+  RNEXT on c->vu0.vi[20] (the runtime's vu0_rinit / vu0_rxor / vu0_rnext). A branch right after an integer op that
+  writes one of its VI registers reads the new value, as PCSX2's microVU does (its VU interpreter reads the old one
+  for conditional branches; the hardware's behaviour is not known here); JR / JALR targets are known from BAL / JALR
+  links and from constants (IADDIU / ISUBIU / IADDI from VI00).
+  Not supported (refused with a message, never guessed): EFU (P), FCSET, a branch in a delay slot, D/T bits,
+  programs whose expansion does not converge; XGKICK / XTOP on VU0.
 The output is code translated from the microcode it was generated from: generate it on the user's machine.
 """
 import io
@@ -119,6 +123,7 @@ class Expander:
         self.nodes = []
         self.key = {}
         self.uses_status = any(m.lo is not None and m.lo.name in ("FSSET", "FSAND", "FSOR", "FSEQ") for m in prog)
+        self.jr_regs = {m.lo.is_ for m in prog if m.lo is not None and m.lo.name in ("JR", "JALR")}
 
     def node(self, st):
         n = self.key.get(st)
@@ -162,10 +167,8 @@ class Expander:
         if m.dbit or m.tbit:
             raise Unsupported("0x%03x: D/T bit (debug break) not supported" % m.index)
         u, lo = m.up, m.lo
-        if u.base in ("MAX", "MINI"):
-            raise Unsupported("0x%03x: %s not supported (semantics not verified)" % (m.index, u.name))
         lname = lo.name if lo is not None else "LOI"
-        if lname in ("MFP", "WAITP", "RNEXT", "RGET", "RINIT", "RXOR", "FCSET") or lname.startswith("E") or \
+        if lname in ("MFP", "WAITP", "FCSET") or lname.startswith("E") or \
                 (self.vu == 0 and lname in ("XTOP", "XITOP", "XGKICK")):
             raise Unsupported("0x%03x: %s not supported%s" % (m.index, lname, " on VU0" if lname[0] == "X" else ""))
         if lname in ("FSAND", "FSOR", "FSEQ") and lo.imm & ~STATUS_OK & 0xFFF:
@@ -179,14 +182,15 @@ class Expander:
         reads = list(u.vf_reads()) if up_fmac else []
         lo_pipe = None
         if lo is not None:
-            if lname in ("MOVE", "MR32", "MFIR", "LQ", "LQI", "LQD", "FMAND", "FMOR", "FMEQ", "FCAND", "FCOR", "FCEQ",
-                         "FCGET"):
+            if lname in ("MOVE", "MR32", "MFIR", "LQ", "LQI", "LQD", "RGET", "RNEXT", "FMAND", "FMOR", "FMEQ",
+                         "FCAND", "FCOR", "FCEQ", "FCGET"):
                 lo_pipe = "fmac"                          # loads into VF: the FMAC pipe, as MOVE
-                if lname in ("MOVE", "MR32", "MFIR", "LQ", "LQI", "LQD") and lo.ft == 0:
+                if lname in ("MOVE", "MR32", "MFIR", "LQ", "LQI", "LQD", "RGET", "RNEXT") and lo.ft == 0:
                     lo_pipe = None
             elif lname in FDIV_LAT or lname == "WAITQ":
                 lo_pipe = "fdiv"
-            reads += lo.vf_reads() if lo_pipe in ("fmac", "fdiv") or lname in ("MTIR", "SQ", "SQI", "SQD") else []
+            reads += lo.vf_reads() if lo_pipe in ("fmac", "fdiv") or lname in ("MTIR", "SQ", "SQI", "SQD", "RINIT",
+                                                                                 "RXOR") else []
         d = self._stall(fmac, reads)
         if lo_pipe == "fdiv" and fdiv and fdiv[0] + d < fdiv[1]:
             d = fdiv[1] - fdiv[0]
@@ -253,11 +257,11 @@ class Expander:
                 last_ialu = vi_written
             if vi_written:
                 links.pop(vi_written, None)
+                if lname in ("IADDIU", "ISUBIU", "IADDI") and lo.is_ == 0 and vi_written in self.jr_regs:
+                    links[vi_written] = (lo.imm if lname != "ISUBIU" else -lo.imm) & 0xFFFF
             if lname in ("IBEQ", "IBNE", "IBLTZ", "IBGTZ", "IBLEZ", "IBGEZ", "JR", "JALR"):
                 srcs = [lo.is_] + ([lo.it] if lname in ("IBEQ", "IBNE") else [])
-                if s.last_ialu and s.last_ialu in srcs:
-                    raise Unsupported("0x%03x: branch reads vi%02d written by the integer op right before it (VI "
-                                      "delay)" % (m.index, s.last_ialu))
+                pass                                      # a VI written right before: the new value (microVU)
         if lo_pipe == "fdiv" and lname != "WAITQ":
             n.key_q = _slot({q_vis, q_run} | ({fdiv[2]} if fdiv else set()), m.index)
             fdiv = (0, FDIV_LAT[lname], n.key_q)
@@ -384,10 +388,13 @@ def _clean_out(m, inset):
     elif u.base == "FTOI":
         for i in _lanes(u.dest):
             raw[("vf", u.ft, i)] = None                   # integer bits
+    elif u.base in ("MAX", "MINI") and not u.acc_dst:
+        for i in _lanes(u.dest):
+            raw[("vf", u.fd, i)] = None                   # raw-bit comparison results
     if lo is not None and lo.name in ("MOVE", "MR32") and lo.ft:
         for i in _lanes(lo.dest):
             raw[("vf", lo.ft, i)] = ("vf", lo.fs, i if lo.name == "MOVE" else (i + 1) & 3)
-    if lo is not None and lo.name in ("MFIR", "LQ", "LQI", "LQD") and lo.ft:
+    if lo is not None and lo.name in ("MFIR", "LQ", "LQI", "LQD", "RGET", "RNEXT") and lo.ft:
         for i in _lanes(lo.dest):
             raw[("vf", lo.ft, i)] = None                  # integers / memory bits: not known to be clean
     new = set(s)
@@ -594,6 +601,7 @@ class Emit:
             helpers.append(pname("q", k))
         w("    %s;\n" % "; ".join("(void)%s" % h for h in helpers))
         self.mac_need, self.clip_need, self.q_need = mac_need, clip_need, q_need
+
         # body: nodes in reverse post-order, fall-through where possible; labels only where something jumps
         body = []
         targets = set()
@@ -681,6 +689,12 @@ class Emit:
             for i in _lanes(u.dest):
                 x = ("B(%s)" % _v(u.fs, i)) if u.fs else ("0x3F800000u" if i == 3 else "0u")
                 tmp.append(("u%d" % i, "U(%s & 0x7FFFFFFFu)" % x, _v(u.ft, i) if u.ft else None, i))
+        elif u.base in ("MAX", "MINI"):
+            fn = "vu0_max" if u.base == "MAX" else "vu0_mini"
+            raw = lambda reg, i: ("B(%s)" % _v(reg, i)) if reg else ("0x3F800000u" if i == 3 else "0u")
+            for i in _lanes(u.dest):
+                b = "ireg" if u.src2 == "i" else raw(u.ft, u.bc if u.bc >= 0 else i)
+                tmp.append(("u%d" % i, "U(%s(%s, %s))" % (fn, raw(u.fs, i), b), _v(u.fd, i) if u.fd else None, i))
         elif u.base == "FTOI":
             for i in _lanes(u.dest):
                 x = ("B(%s)" % _v(u.fs, i)) if u.fs else ("0x3F800000u" if i == 3 else "0u")
@@ -752,6 +766,14 @@ class Emit:
                       "IBGEZ": "%s >= 0" % a}[nm]
             elif nm in ("BAL", "JALR") and lo.it:
                 post.append("vi%d = %du;" % (lo.it, m.index + 2))
+            elif nm in ("RINIT", "RXOR"):
+                x = ("B(%s)" % _v(lo.fs, lo.fsf)) if lo.fs else ("0x3F800000u" if lo.fsf == 3 else "0u")
+                w("        vu0_%s(c, %s);\n" % (nm.lower(), x))
+            elif nm in ("RGET", "RNEXT"):
+                w("        const u32 rn = %s;\n" % ("vu0_rnext(c)" if nm == "RNEXT" else "c->vu0.vi[20]"))
+                if lo.ft:
+                    for i in _lanes(lo.dest):
+                        post.append("%s = U(rn);" % _v(lo.ft, i))
             elif nm == "XGKICK":                              # VU1: the GIF packet at VI[is] (synchronous here)
                 w("        rt_vu1_xgkick(c, %s & 0x3FFu);\n" % vi(lo.is_))
             elif nm in ("XTOP", "XITOP") and lo.it:

@@ -82,7 +82,8 @@ def test_static_flag_resolution_reads_the_producer_four_cycles_back():
 
 
 def test_unsupported_is_reported():
-    prog = [(lo("FMAND", it=1, is_=2), up("MAX", 15, 1, 2, 3)), (LOWER_NOP, up("NOP", e=True)),
+    from vu_testlib import lo_sp
+    prog = [(lo_sp(112, fs=1), up("NOP")), (LOWER_NOP, up("NOP", e=True)),      # ESADD (EFU): refused
             (LOWER_NOP, up("NOP"))]
     with pytest.raises(G.Unsupported):
         G.translate(to_bytes(prog), [0], "t")
