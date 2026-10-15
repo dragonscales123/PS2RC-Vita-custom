@@ -21,7 +21,7 @@ void hle_iSignalSema(IopCpu *c); void hle_WaitSema(IopCpu *c); void hle_PollSema
 void hle_ReferSemaStatus(IopCpu *c);
 void hle_CreateEventFlag(IopCpu *c); void hle_DeleteEventFlag(IopCpu *c); void hle_SetEventFlag(IopCpu *c);
 void hle_iSetEventFlag(IopCpu *c); void hle_ClearEventFlag(IopCpu *c); void hle_iClearEventFlag(IopCpu *c);
-void hle_WaitEventFlag(IopCpu *c); void hle_PollEventFlag(IopCpu *c);
+void hle_WaitEventFlag(IopCpu *c); void hle_PollEventFlag(IopCpu *c); void hle_ReferEventFlagStatus(IopCpu *c);
 void hle_CpuSuspendIntr(IopCpu *c); void hle_CpuResumeIntr(IopCpu *c); void hle_CpuEnableIntr(IopCpu *c);
 void hle_CpuDisableIntr(IopCpu *c); void hle_QueryIntrContext(IopCpu *c);
 void hle_AllocSysMemory(IopCpu *c); void hle_FreeSysMemory(IopCpu *c); void hle_QueryMemSize(IopCpu *c);
@@ -489,6 +489,174 @@ void iop_rt_vblank(IopRt *rt)
     }
 }
 
+/* ------------------------------------------------------------------ SIF DMA (sifman, sifcmd) */
+
+/* sceSifSetDma(SifDmaTransfer_t *td, int count): td[i] = { IOP src, EE dest, size, attr }; the copies complete at
+   once (sceSifDmaStat then reports done). Returns a non-zero transfer id. */
+static void sif_set_dma(IopCpu *c)
+{
+    IopRt *rt = RT(c);
+    static uint32_t id;
+    uint32_t td = A(0), n = A(1);
+    for (uint32_t i = 0; i < n && i < 32; i++) {
+        uint32_t src = rd32(rt, td + 16 * i), dst = rd32(rt, td + 16 * i + 4), size = rd32(rt, td + 16 * i + 8);
+        if (size > rt->mem_size || (src & IOP_MEM_MASK) + size > rt->mem_size) { iop_rt_log(rt, 0, "IOP: SIF DMA %08x size %x outside IOP RAM\n", src, size); continue; }
+        if (rt->cfg.ee_write) rt->cfg.ee_write(rt->cfg.ee_user, dst, MEMP(rt, src), size);
+        else iop_rt_log(rt, 0, "IOP: SIF DMA to EE %08x (%u bytes) dropped: no EE\n", dst, size);
+        rt->sif_dma_bytes += size;
+    }
+    RET(++id ? id : ++id);
+}
+
+static void sif_dma_stat(IopCpu *c) { RET(-1); }              /* every transfer has completed */
+
+/* (sifman 32) sceSifSetDma with a completion callback: (td, count, callback, arg). The copies happen at once; the
+   callback runs in interrupt context the next time the scheduler has control (after the caller went on). */
+static void sif_set_dma_cb(IopCpu *c)
+{
+    IopRt *rt = RT(c);
+    uint32_t fn = A(2), arg = A(3);
+    sif_set_dma(c);
+    if (fn && rt->ndma_cb < 16) {
+        uint32_t gp = 0;
+        for (int m = 0; m < rt->nmods; m++)
+            if (fn >= rt->mods[m]->base && fn < rt->mods[m]->base + rt->mods[m]->image_size) gp = rt->mods[m]->gp;
+        rt->dma_cb[rt->ndma_cb].fn = fn;
+        rt->dma_cb[rt->ndma_cb].gp = gp;
+        rt->dma_cb[rt->ndma_cb].arg = arg;
+        rt->ndma_cb++;
+    }
+}
+
+/* sceSifGetOtherData(rdata, EE src, IOP dest, size, mode): EE memory -> IOP memory, at once; 0 = ok */
+static void sif_get_other_data(IopCpu *c)
+{
+    IopRt *rt = RT(c);
+    uint32_t src = A(1), dst = A(2), size = A(3);
+    if (size > rt->mem_size || (dst & IOP_MEM_MASK) + size > rt->mem_size) { RET(-1); return; }
+    if (rt->cfg.ee_read) rt->cfg.ee_read(rt->cfg.ee_user, src, MEMP(rt, dst), size);
+    else memset(MEMP(rt, dst), 0, size);
+    rt->ee_read_bytes += size;
+    RET(0);
+}
+
+/* ------------------------------------------------------------------ SIO2 (sio2man) and a DualShock 2
+ * sio2man's transfer call (export 51, sio2_transfer_data_t as the open-source PS2 SDKs document it: stat6c,
+ * port_ctrl1[4], port_ctrl2[4], stat70, regdata[16], stat74, in_size, out_size, in, out, in_dma {addr, size, count},
+ * out_dma) runs at once: the send stream (in[] then the in_dma area) is split by the regdata entries (port = bits
+ * 0-1, bytes sent = bits 8-16, bytes kept = bits 18-26, a 0 entry ends the list), each piece goes to the device on
+ * that port, and the replies fill the receive stream (the out_dma area, then out[]). Devices: a DualShock 2 on each
+ * port the embedding reports connected (first byte 0x01); anything else (multitap 0x21, memory card 0x81, an empty
+ * port) does not answer (0xFF bytes, stat6c 0x1D100 instead of 0x1100). DMA sizes are in 32-bit words.
+ * The DualShock 2 follows its documented protocol: 0x42 poll, 0x43 config enter / exit, 0x44 set mode, 0x45 model,
+ * 0x46 / 0x47 / 0x4C constant tables, 0x4D vibration map, 0x4F pressure mode, 0x41 pressure mask, 0x40 Vref. */
+
+static unsigned ds2_poll_data(IopRt *rt, unsigned port, uint8_t id, uint8_t *d)
+{
+    uint16_t b = 0;
+    uint8_t st[4] = {0x80, 0x80, 0x80, 0x80};
+    if (rt->cfg.pad_read) rt->cfg.pad_read(rt->cfg.pad_user, port, &b, st);
+    d[0] = (uint8_t)~b;
+    d[1] = (uint8_t)~(b >> 8);
+    if (id == 0x41) return 2;
+    d[2] = st[0]; d[3] = st[1]; d[4] = st[2]; d[5] = st[3];
+    if (id == 0x73) return 6;
+    /* pressures: right, left, up, down, triangle, circle, cross, square, L1, R1, L2, R2 (0xFF pressed) */
+    static const uint8_t bit[12] = {5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9};
+    for (int i = 0; i < 12; i++) d[6 + i] = (b >> bit[i] & 1) ? 0xFF : 0x00;
+    return 18;
+}
+
+static void ds2_exchange(IopRt *rt, unsigned port, const uint8_t *cmd, unsigned n, uint8_t *r)
+{
+    IopDs2 *s = &rt->ds2[port & 1];
+    if (!s->id) { s->id = 0x41; memset(s->vib, 0xFF, sizeof s->vib); }
+    memset(r, 0, n);
+    if (n == 0) return;
+    r[0] = 0xFF;
+    if (n < 2) return;
+    uint8_t c1 = cmd[1], a3 = n > 3 ? cmd[3] : 0;
+    uint8_t d[32];
+    unsigned k = 0;
+    memset(d, 0, sizeof d);
+    if (!s->config && (c1 == 0x42 || c1 == 0x43)) {
+        k = ds2_poll_data(rt, port, s->id, d);
+        r[1] = s->id;
+        if (c1 == 0x43 && a3 == 1) s->config = 1;
+    } else if (s->config) {
+        r[1] = 0xF3;
+        static const uint8_t t46a[6] = {0, 0, 1, 2, 0, 10}, t46b[6] = {0, 0, 1, 1, 1, 20}, t47[6] = {0, 0, 2, 0, 1, 0};
+        static const uint8_t t4ca[6] = {0, 0, 0, 4, 0, 0}, t4cb[6] = {0, 0, 0, 7, 0, 0};
+        k = 6;
+        switch (c1) {
+        case 0x42: k = ds2_poll_data(rt, port, s->id, d); break;
+        case 0x43: if (a3 == 0) s->config = 0; break;
+        case 0x44: s->id = a3 ? 0x73 : 0x41; s->lock = n > 4 ? cmd[4] : 0; break;
+        case 0x45: d[0] = 3; d[1] = 2; d[2] = s->id == 0x41 ? 0 : 1; d[3] = 2; d[4] = 1; d[5] = 0; break;
+        case 0x46: memcpy(d, a3 ? t46b : t46a, 6); break;
+        case 0x47: memcpy(d, t47, 6); break;
+        case 0x4C: memcpy(d, a3 ? t4cb : t4ca, 6); break;
+        case 0x4D:
+            memcpy(d, s->vib, 6);
+            for (unsigned i = 0; i < 6 && 3 + i < n; i++) s->vib[i] = cmd[3 + i];
+            break;
+        case 0x4F: s->id = 0x79; d[5] = 0x5A; break;
+        case 0x41:
+            if (s->id == 0x79) { d[0] = 0xFF; d[1] = 0xFF; d[2] = 0x03; }
+            d[5] = 0x5A;
+            break;
+        case 0x40: d[2] = 2; d[5] = 0x5A; break;
+        default: break;
+        }
+    } else {
+        r[1] = s->id;                                       /* a config command outside config mode: no data */
+    }
+    if (n < 3) return;
+    r[2] = 0x5A;
+    for (unsigned i = 0; i < k && 3 + i < n; i++) r[3 + i] = d[i];
+}
+
+static void sio2_transfer(IopCpu *c)
+{
+    IopRt *rt = RT(c);
+    uint32_t td = A(0);
+    uint32_t in_size = rd32(rt, td + 0x6c), out_size = rd32(rt, td + 0x70);
+    uint32_t in_p = rd32(rt, td + 0x74), out_p = rd32(rt, td + 0x78);
+    uint32_t din = rd32(rt, td + 0x7c), din_n = rd32(rt, td + 0x80) * rd32(rt, td + 0x84) * 4u;
+    uint32_t dout = rd32(rt, td + 0x88), dout_n = rd32(rt, td + 0x8c) * rd32(rt, td + 0x90) * 4u;
+    static uint8_t ib[4096], ob[4096];
+    uint32_t ni = 0, no = 0;
+    for (uint32_t i = 0; in_p && i < in_size && ni < sizeof ib; i++) ib[ni++] = *MEMP(rt, in_p + i);
+    for (uint32_t i = 0; din && i < din_n && ni < sizeof ib; i++) ib[ni++] = *MEMP(rt, din + i);
+    uint32_t pos = 0, stat6c = 0x1100;
+    for (int e = 0; e < 16; e++) {
+        uint32_t reg = rd32(rt, td + 0x28 + 4 * (uint32_t)e);
+        if (!reg) break;
+        unsigned port = reg & 3, n = (reg >> 8) & 0x1FF, keep = (reg >> 18) & 0x1FF;
+        uint8_t r[512];
+        uint16_t b;
+        uint8_t st[4];
+        int present = port < 2 && pos < ni && ib[pos] == 0x01 && rt->cfg.pad_read &&
+                      rt->cfg.pad_read(rt->cfg.pad_user, port, &b, st) == 0;
+        if (present && pos + n <= ni) ds2_exchange(rt, port, ib + pos, n, r);
+        else { memset(r, 0xFF, sizeof r); stat6c = 0x1D100; }
+        for (unsigned i = 0; i < keep && no < sizeof ob; i++) ob[no++] = i < n ? r[i] : 0xFF;
+        pos += n;
+    }
+    uint32_t o = 0;
+    for (uint32_t i = 0; dout && i < dout_n && o < no; i++) *MEMP(rt, dout + i) = ob[o++];
+    for (uint32_t i = 0; out_p && i < out_size; i++) *MEMP(rt, out_p + i) = o < no ? ob[o++] : 0xFF;
+    wr32(rt, td + 0x00, stat6c);
+    wr32(rt, td + 0x24, 0xF);
+    wr32(rt, td + 0x68, 0);
+    rt->sio2_transfers++;
+    RET(1);
+}
+
+/* the transfer bracket (exports 61 / 63: the pad / other client's start handshake, 62: end): transfers complete at
+   once, so there is nothing to wait for */
+static void sio2_bracket(IopCpu *c) { RET(0); }
+
 /* ------------------------------------------------------------------ the table */
 
 typedef struct { const char *lib; unsigned num; IopFn fn; const char *name; } Ent;
@@ -524,6 +692,14 @@ static const Ent table[] = {
     {"timrman", 20, hle_SetTimerHandler, "SetTimerHandler"}, {"timrman", 22, hle_SetupHardTimer, "SetupHardTimer"},
     {"timrman", 23, hle_StartHardTimer, "StartHardTimer"}, {"timrman", 24, hle_StopHardTimer, "StopHardTimer"},
     {"sifman", 5, hle_ok, "sceSifInit"}, {"sifman", 29, hle_one, "sceSifCheckInit"},
+    {"sifman", 7, sif_set_dma, "sceSifSetDma"}, {"sifman", 8, sif_dma_stat, "sceSifDmaStat"},
+    {"sifman", 32, sif_set_dma_cb, "sceSifSetDma (completion callback)"},
+    {"thevent", 13, hle_ReferEventFlagStatus, "ReferEventFlagStatus"},
+    {"loadcore", 4, hle_ok, "FlushIcache"}, {"loadcore", 5, hle_ok, "FlushDcache"},
+    {"sifcmd", 23, sif_get_other_data, "sceSifGetOtherData"},
+    {"sio2man", 25, sio2_transfer, "sio2_transfer"}, {"sio2man", 51, sio2_transfer, "sio2_transfer"},
+    {"sio2man", 61, sio2_bracket, "sio2_pad_transfer_init"}, {"sio2man", 62, sio2_bracket, "sio2_transfer_reset"},
+    {"sio2man", 63, sio2_bracket, "sio2_mc_transfer_init"},
     {"sifcmd", 14, hle_ok, "sceSifInitRpc"}, {"sifcmd", 17, hle_sceSifRegisterRpc, "sceSifRegisterRpc"},
     {"sifcmd", 19, hle_sceSifSetRpcQueue, "sceSifSetRpcQueue"},
     {"sifcmd", 20, hle_sceSifGetNextRequest, "sceSifGetNextRequest"},

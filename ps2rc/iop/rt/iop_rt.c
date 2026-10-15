@@ -266,6 +266,13 @@ void iop_rt_run(IopRt *rt)
 {
     if (rt->cur >= 0) return;                                 /* called from an IOP thread: nothing to do */
     for (;;) {
+        /* SIF DMA completions (sifman 32): the transfer finished after the caller went on, as on the console */
+        while (rt->ndma_cb > 0) {
+            uint32_t fn = rt->dma_cb[0].fn, gp = rt->dma_cb[0].gp, arg = rt->dma_cb[0].arg;
+            rt->ndma_cb--;
+            memmove(&rt->dma_cb[0], &rt->dma_cb[1], (size_t)rt->ndma_cb * sizeof rt->dma_cb[0]);
+            iop_rt_call_handler(rt, fn, gp, arg, 0, 0);
+        }
         int t = pick(rt);
         if (t < 0) break;
         IopThread *T = &rt->th[t];
@@ -282,6 +289,7 @@ void iop_rt_run(IopRt *rt)
         T->state = TS_RUN;
         rt->cur = t;
         rt->st.switches++;
+        T->runs++;
         iop_rt_current = rt;
         rt->cfg.coro.swap(rt->cfg.coro.user, rt->main, T->coro);
         rt->cur = -1;
@@ -553,7 +561,33 @@ void hle_CancelAlarm(IopCpu *c)
     RET(KE_ERROR);
 }
 
+static void advance_to(IopRt *rt, uint64_t us);
+
+static uint64_t frame_us(IopRt *rt) { return rt->cfg.vblank_hz > 0 ? 1000000u / (uint64_t)rt->cfg.vblank_hz : 0; }
+
+uint64_t iop_rt_now_us(IopRt *rt) { return rt->now_us; }
+
+void iop_rt_set_vblank_hz(IopRt *rt, int hz)
+{
+    if (hz == rt->cfg.vblank_hz) return;
+    rt->cfg.vblank_hz = hz;
+    rt->next_vblank_us = 0;                                  /* recomputed on the new grid */
+}
+
+/* the clock moves by us; with cfg.vblank_hz the vblanks on the way are delivered in time order with the delays */
 void iop_rt_advance_us(IopRt *rt, uint64_t us)
+{
+    uint64_t f = frame_us(rt), end = rt->now_us + us;
+    if (f && !rt->next_vblank_us) rt->next_vblank_us = (rt->now_us / f + 1) * f;
+    while (f && rt->next_vblank_us <= end) {
+        advance_to(rt, rt->next_vblank_us - rt->now_us);
+        iop_rt_vblank(rt);
+        rt->next_vblank_us += f;
+    }
+    advance_to(rt, end - rt->now_us);
+}
+
+static void advance_to(IopRt *rt, uint64_t us)
 {
     rt->now_us += us;
     for (int t = 0; t < IOP_MAX_THREADS; t++) {
@@ -685,6 +719,25 @@ static IopEvf *evf(IopRt *rt, uint32_t id)
 {
     if (id == 0 || id > IOP_MAX_EVFLAGS || !rt->evf[id - 1].used) return 0;
     return &rt->evf[id - 1];
+}
+
+/* ReferEventFlagStatus(id, info): info = { attr, option, initial bits, current bits, waiting threads } (the initial
+   bits are not kept: the current ones are written) */
+void hle_ReferEventFlagStatus(IopCpu *c)
+{
+    IopRt *rt = RT(c);
+    uint32_t id = A(0), info = A(1);
+    IopEvf *e = evf(rt, id);
+    if (!e) { RET(KE_UNKNOWN_EVFID); return; }
+    uint32_t waiting = 0;
+    for (int t = 0; t < IOP_MAX_THREADS; t++)
+        if (rt->th[t].state == TS_WAIT && rt->th[t].wait == W_EVF && rt->th[t].wait_id == (int)id) waiting++;
+    wr32(rt, info + 0, e->attr);
+    wr32(rt, info + 4, e->option);
+    wr32(rt, info + 8, e->bits);
+    wr32(rt, info + 12, e->bits);
+    wr32(rt, info + 16, waiting);
+    RET(KE_OK);
 }
 
 static int evf_match(uint32_t flags, uint32_t bits, uint32_t mode)
@@ -1070,9 +1123,13 @@ int iop_rt_sif_call(IopRt *rt, uint32_t sid, uint32_t fno, const void *send, uin
     q->req.ssize = ssize;
     q->req.recv = recv;
     q->req.rsize = rsize;
+    /* the kernel's SIF RPC request handler wakes the queue's thread: out of sceSifRpcLoop, or (a server that polls
+       with sceSifGetNextRequest / sceSifExecRequest) out of SleepThread - an awake thread keeps the wakeup pending */
     if (q->thread >= 0) {
         IopThread *T = &rt->th[q->thread];
         if (T->state == TS_WAIT && T->wait == W_RPC) iop_rt_ready(rt, q->thread, KE_OK);
+        else if (T->state == TS_WAIT && T->wait == W_SLEEP) iop_rt_ready(rt, q->thread, KE_OK);
+        else T->wakeups++;
     }
     iop_rt_run(rt);
     /* the EE waits for the answer: while the server is not done and threads only wait for time (vblank, delay),
@@ -1086,9 +1143,16 @@ int iop_rt_sif_call(IopRt *rt, uint32_t sid, uint32_t fno, const void *send, uin
             if (T->wait == W_VBLANK || T->wait == W_VBLANK_END) vb = 1;
             if (T->wait == W_DELAY && T->wait_until < due) due = T->wait_until;
         }
-        if (vb) iop_rt_vblank(rt);
-        else if (due != UINT64_MAX) iop_rt_advance_us(rt, due - rt->now_us);
-        else break;
+        if (vb && frame_us(rt)) {                              /* the earlier of the next vblank and the next delay */
+            if (!rt->next_vblank_us) rt->next_vblank_us = (rt->now_us / frame_us(rt) + 1) * frame_us(rt);
+            if (rt->next_vblank_us < due) due = rt->next_vblank_us;
+        } else if (vb) {                                       /* no vblank rate: release them at once */
+            iop_rt_vblank(rt);
+            iop_rt_run(rt);
+            continue;
+        }
+        if (due == UINT64_MAX) break;
+        iop_rt_advance_us(rt, due > rt->now_us ? due - rt->now_us : 0);
         iop_rt_run(rt);
     }
     if (!q->req.done) {
@@ -1101,7 +1165,62 @@ int iop_rt_sif_call(IopRt *rt, uint32_t sid, uint32_t fno, const void *send, uin
 
 /* ------------------------------------------------------------------ loadcore */
 
-void hle_RegisterLibraryEntries(IopCpu *c) { RET(KE_OK); }
+/* RegisterLibraryEntries(export table): the table (magic 0x41C00000, 0, version, name[8], function addresses up to
+   a 0 word) is recorded so that modules loaded later resolve their imports of that library to the exporting
+   module's translated functions. A second registration of the same name fails (the documented error code is not
+   modelled: -1). */
+void hle_RegisterLibraryEntries(IopCpu *c)
+{
+    IopRt *rt = RT(c);
+    uint32_t t = iop_arg(c, 0);
+    if (rd32(rt, t) != 0x41C00000u) { RET(KE_ERROR); return; }
+    char name[9];
+    memcpy(name, MEMP(rt, t + 12), 8);
+    name[8] = 0;
+    for (int i = 0; i < rt->nlibs; i++)
+        if (!strncmp(rt->libs[i].lib, name, 8)) {
+            iop_rt_log(rt, 2, "IOP: library %s registered twice\n", name);
+            RET(KE_ERROR);
+            return;
+        }
+    if (rt->nlibs >= (int)(sizeof rt->libs / sizeof rt->libs[0])) { RET(KE_ERROR); return; }
+    uint32_t n = 0;
+    while (n < 256 && rd32(rt, t + 20 + 4 * n)) n++;
+    memcpy(rt->libs[rt->nlibs].lib, name, 9);
+    rt->libs[rt->nlibs].table = t;
+    rt->libs[rt->nlibs].nfns = n;
+    rt->nlibs++;
+    iop_rt_log(rt, 2, "IOP: library %s registered (%u functions)\n", name, n);
+    RET(KE_OK);
+}
+
+/* an import of a library a translated module registered: its translated function, else 0 */
+static IopFn resolve_registered(IopRt *rt, const char *lib, unsigned num)
+{
+    for (int i = 0; i < rt->nlibs; i++) {
+        if (strncmp(rt->libs[i].lib, lib, 8) || num >= rt->libs[i].nfns) continue;
+        uint32_t a = rd32(rt, rt->libs[i].table + 20 + 4 * num);
+        for (int m = 0; m < rt->nmods; m++) {
+            const IopModule *mm = rt->mods[m];
+            if (a >= mm->base && a < mm->base + mm->image_size && mm->fn_at) return mm->fn_at(a);
+        }
+    }
+    return 0;
+}
+
+/* one log line per thread: index, entry, priority, state, what it waits for, how often it ran */
+void iop_rt_report_threads(IopRt *rt)
+{
+    static const char *st[] = {"free", "dormant", "ready", "run", "wait"};
+    static const char *wk[] = {"-", "sema", "evflag", "sleep", "delay", "rpc", "vblank", "vblank-end"};
+    for (int t = 0; t < IOP_MAX_THREADS; t++) {
+        IopThread *T = &rt->th[t];
+        if (T->state == TS_FREE) continue;
+        iop_rt_log(rt, 1, "IOP thread %2d entry 0x%08x prio %3d %-7s wait %-10s id %d bits %08x runs %u\n", t + 1,
+                   T->entry, T->prio, st[T->state], T->state == TS_WAIT ? wk[T->wait] : "-", T->wait_id,
+                   T->wait_bits, T->runs);
+    }
+}
 
 /* ------------------------------------------------------------------ module loading */
 
@@ -1121,6 +1240,7 @@ int iop_rt_load(IopRt *rt, const IopModule *m, int argc, const char *const *argv
         for (int b = rt->nbinds - 1; b >= 0 && !fn; b--)
             if (rt->binds[b].num == d->num && !strncmp(rt->binds[b].lib, d->lib, 8)) fn = rt->binds[b].fn;
         const char *nm = 0;
+        if (!fn) fn = resolve_registered(rt, d->lib, d->num);
         if (!fn) fn = iop_rt_builtin(d->lib, d->num, &nm);
         if (!fn) {
             fn = hle_unimpl;

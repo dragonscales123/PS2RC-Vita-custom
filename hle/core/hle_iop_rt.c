@@ -6,13 +6,23 @@
  *     modules the pack does not list keep the EE-side HLE answer;
  *   - SIF RPC: a call to a server no pack handler claims goes to iop_rt_sif_call (the send buffer is copied in, the
  *     IOP runs until the server has answered, the reply is copied back);
- *   - time: before every RPC and at every EE vblank the IOP clock moves to the EE's virtual time; at a vblank the
- *     IOP's vblank waiters are released and each started hardware timer expires as often as its period fits into the
- *     elapsed time (granularity: one frame - an approximation, the report counts the expiries);
+ *   - time: before every RPC and at every EE vblank the IOP clock moves to the EE's virtual time; the runtime
+ *     delivers the IOP's vblanks from its own clock (cfg.vblank_hz); at an EE vblank each started hardware timer
+ *     expires as often as its period fits into the elapsed time (granularity: one frame - an approximation, the
+ *     report counts the expiries). While the EE waits for an RPC answer the IOP clock runs on to its next events,
+ *     and the EE is charged that time (it was blocked in the call);
  *   - IOP threads are coroutines of the platform layer (hle_plat_ctx_*): the same code on every platform;
  *   - disc: cdvdman / ioman of the modules read through hle_disc (the EE side's map and sector reads);
  *   - sound: a silent back-end for libsd (registers kept, key on / off counted, SPU RAM kept); the SPU2 model
  *     (audio/) is a later step;
+ *   - EE memory: the modules' SIF DMA to the EE (sceSifSetDma) and reads of EE memory (sceSifGetOtherData) copy
+ *     to / from guest RAM;
+ *   - controllers: the runtime answers sio2man's transfers with a DualShock 2 on port 0, fed by the platform's
+ *     input (hle_plat_pad_read), nothing on port 1 - so the game's own pad modules (e.g. a dbc / ds2 driver stack)
+ *     run translated on top of it;
+ *   - a module the game loads a second time while it is resident is not started again (the translated code exists
+ *     once, at one address): the load answers NO_RESIDENT_END (1), what a module that finds its registration
+ *     taken returns - an assumption until a reference run confirms it;
  *   - every reply is fingerprinted (FNV-1a 64 over the reply bytes, chained), logged every 1024 calls and at the end,
  *     so runs on different platforms can be compared.
  * Without HLE_HAVE_IOP_RT (the pack lists no module) every entry point is a no-op.
@@ -43,6 +53,9 @@ static uint64_t iop_us;                           /* IOP clock already given to 
 static uint64_t timer_acc_ns[IOP_MAX_TIMERS], timer_expiries, timer_dropped;
 static uint32_t n_calls, n_loaded;
 static uint64_t reply_fp = 1469598103934665603ull;
+static uint8_t loaded[32];                        /* hle_iop_modules[i] is resident */
+static uint32_t dup_loads;
+static uint64_t rpc_wait_us;                      /* EE time spent waiting for IOP answers */
 
 /* ------------------------------------------------------------------ coroutines: the platform layer's contexts */
 static void *coro_create(void *user, size_t bytes, void (*entry)(void))
@@ -99,6 +112,31 @@ static void sd_key_on(void *u, unsigned core, uint32_t m) { (void)u; (void)core;
 static void sd_key_off(void *u, unsigned core, uint32_t m) { (void)u; (void)core; sd.key_off += (uint32_t)__builtin_popcount(m); }
 static void sd_set_irq(void *u, uint32_t a, int en) { (void)u; sd.irq_addr = a; sd.irq_on = en; }
 
+/* ------------------------------------------------------------------ EE memory and controllers */
+static void ee_write(void *user, uint32_t a, const void *src, uint32_t n)
+{
+    (void)user;
+    a &= HLE_RAM_SIZE - 1;
+    if (a < hle_ram_end && n <= hle_ram_end - a) memcpy(hle_ram + a, src, n);
+    else LOG("IOP: SIF DMA to EE %08x (%u bytes) outside RAM ignored\n", a, n);
+}
+
+static void ee_read(void *user, uint32_t a, void *dst, uint32_t n)
+{
+    (void)user;
+    a &= HLE_RAM_SIZE - 1;
+    if (a < hle_ram_end && n <= hle_ram_end - a) memcpy(dst, hle_ram + a, n);
+    else memset(dst, 0, n);
+}
+
+static int pad_read(void *user, unsigned port, uint16_t *buttons, uint8_t sticks[4])
+{
+    (void)user;
+    if (port != 0) return -1;
+    *buttons = hle_plat_pad_read(sticks);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ log */
 static void rt_log(void *user, int level, const char *fmt, ...)
 {
@@ -116,6 +154,7 @@ static void rt_log(void *user, int level, const char *fmt, ...)
 /* ------------------------------------------------------------------ time */
 static void sync_time(void)
 {
+    iop_rt_set_vblank_hz(rt, hle_vblank_hz);
     uint64_t us = hle_vtime * 1000000ull / EE_HZ;
     if (us > iop_us) {
         iop_rt_advance_us(rt, us - iop_us);
@@ -149,6 +188,10 @@ void hle_iop_rt_init(void)
     cfg.sd.set_irq = sd_set_irq;
     cfg.sd_dma_round64 = 1;
     cfg.log = rt_log;
+    cfg.ee_write = ee_write;
+    cfg.ee_read = ee_read;
+    cfg.pad_read = pad_read;
+    cfg.vblank_hz = hle_vblank_hz;                    /* the runtime delivers the IOP's vblanks from its clock */
     rt = iop_rt_create(&cfg);
     if (!rt) {
         LOG("IOP: runtime not created\n");
@@ -183,6 +226,13 @@ int hle_iop_rt_load(const char *path, uint32_t arglen, const char *args, int *re
 {
     const HleIopModuleEntry *e = rt ? find_module(path) : NULL;
     if (!e) return 0;
+    int idx = (int)(e - hle_iop_modules);
+    if (idx < 32 && loaded[idx]) {
+        dup_loads++;
+        LOG("IOP: %s is already resident: not started again (answer NO_RESIDENT_END)\n", e->file);
+        if (result) *result = 1;
+        return 1;
+    }
     /* argv[0] = the module's file name, then the NUL-separated strings of the argument block */
     const char *argv[16];
     int argc = 0;
@@ -196,6 +246,7 @@ int hle_iop_rt_load(const char *path, uint32_t arglen, const char *args, int *re
     int r = iop_rt_load(rt, e->mod, argc, argv, IOP_START_PRIO);
     iop_rt_run(rt);
     n_loaded++;
+    if (idx < 32 && r == 0) loaded[idx] = 1;          /* RESIDENT_END */
     LOG("IOP: loaded %s (%s, md5 %s) argc %d -> start result %d\n", e->file, e->mod->name, e->mod->md5, argc, r);
     if (result) *result = r;
     return 1;
@@ -206,6 +257,14 @@ int hle_iop_rt_call(uint32_t sid, uint32_t fno, const void *send, uint32_t ssize
     if (!rt) return -1;
     sync_time();
     int r = iop_rt_sif_call(rt, sid, fno, send, ssize, recv, rsize);
+    /* the IOP clock moved while the EE waited for the answer: the EE spent that time blocked in the call */
+    uint64_t now = iop_rt_now_us(rt);
+    if (now > iop_us) {
+        uint64_t dus = now - iop_us;
+        iop_us = now;
+        rpc_wait_us += dus;
+        hle_time_charge(dus * EE_HZ / 1000000ull);
+    }
     if (r != 0) return r;
     const uint8_t *p = recv;
     for (uint32_t i = 0; p && i < rsize; i++) reply_fp = (reply_fp ^ p[i]) * 1099511628211ull;
@@ -236,22 +295,22 @@ void hle_iop_rt_vblank(void)
         timer_expiries += (uint64_t)n;
         if (n == IOP_MAX_EXPIRE) { timer_dropped += timer_acc_ns[k] / period; timer_acc_ns[k] = 0; }
     }
-    iop_rt_vblank(rt);
-    iop_rt_run(rt);
+    iop_rt_run(rt);                                   /* (the runtime delivered the vblanks on its clock) */
 }
 
 void hle_iop_rt_report(void)
 {
     if (!rt) return;
     const IopRtStats *s = iop_rt_stats(rt);
-    LOG("IOP runtime: %u module(s) loaded, %u RPC calls answered, reply fingerprint %016llx\n", n_loaded, n_calls,
-        (unsigned long long)reply_fp);
+    LOG("IOP runtime: %u module(s) loaded (%u repeated loads not started), %u RPC calls answered, reply fingerprint "
+        "%016llx\n", n_loaded, dup_loads, n_calls, (unsigned long long)reply_fp);
     LOG("IOP runtime: threads %u, switches %u, semas %u, evflags %u, unresolved imports %u, unimplemented calls %u, "
         "interrupt calls %u, heap %u (peak %u) bytes, clock %.3f s\n", s->threads, s->switches, s->semas, s->evflags,
         s->imports_unresolved, s->unimpl_calls, s->intr_calls, s->mem_used, s->mem_peak, (double)iop_us / 1e6);
     LOG("IOP runtime: timer expiries %llu (dropped %llu), SPU key on %u / off %u, SPU DMA %u (%u bytes) [silent "
-        "sound back-end]\n", (unsigned long long)timer_expiries, (unsigned long long)timer_dropped, sd.key_on,
-        sd.key_off, s->sd_dmas, s->sd_dma_bytes);
+        "sound back-end], EE time blocked in RPC waits %.3f s\n", (unsigned long long)timer_expiries,
+        (unsigned long long)timer_dropped, sd.key_on, sd.key_off, s->sd_dmas, s->sd_dma_bytes, (double)rpc_wait_us / 1e6);
+    iop_rt_report_threads(rt);
 }
 
 #else /* no translated IOP module in this build */

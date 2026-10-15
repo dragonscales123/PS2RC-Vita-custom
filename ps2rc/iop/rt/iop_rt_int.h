@@ -51,6 +51,7 @@ typedef struct IopThread {
     int wakeups;
     int result;                              /* return value of the wait */
     uint32_t rpc_queue;                      /* W_RPC: queue address */
+    uint32_t runs;                           /* times the scheduler switched to it */
 } IopThread;
 
 typedef struct IopSema {
@@ -101,6 +102,8 @@ typedef struct IopFd { int used; uint32_t lsn, size, pos; } IopFd;
 
 typedef struct IopBind { char lib[9]; unsigned num; IopFn fn; } IopBind;
 
+typedef struct IopDs2 { uint8_t id, config, lock, vib[6]; } IopDs2;   /* DualShock 2 model state (iop_rt_libs.c) */
+
 struct IopRt {
     IopRtConfig cfg;
     uint8_t *mem;
@@ -124,6 +127,7 @@ struct IopRt {
     int nbinds;
     int intr_level;
     uint64_t now_us;
+    uint64_t next_vblank_us;                 /* cfg.vblank_hz: the next vblank on the virtual clock */
     /* libsd shadow */
     struct {
         uint32_t irqa[2];
@@ -139,6 +143,15 @@ struct IopRt {
     } sd;
     IopRtStats st;
     int unimpl_logged;
+    /* libraries registered by translated modules (RegisterLibraryEntries): later modules' imports resolve to them */
+    struct { char lib[9]; uint32_t table, nfns; } libs[IOP_MAX_MODULES * 2];
+    int nlibs;
+    /* the DualShock 2 model of each SIO2 pad port (iop_rt_libs.c) */
+    IopDs2 ds2[2];
+    uint32_t sio2_transfers, sif_dma_bytes, ee_read_bytes;
+    /* completion callbacks of SIF DMA with a callback (sifman 32): run in interrupt context by the scheduler */
+    struct { uint32_t fn, gp, arg; } dma_cb[16];
+    int ndma_cb;
 };
 
 extern IopRt *iop_rt_current;               /* the instance whose thread is starting (coroutine entry) */

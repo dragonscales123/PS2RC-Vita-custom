@@ -162,6 +162,20 @@ typedef struct IopRtConfig {
     void *(*alloc)(void *user, size_t n);    /* runtime memory (zeroed); 0 = calloc */
     void (*free)(void *user, void *p);
     void *alloc_user;
+    /* the EE side: sifman sceSifSetDma (IOP -> EE) and sifcmd sceSifGetOtherData (EE -> IOP) copy through these;
+       0 = no EE (the copies are dropped and logged) */
+    void (*ee_write)(void *user, uint32_t ee_addr, const void *src, uint32_t n);
+    void (*ee_read)(void *user, uint32_t ee_addr, void *dst, uint32_t n);
+    void *ee_user;
+    /* controllers on SIO2 ports 0-1: sio2man's transfers are answered by a DualShock 2 model fed by this. Buttons
+       active HIGH (bit 0 SELECT ... bit 15 SQUARE), sticks = right X, right Y, left X, left Y (0x80 = centre);
+       return 0 = connected, -1 = nothing in that port. 0 = no controller anywhere */
+    int (*pad_read)(void *user, unsigned port, uint16_t *buttons, uint8_t sticks[4]);
+    void *pad_user;
+    /* vertical blanks per second (60 NTSC, 50 PAL): when set, the virtual clock delivers the vblanks itself
+       (iop_rt_advance_us releases the vblank waiters at every multiple of 1/vblank_hz s, in time order with the
+       delays) and the embedding does not call iop_rt_vblank; 0 = the embedding delivers them */
+    int vblank_hz;
 } IopRtConfig;
 
 IopRt *iop_rt_create(const IopRtConfig *cfg);
@@ -192,6 +206,8 @@ uint64_t iop_rt_timer_period_ns(IopRt *rt, int k);      /* compare value as time
 void iop_rt_timer_expire(IopRt *rt, int k);             /* timer k reached its compare value: run its handler */
 void iop_rt_vblank(IopRt *rt);                          /* a vertical blank: releases WaitVblank* waiters */
 void iop_rt_advance_us(IopRt *rt, uint64_t us);         /* virtual time: DelayThread wake-ups and alarms */
+uint64_t iop_rt_now_us(IopRt *rt);                       /* the virtual clock (it also moves while an RPC waits) */
+void iop_rt_set_vblank_hz(IopRt *rt, int hz);            /* cfg.vblank_hz changed (from the next vblank on) */
 
 /* access for embeddings and bindings */
 int iop_rt_disc_read(IopRt *rt, uint32_t lsn, uint32_t nsect, void *dst);   /* 0 = ok (IopDiscOps.read) */
@@ -209,5 +225,6 @@ typedef struct IopRtStats {
     uint32_t sd_dma_bytes, sd_dmas;
 } IopRtStats;
 const IopRtStats *iop_rt_stats(IopRt *rt);
+void iop_rt_report_threads(IopRt *rt);       /* one log line per thread (level 1) */
 
 #endif /* IOP_RT_H */
