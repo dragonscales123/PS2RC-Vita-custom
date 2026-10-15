@@ -232,9 +232,13 @@ _ALU3 = {"addu": "SX32((uint32_t){a} + (uint32_t){b})", "add": "SX32((uint32_t){
          "daddu": "({a} + {b})", "dadd": "({a} + {b})", "dsubu": "({a} - {b})", "dsub": "({a} - {b})"}
 _MMI3 = {"paddw", "psubw", "psubb", "paddub", "padduw", "psubsw", "pand", "por", "pxor", "pnor", "pcpyld", "pcpyud",
          "pextlw", "pextuw", "pextlh", "pextlb", "ppacw", "pinteh", "pcgtw", "pceqw", "pmaxw", "pminw",
-         "paddh", "pcgth", "pmaxh", "pminh", "ppacb", "pextub"}
-_MMI_SHIFT = {"psllw", "psrlw", "psllh", "psrlh", "psrah"}
-_MMI1 = {"ppac5", "pexew", "prot3w", "pcpyh"}
+         "paddh", "pcgth", "pmaxh", "pminh", "ppacb", "pextub", "paddsw", "ppach", "psubub",
+         "psubh", "padduh"}
+_MMI_SHIFT = {"psllw", "psrlw", "psllh", "psrlh", "psrah", "psraw"}
+_MMI1 = {"ppac5", "pexew", "prot3w", "pcpyh", "pabsw", "pexcw", "prevh"}
+_MMI_HL = {"pmulth", "phmadh", "pmaddh", "pmultw"}                 # rd, rs, rt -> rd and the whole 128-bit HI / LO
+_DEBUG_REGS = {"mfbpc", "mfiab", "mfiabm", "mfdab", "mfdabm", "mfdvb", "mfdvbm",
+               "mtbpc", "mtiab", "mtiabm", "mtdab", "mtdabm", "mtdvb", "mtdvbm"}
 _LOADS = {"lb": "SX8", "lbu": "ZX8", "lh": "SX16", "lhu": "ZX16", "lw": "SXW", "lwu": "ZXW", "ld": "D"}
 
 
@@ -347,6 +351,8 @@ def stmt(i):
         return "rt_sw(c, %s, %s);" % (_mem_addr(o[1]), F(o[0][1]))
     if m in ("sync", "sync.p", "pref", "cache"):
         return ";"
+    if m in _DEBUG_REGS:                                 # breakpoint registers: read as 0 (nothing armed), writes dropped
+        return W(o[0][1], "0") if m.startswith("mf") else ";"
     if m in ("mfc0", "mtc0", "di", "ei"):                # kernel-mode state: HLE later, fatal for now
         return "{ /*FLUSH@i%08x|fatal*/ rt_fatal(c, \"%s\", 0x%08xu, 0x%08xu);%s }" % (i.pc, m, i.pc, i.word,
                                                                                      _cop0_reload(i))
@@ -373,6 +379,32 @@ def stmt(i):
         return W128(o[0][1], "mmi_%s(c->r[%d], %d)" % (m, o[1][1], o[2][1]))
     if m == "qfsrv":
         return W128(o[0][1], "mmi_qfsrv(c->r[%d], c->r[%d], c->sa)" % (o[1][1], o[2][1]))
+    hl = _v5("hilo")                                     # v5: HI/LO in C locals lo_<p>, hi_<p>
+    if m in _MMI_HL:
+        sets = ("hi_0 = h_.d[0]; hi_1 = h_.d[1]; lo_0 = l_.d[0]; lo_1 = l_.d[1];" if hl else "c->hi = h_; c->lo = l_;")
+        gets = ("h_.d[0] = hi_0; h_.d[1] = hi_1; l_.d[0] = lo_0; l_.d[1] = lo_1;" if hl else "h_ = c->hi; l_ = c->lo;")
+        rd = "c->r[%d] = d_;" % o[0][1] if o[0][1] else ""
+        return "{ R5900Reg128 d_, h_, l_; %s mmi_%s(c->r[%d], c->r[%d], &d_, &h_, &l_); %s %s }" % (
+            gets if m == "pmaddh" else "", m, o[1][1], o[2][1], sets, rd)
+    if m in ("pmfhl.lh", "pmfhl.sh"):
+        if not o[0][1]:
+            return ";"
+        src = "({ R5900Reg128 h_, l_; h_.d[0] = hi_0; h_.d[1] = hi_1; l_.d[0] = lo_0; l_.d[1] = lo_1; mmi_%s(h_, l_); })"
+        return W128(o[0][1], (src if hl else "mmi_%s(c->hi, c->lo)") % m.replace(".", "_"))
+    if m == "psllvw":
+        return W128(o[0][1], "mmi_psllvw(c->r[%d], c->r[%d])" % (o[1][1], o[2][1]))
+    if m in ("pmthi", "pmtlo"):
+        r, x = o[0][1], "hi" if m == "pmthi" else "lo"
+        if hl:
+            return "%s_0 = c->r[%d].d[0]; %s_1 = c->r[%d].d[1];" % (x, r, x, r)
+        return "c->%s = c->r[%d];" % (x, r)
+    if m in ("pmfhi", "pmflo"):
+        r, x = o[0][1], "hi" if m == "pmfhi" else "lo"
+        if not r:
+            return ";"
+        if hl:
+            return "c->r[%d].d[0] = %s_0; c->r[%d].d[1] = %s_1;" % (r, x, r, x)
+        return "c->r[%d] = c->%s;" % (r, x)
     if m == "plzcw":
         return W128(o[0][1], "mmi_plzcw(c->r[%d], c->r[%d])" % (o[0][1], o[1][1]))
     # FPU

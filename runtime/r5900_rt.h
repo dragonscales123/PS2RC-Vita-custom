@@ -596,6 +596,91 @@ static inline R5900Reg128 mmi_pextub(R5900Reg128 s, R5900Reg128 t) {
 static inline R5900Reg128 mmi_psllh(R5900Reg128 t, int sa) { for (int i = 0; i < 8; i++) t.h[i] = (uint16_t)(t.h[i] << (sa & 15)); return t; }
 static inline R5900Reg128 mmi_psrlh(R5900Reg128 t, int sa) { for (int i = 0; i < 8; i++) t.h[i] = (uint16_t)(t.h[i] >> (sa & 15)); return t; }
 static inline R5900Reg128 mmi_psrah(R5900Reg128 t, int sa) { for (int i = 0; i < 8; i++) t.sh[i] = (int16_t)(t.sh[i] >> (sa & 15)); return t; }
+static inline R5900Reg128 mmi_psraw(R5900Reg128 t, int sa) { for (int i = 0; i < 4; i++) t.sw[i] = t.sw[i] >> (sa & 31); return t; }
+static inline R5900Reg128 mmi_paddsw(R5900Reg128 a, R5900Reg128 b) {
+    for (int i = 0; i < 4; i++) a.sw[i] = sat_s32((int64_t)a.sw[i] + b.sw[i]);
+    return a;
+}
+static inline R5900Reg128 mmi_psubub(R5900Reg128 a, R5900Reg128 b) {
+    for (int i = 0; i < 16; i++) a.b[i] = a.b[i] > b.b[i] ? (uint8_t)(a.b[i] - b.b[i]) : 0;
+    return a;
+}
+/* PPACH: rd halfwords 0-3 = rt halfwords 0, 2, 4, 6; 4-7 = rs halfwords 0, 2, 4, 6 */
+static inline R5900Reg128 mmi_ppach(R5900Reg128 s, R5900Reg128 t) {
+    R5900Reg128 r; for (int i = 0; i < 4; i++) { r.h[i] = t.h[2 * i]; r.h[4 + i] = s.h[2 * i]; } return r;
+}
+/* PABSW: |word|, 0x80000000 saturates to 0x7FFFFFFF */
+static inline R5900Reg128 mmi_pabsw(R5900Reg128 t) {
+    for (int i = 0; i < 4; i++) t.w[i] = t.w[i] == 0x80000000u ? 0x7FFFFFFFu : (uint32_t)(t.sw[i] < 0 ? -t.sw[i] : t.sw[i]);
+    return t;
+}
+static inline R5900Reg128 mmi_psubh(R5900Reg128 a, R5900Reg128 b) { for (int i = 0; i < 8; i++) a.h[i] -= b.h[i]; return a; }
+static inline R5900Reg128 mmi_padduh(R5900Reg128 a, R5900Reg128 b) {
+    for (int i = 0; i < 8; i++) { unsigned v = (unsigned)a.h[i] + b.h[i]; a.h[i] = (uint16_t)(v > 0xFFFF ? 0xFFFF : v); }
+    return a;
+}
+/* PEXCW: words 0 2 1 3 of rt; PREVH: the halfwords of each doubleword reversed */
+static inline R5900Reg128 mmi_pexcw(R5900Reg128 t) { R5900Reg128 r = t; r.w[1] = t.w[2]; r.w[2] = t.w[1]; return r; }
+static inline R5900Reg128 mmi_prevh(R5900Reg128 t) {
+    R5900Reg128 r; for (int i = 0; i < 4; i++) { r.h[i] = t.h[3 - i]; r.h[4 + i] = t.h[7 - i]; } return r;
+}
+/* PSLLVW: words 0 and 2 of rt shifted left by rs words 0 / 2 (5 bits), each sign-extended to its doubleword */
+static inline R5900Reg128 mmi_psllvw(R5900Reg128 t, R5900Reg128 s) {
+    R5900Reg128 r;
+    r.d[0] = (uint64_t)(int64_t)(int32_t)(t.w[0] << (s.w[0] & 31));
+    r.d[1] = (uint64_t)(int64_t)(int32_t)(t.w[2] << (s.w[2] & 31));
+    return r;
+}
+/* PMFHL.LH: halfwords LO.h0 LO.h2 HI.h0 HI.h2 LO.h4 LO.h6 HI.h4 HI.h6; PMFHL.SH: the words LO.w0 LO.w1 HI.w0 HI.w1
+   LO.w2 LO.w3 HI.w2 HI.w3 saturated to signed halfwords */
+static inline R5900Reg128 mmi_pmfhl_lh(R5900Reg128 hi, R5900Reg128 lo) {
+    R5900Reg128 r;
+    r.h[0] = lo.h[0]; r.h[1] = lo.h[2]; r.h[2] = hi.h[0]; r.h[3] = hi.h[2];
+    r.h[4] = lo.h[4]; r.h[5] = lo.h[6]; r.h[6] = hi.h[4]; r.h[7] = hi.h[6];
+    return r;
+}
+static inline int16_t sat_s16(int32_t v) { return (int16_t)(v > 0x7FFF ? 0x7FFF : v < -0x8000 ? -0x8000 : v); }
+static inline R5900Reg128 mmi_pmfhl_sh(R5900Reg128 hi, R5900Reg128 lo) {
+    R5900Reg128 r;
+    r.sh[0] = sat_s16(lo.sw[0]); r.sh[1] = sat_s16(lo.sw[1]); r.sh[2] = sat_s16(hi.sw[0]); r.sh[3] = sat_s16(hi.sw[1]);
+    r.sh[4] = sat_s16(lo.sw[2]); r.sh[5] = sat_s16(lo.sw[3]); r.sh[6] = sat_s16(hi.sw[2]); r.sh[7] = sat_s16(hi.sw[3]);
+    return r;
+}
+/* PMADDH: HI/LO words += the halfword products in PMULTH's layout; rd = LO.w0 HI.w0 LO.w2 HI.w2 */
+static inline void mmi_pmaddh(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R5900Reg128 *hi, R5900Reg128 *lo) {
+    uint32_t p[8];
+    for (int i = 0; i < 8; i++) p[i] = (uint32_t)((int32_t)s.sh[i] * (int32_t)t.sh[i]);
+    lo->w[0] += p[0]; lo->w[1] += p[1]; hi->w[0] += p[2]; hi->w[1] += p[3];
+    lo->w[2] += p[4]; lo->w[3] += p[5]; hi->w[2] += p[6]; hi->w[3] += p[7];
+    d->w[0] = lo->w[0]; d->w[1] = hi->w[0]; d->w[2] = lo->w[2]; d->w[3] = hi->w[2];
+}
+/* PMULTW: signed word products of lanes 0 and 2 (64-bit) -> rd doublewords 0 / 1; LO.d[k] / HI.d[k] = the low /
+   high word of product k, sign-extended */
+static inline void mmi_pmultw(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R5900Reg128 *hi, R5900Reg128 *lo) {
+    for (int k = 0; k < 2; k++) {
+        int64_t p = (int64_t)s.sw[2 * k] * (int64_t)t.sw[2 * k];
+        d->d[k] = (uint64_t)p;
+        lo->d[k] = (uint64_t)(int64_t)(int32_t)(uint32_t)p;
+        hi->d[k] = (uint64_t)(int64_t)(int32_t)(uint32_t)((uint64_t)p >> 32);
+    }
+}
+/* PMULTH / PHMADH: halfword products p0..p7 (rs.h[i] * rt.h[i], signed). PMULTH: LO words = p0 p1 p4 p5, HI words =
+   p2 p3 p6 p7, rd = p0 p2 p4 p6. PHMADH: LO words = p1+p0, p1, p5+p4, p5; HI = p3+p2, p3, p7+p6, p7; rd = LO.w0,
+   HI.w0, LO.w2, HI.w2 (sums wrap). */
+static inline void mmi_pmulth(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R5900Reg128 *hi, R5900Reg128 *lo) {
+    uint32_t p[8];
+    for (int i = 0; i < 8; i++) p[i] = (uint32_t)((int32_t)s.sh[i] * (int32_t)t.sh[i]);
+    lo->w[0] = p[0]; lo->w[1] = p[1]; hi->w[0] = p[2]; hi->w[1] = p[3];
+    lo->w[2] = p[4]; lo->w[3] = p[5]; hi->w[2] = p[6]; hi->w[3] = p[7];
+    d->w[0] = p[0]; d->w[1] = p[2]; d->w[2] = p[4]; d->w[3] = p[6];
+}
+static inline void mmi_phmadh(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R5900Reg128 *hi, R5900Reg128 *lo) {
+    uint32_t p[8];
+    for (int i = 0; i < 8; i++) p[i] = (uint32_t)((int32_t)s.sh[i] * (int32_t)t.sh[i]);
+    lo->w[0] = p[1] + p[0]; lo->w[1] = p[1]; hi->w[0] = p[3] + p[2]; hi->w[1] = p[3];
+    lo->w[2] = p[5] + p[4]; lo->w[3] = p[5]; hi->w[2] = p[7] + p[6]; hi->w[3] = p[7];
+    d->w[0] = lo->w[0]; d->w[1] = hi->w[0]; d->w[2] = lo->w[2]; d->w[3] = hi->w[2];
+}
 
 /* ------------------------------------------------------------------ VU0 macro mode (COP2)
  * Semantics: PCSX2 v2.6.3's EE-interpreter model of the VU0 macro instructions (VUops.cpp: vuDouble operands,
@@ -674,6 +759,60 @@ VU0_INLINE void vu0_fmac(R5900Ctx *c, int op, int d, unsigned dest, int s, int t
     if (dest & 2) w[2] = r2;
     if (dest & 1) w[3] = r3;
 }
+/* Q-register instructions (as the micro translator's fdivq / fsqrtq / frsqrt): operands clamped; DIV by +-0 ->
+   +-FLT_MAX (sign s ^ t); SQRT of |t|; RSQRT by +-0 -> +-FLT_MAX, or a signed zero when s is 0 too; RSQRT = s / the
+   rounded square root (two roundings) */
+VU0_INLINE uint32_t vu0_div(uint32_t s, uint32_t t)
+{
+    s = vu0_clamp(s); t = vu0_clamp(t);
+    if ((t & 0x7FFFFFFFu) == 0) return ((s ^ t) & 0x80000000u) | F_FMAX;
+    return f2u(u2f(s) / u2f(t));
+}
+VU0_INLINE uint32_t vu0_sqrt(uint32_t t) { return f2u(__builtin_sqrtf(u2f(vu0_clamp(t) & 0x7FFFFFFFu))); }
+VU0_INLINE uint32_t vu0_rsqrt(uint32_t s, uint32_t t)
+{
+    s = vu0_clamp(s); t = vu0_clamp(t);
+    if ((t & 0x7FFFFFFFu) == 0)
+        return (s & 0x7FFFFFFFu) ? (((s ^ t) & 0x80000000u) | F_FMAX) : ((s ^ t) & 0x80000000u);
+    return f2u(u2f(s) / __builtin_sqrtf(u2f(t & 0x7FFFFFFFu)));
+}
+/* ITOFn: the signed word as a float (rounded toward zero by the FPU mode) times 2^-n; FTOIn: the clamped float times
+   2^n truncated, saturated to 0x7FFFFFFF / 0x80000000 */
+VU0_INLINE uint32_t vu0_itof(uint32_t x, int n)
+{
+    float f = (float)(int32_t)x;
+    return f2u(n ? f * (1.0f / (float)(1 << n)) : f);
+}
+VU0_INLINE uint32_t vu0_ftoi(uint32_t x, int n)
+{
+    float f = u2f(vu0_clamp(x));
+    if (n) f = f * (float)(1 << n);
+    if (f >= 2147483648.0f) return 0x7FFFFFFFu;
+    if (f <= -2147483648.0f) return 0x80000000u;
+    return (uint32_t)(int32_t)f;
+}
+/* MAX / MINI on raw bits (no clamp): two negatives compare reversed as signed words */
+VU0_INLINE uint32_t vu0_max(uint32_t a, uint32_t b)
+{
+    int32_t x = (int32_t)a, y = (int32_t)b;
+    return (uint32_t)((x < 0 && y < 0) ? (x < y ? x : y) : (x > y ? x : y));
+}
+VU0_INLINE uint32_t vu0_mini(uint32_t a, uint32_t b)
+{
+    int32_t x = (int32_t)a, y = (int32_t)b;
+    return (uint32_t)((x < 0 && y < 0) ? (x > y ? x : y) : (x < y ? x : y));
+}
+/* CLIPw: the 6 judgement bits of x, y, z against |w| (as the micro translator's clipj), shifted into the clip flag
+   (VI18, 24 bits) */
+VU0_INLINE uint32_t vu0_clipj(uint32_t x, uint32_t y, uint32_t z, uint32_t w)
+{
+    uint32_t a = (w & 0x7F800000u) ? (w & 0x7FFFFFFFu) : 0x007FFFFFu, r = 0;
+    if ((x & 0x7FFFFFFFu) > a) r |= (x >> 31) ? 2u : 1u;
+    if ((y & 0x7FFFFFFFu) > a) r |= (y >> 31) ? 8u : 4u;
+    if ((z & 0x7FFFFFFFu) > a) r |= (z >> 31) ? 32u : 16u;
+    return r;
+}
+VU0_INLINE void vu0_clip(R5900Ctx *c, uint32_t j) { c->vu0.vi[18] = ((c->vu0.vi[18] << 6) | j) & 0xFFFFFFu; }
 /* VMOVE (rot = 0) / VMR32 (rot = 1): VF[t].i = VF[s].(i + rot) & 3, raw bits; VABS (abs = 1): sign cleared */
 VU0_INLINE void vu0_move(R5900Ctx *c, unsigned dest, int t, int s, int rot, int abs)
 {

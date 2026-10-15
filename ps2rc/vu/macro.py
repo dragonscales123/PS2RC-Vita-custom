@@ -7,8 +7,9 @@ references: the "VU0 macro mode" section of r5900_rt.h.
 
 Supported: FMAC add/sub/mul/madd/msub in every form (lane-wise, x/y/z/w broadcast, I, Q; Fd and ACC destinations),
 VMOVE, VMR32, VABS, VNOP, VWAITQ, VRINIT/VRGET/VRNEXT/VRXOR, VCALLMS/VCALLMSR (rt_vu0_callms hook), LQC2, SQC2,
-QMTC2, QMFC2, CFC2, CTC2 (+ .I/.NI). Everything else (MAX/MINI, OPMULA/OPMSUB, CLIP, FTOI/ITOF, DIV/SQRT/RSQRT,
-integer and VU-memory instructions, BC2x, CTC2 to CMSAR1) is reported unsupported (stmt returns None).
+QMTC2, QMFC2, CFC2, CTC2 (+ .I/.NI), MAX/MINI (lane-wise, broadcast, I), OPMULA/OPMSUB, CLIPw (into the clip flag
+VI18), ITOF0/4/12/15, FTOI0/4/12/15, DIV/SQRT/RSQRT (into Q), MFIR, MTIR. Everything else (the other integer and VU-memory
+instructions, BC2x, CTC2 to CMSAR1) is reported unsupported (stmt returns None).
 """
 FIELDS = "xyzw"
 _FAMILIES = ("vmadd", "vmsub", "vmul", "vadd", "vsub")          # longest prefixes first
@@ -50,6 +51,89 @@ def _dest(comps):
 
 def _clean(st, n, i):
     return n == 0 or bool(st >> (4 * n + i) & 1)
+
+
+_CONV = {"vitof0": ("itof", 0), "vitof4": ("itof", 4), "vitof12": ("itof", 12), "vitof15": ("itof", 15),
+         "vftoi0": ("ftoi", 0), "vftoi4": ("ftoi", 4), "vftoi12": ("ftoi", 12), "vftoi15": ("ftoi", 15)}
+_MINMAX = {"vmax": ("max", ""), "vmaxi": ("max", "i"), "vmini": ("mini", ""), "vminii": ("mini", "i")}
+_MINMAX.update({"vmax" + f: ("max", f) for f in FIELDS})
+_MINMAX.update({"vmini" + f: ("mini", f) for f in FIELDS})
+
+
+def _extra(insn, get, put):
+    """C for the instructions that work lane by lane on raw values through the runtime's vu0_* helpers, or None.
+    get(n, i): C expression of lane i of VF[n] (n = ACC: the accumulator); put(n, i, expr): C statement writing it
+    (n = 0: dropped). Every lane is computed before any is written."""
+    m, o = insn.mnem, insn.ops
+    base = base_mnem(m)
+
+    def lanes(dst, comps, exprs):
+        ls = _lanes(comps)
+        if dst == 0 or not ls:
+            return ";"
+        return "{ uint32_t %s; %s }" % (", ".join("x%d_ = %s" % (i, exprs(i)) for i in ls),
+                                       " ".join(put(dst, i, "x%d_" % i) for i in ls))
+
+    if base in ("vdiv", "vrsqrt"):
+        s, t = o[1], o[2]
+        return "c->vu0.vi[22] = vu0_%s(%s, %s);" % (base[1:], get(s[1], FIELDS.index(s[2])),
+                                                    get(t[1], FIELDS.index(t[2])))
+    if base == "vsqrt":
+        t = o[1]
+        return "c->vu0.vi[22] = vu0_sqrt(%s);" % get(t[1], FIELDS.index(t[2]))
+    if base in _CONV:
+        fn, n = _CONV[base]
+        t, s = o[0][1], o[1][1]
+        return lanes(t, o[0][2], lambda i: "vu0_%s(%s, %d)" % (fn, get(s, i), n))
+    if base in _MINMAX:
+        fn, kind = _MINMAX[base]
+        d, s = o[0][1], o[1][1]
+        if kind == "i":
+            tv = lambda i: "c->vu0.vi[21]"
+        elif kind:
+            tv = lambda i: get(o[2][1], FIELDS.index(kind))
+        else:
+            tv = lambda i: get(o[2][1], i)
+        return lanes(d, o[0][2], lambda i: "vu0_%s(%s, %s)" % (fn, get(s, i), tv(i)))
+    if base in ("vopmula", "vopmsub"):
+        s, t = o[1][1], o[2][1]
+        perm = {0: (1, 2), 1: (2, 0), 2: (0, 1)}                # x = s.y * t.z, y = s.z * t.x, z = s.x * t.y
+        if base == "vopmula":
+            return lanes(ACC, "xyz", lambda i: "vu0_fmac1(VU0_MUL, 0u, %s, %s, 0, 0)" % (
+                get(s, perm[i][0]), get(t, perm[i][1])))
+        return lanes(o[0][1], "xyz", lambda i: "vu0_fmac1(VU0_MSUB, %s, %s, %s, 0, 0)" % (
+            get(ACC, i), get(s, perm[i][0]), get(t, perm[i][1])))
+    if base == "vclipw":
+        s, t = o[0][1], o[1][1]
+        return "vu0_clip(c, vu0_clipj(%s, %s, %s, %s));" % (get(s, 0), get(s, 1), get(s, 2), get(t, 3))
+    if base == "vmtir":                                  # VI[it] = the low 16 bits of fs.fsf
+        it, s = o[0][1], o[1]
+        return "c->vu0.vi[%d] = %s & 0xFFFFu;" % (it, get(s[1], FIELDS.index(s[2]))) if it else ";"
+    if base == "vmfir":
+        t, vi = o[0][1], o[1][1]
+        v = "(uint32_t)(int32_t)(int16_t)c->vu0.vi[%d]" % vi if vi else "0u"
+        return lanes(t, o[0][2], lambda i: v)
+    return None
+
+
+def _ctx_get(n, i):
+    return "c->vu0.acc.w[%d]" % i if n == ACC else "vu0_lane(c, %d, %d)" % (n, i)
+
+
+def _ctx_put(n, i, e):
+    if n == ACC:
+        return "c->vu0.acc.w[%d] = %s;" % (i, e)
+    return "c->vu0.vf[%d].w[%d] = %s;" % (n, i, e) if n else ";"
+
+
+def _loc_get(n, i):
+    return "va_%d" % i if n == ACC else _lv(n, i)
+
+
+def _loc_put(n, i, e):
+    if n == ACC:
+        return "va_%d = %s;" % (i, e)
+    return "v%d_%d = %s;" % (n, i, e) if n else ";"
 
 
 def stmt(insn, st, R, W, mem_addr):
@@ -138,7 +222,7 @@ def stmt(insn, st, R, W, mem_addr):
     if base == "vcallmsr":
         return ("{ /*FLUSH@i%08x|vcm*/ rt_vu0_callms(c, 0x%08xu, (c->vu0.vi[27] & 0xFFFFu) * 8u); }"
                 % (insn.pc, insn.pc))
-    return None
+    return _extra(insn, _ctx_get, _ctx_put)
 
 
 # ---------------------------------------------------------------- lever vfloc
@@ -166,7 +250,11 @@ def vf_writes(insn):
     f = fmac(base) if m.startswith("v") else None
     if f is not None:
         return {ACC if o[0][0] == "acc" else o[0][1]} - {0}
-    if base in ("vmove", "vmr32", "vabs", "vrget", "vrnext"):
+    if base in ("vmove", "vmr32", "vabs", "vrget", "vrnext", "vmfir") or base in _CONV or base in _MINMAX:
+        return {o[0][1]} - {0}
+    if base == "vopmula":
+        return {ACC}
+    if base == "vopmsub":
         return {o[0][1]} - {0}
     return set()
 
@@ -255,7 +343,7 @@ def stmt_loc(insn, st, R, W, mem_addr):
         if t == 0:
             return "(void)vu0_rnext(c);"
         return "{ uint32_t r_ = vu0_rnext(c); %s }" % " ".join("v%d_%d = r_;" % (t, i) for i in _lanes(o[0][2]))
-    return None
+    return _extra(insn, _loc_get, _loc_put)
 
 
 # ---------------------------------------------------------------- clean-lane analysis (back-end v3+)
@@ -291,6 +379,15 @@ def transfer(insn, st):
         return new
     if base in ("vrget", "vrnext") and o[0][1]:
         return st | sum(1 << (4 * o[0][1] + i) for i in _lanes(o[0][2]))
+    # FMAC-like results (clamped products, integer conversions) are clean; raw-bit results (FTOI words, MAX/MINI
+    # of unknown lanes, MFIR integers) are not
+    if base == "vopmula":
+        return st | sum(1 << (4 * ACC + i) for i in range(3))
+    if base == "vopmsub" and o[0][1]:
+        return st | sum(1 << (4 * o[0][1] + i) for i in range(3))
+    if (base in _CONV or base in _MINMAX or base == "vmfir") and o[0][1]:
+        bits = sum(1 << (4 * o[0][1] + i) for i in _lanes(o[0][2]))
+        return st | bits if _CONV.get(base, ("",))[0] == "itof" else st & ~bits
     return st
 
 
