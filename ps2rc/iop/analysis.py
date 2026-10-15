@@ -107,6 +107,15 @@ def analyse(irx):
     # R_MIPS_32 code pointer is a jump-table entry when it points into a function that has a `jr reg`, else a
     # function pointer (a new entry). Recomputed until stable.
     words = code_pointers(irx, words=True)
+    tables, run = [], []                              # runs of consecutive data words holding code pointers
+    for at, t in sorted((at, t) for t, ats in words.items() for at in ats):
+        if run and at != run[-1][0] + 4:
+            tables.append([x for _, x in run])
+            run = []
+        run.append((at, t))
+    if run:
+        tables.append([x for _, x in run])
+    tables = [tab for tab in tables if len(tab) > 1]
     jt = {}
     while True:
         ents = sorted(entries)
@@ -126,6 +135,18 @@ def analyse(irx):
                         entries.add(i.target)
                         added = True
         owners = [e for e in ents if any(insns[pc].op == "jr" and insns[pc].rs != 31 for pc in range(e, ends[e], 4))]
+        # a table of code pointers (consecutive R_MIPS_32 words) whose targets lie in more than one function, or that
+        # holds a function entry, is a function-pointer table (e.g. a command dispatcher's handlers, reached by `jr`
+        # in one place and `jalr` in another): every target is a function. A `switch` table stays inside one function.
+        for tab in tables:
+            tg = [t for t in tab if in_code(t) and t not in stubs]
+            homes = {next((e for e in ents if e <= t < ends[e]), None) for t in tg}
+            if len(homes) > 1 or any(t in entries for t in tg):
+                for t in tg:
+                    if t not in entries:
+                        entries.add(t)
+                        prog.callbacks.append(t)
+                        added = True
         jt = {}
         for a in words:
             if not in_code(a) or a in stubs:

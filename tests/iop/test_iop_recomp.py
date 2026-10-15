@@ -211,6 +211,52 @@ def test_jump_table_recovered():
     assert 0x1000 + L["case0"] not in p.entries        # case labels are not functions
 
 
+DISPATCH = """
+start:
+    jal hdef
+    nop
+    jr ra
+    nop
+dispatch:
+    andi t0, a0, 3
+    sll t0, t0, 2
+    la t1, htab
+    addu t1, t1, t0
+    lw t1, 0(t1)
+    nop
+    jr t1
+    nop
+h1:
+    jr ra
+    addiu v0, zero, 1
+h2:
+    jr ra
+    addiu v0, zero, 2
+hdef:
+    jr ra
+    addiu v0, zero, 9
+"""
+
+
+def test_function_pointer_table_targets_become_functions():
+    """A handler table whose targets lie in more than one function (here: inside the dispatcher and a separate
+    function) is a function-pointer table, not a switch: every handler is an entry (IOP sound drivers dispatch
+    commands this way, and also call the handlers with jalr)."""
+    pre = Asm()(DISPATCH)
+    words, rel = pre.assemble({"htab": 0})
+    n = 4 * len(words)
+    a = Asm()(DISPATCH)
+    words, rel = a.assemble({"htab": n})
+    L = a.labels
+    data = b"".join(struct.pack("<I", L[k]) for k in ("hdef", "h1", "h2", "hdef"))
+    rel = rel + [(n + 4 * k, irxmod.R_MIPS_32) for k in range(4)]
+    x = irxmod.load(build_irx(words, data=data, bss=0x40, relocs=rel, entry=L["start"]), 0x1000)
+    p = analyse(x)
+    for k in ("h1", "h2", "hdef"):
+        assert 0x1000 + L[k] in p.entries, k
+    assert all(not f.jtab for f in p.functions.values())
+
+
 @pytest.mark.wsl
 def test_jump_table_runs(tmp_path):
     blob, L = _switch_module()
