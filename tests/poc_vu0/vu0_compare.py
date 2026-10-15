@@ -56,6 +56,9 @@ def check(host_path, out=OUT):
                 fails[name] = "host != interpreter on %d vectors" % (len(hi[name][0]) + len(hi[name][1]))
             elif hr[name][0]:
                 fails[name] = "host != recompiler on %d ordinary vectors" % len(hr[name][0])
+        elif t["ref"] == "rec_ord":                      # PCSX2's paths differ on ordinary values (the model follows
+            if hr[name][0]:                              # the recompiler) and on edge values (each its own clamp):
+                fails[name] = "host != recompiler on %d ordinary vectors" % len(hr[name][0])   # edges reported only
         elif hr[name][0] or hr[name][1]:
             fails[name] = "host != recompiler on %d vectors" % (len(hr[name][0]) + len(hr[name][1]))
     return fails, "\n".join(lines)
@@ -70,7 +73,7 @@ def write_expected(path, out=OUT):
     sz, blob = meta["out_size"], bytearray()
     for k, t in enumerate(meta["tests"]):
         n = t["nvec"]
-        src = rec if t["ref"] == "rec" else interp
+        src = rec if t["ref"] in ("rec", "rec_ord") else interp
         blob += src[k * n * sz:(k + 1) * n * sz]
     open(path, "wb").write(blob)
 

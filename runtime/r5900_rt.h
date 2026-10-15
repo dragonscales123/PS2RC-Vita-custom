@@ -759,9 +759,10 @@ VU0_INLINE void vu0_fmac(R5900Ctx *c, int op, int d, unsigned dest, int s, int t
     if (dest & 2) w[2] = r2;
     if (dest & 1) w[3] = r3;
 }
-/* Q-register instructions (as the micro translator's fdivq / fsqrtq / frsqrt): operands clamped; DIV by +-0 ->
-   +-FLT_MAX (sign s ^ t); SQRT of |t|; RSQRT by +-0 -> +-FLT_MAX, or a signed zero when s is 0 too; RSQRT = s / the
-   rounded square root (two roundings) */
+/* Q-register instructions: operands clamped; DIV by +-0 -> +-FLT_MAX (sign s ^ t); SQRT of |t|; RSQRT = s / the
+   rounded square root (two roundings). RSQRT by +-0 -> FLT_MAX with the sign of s (s = 0 included): PCSX2's
+   recompiler; its interpreter gives +-FLT_MAX (sign s ^ t), or a signed zero when s is 0 too - where the two differ
+   on ordinary values the model follows the recompiler (tests/poc_vu0 rsqrt_q, ref "rec") */
 VU0_INLINE uint32_t vu0_div(uint32_t s, uint32_t t)
 {
     s = vu0_clamp(s); t = vu0_clamp(t);
@@ -772,8 +773,7 @@ VU0_INLINE uint32_t vu0_sqrt(uint32_t t) { return f2u(__builtin_sqrtf(u2f(vu0_cl
 VU0_INLINE uint32_t vu0_rsqrt(uint32_t s, uint32_t t)
 {
     s = vu0_clamp(s); t = vu0_clamp(t);
-    if ((t & 0x7FFFFFFFu) == 0)
-        return (s & 0x7FFFFFFFu) ? (((s ^ t) & 0x80000000u) | F_FMAX) : ((s ^ t) & 0x80000000u);
+    if ((t & 0x7FFFFFFFu) == 0) return (s & 0x80000000u) | F_FMAX;
     return f2u(u2f(s) / __builtin_sqrtf(u2f(t & 0x7FFFFFFFu)));
 }
 /* ITOFn: the signed word as a float (rounded toward zero by the FPU mode) times 2^-n; FTOIn: the clamped float times

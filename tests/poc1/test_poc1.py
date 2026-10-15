@@ -9,6 +9,7 @@ import json
 import os
 import struct
 import subprocess
+import sys
 
 import pytest
 from ps2rc import config  # noqa: E402
@@ -63,7 +64,7 @@ def test_host_recompiled_code_matches_pcsx2_interpreter(variant):
     ref = os.path.join(OUT, "pcsx2_interp.bin")
     if not os.path.exists(ref):
         pytest.skip("run tests/poc1/run_oracle.py first")
-    subprocess.run(["python", os.path.join(HERE, "build_rc.py")] + ([] if variant == "v0" else ["--" + variant]),
+    subprocess.run([sys.executable, os.path.join(HERE, "build_rc.py")] + ([] if variant == "v0" else ["--" + variant]),
                    check=True, capture_output=True)
     _wsl(os.path.join(HERE, "host", "build_run.sh"))
     bad = check(os.path.join(OUT, "host_results.bin"), ref)

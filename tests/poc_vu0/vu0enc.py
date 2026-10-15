@@ -31,7 +31,10 @@ for _b, _f in enumerate(FIELDS):
 SP2.update({"vmulaq": 0x1C, "vabs": 0x1D, "vmulai": 0x1E, "vaddaq": 0x20, "vmaddaq": 0x21, "vaddai": 0x22,
             "vmaddai": 0x23, "vsubaq": 0x24, "vmsubaq": 0x25, "vsubai": 0x26, "vmsubai": 0x27, "vadda": 0x28,
             "vmadda": 0x29, "vmula": 0x2A, "vsuba": 0x2C, "vmsuba": 0x2D, "vnop": 0x2F, "vmove": 0x30,
-            "vmr32": 0x31, "vwaitq": 0x3B, "vrnext": 0x40, "vrget": 0x41, "vrinit": 0x42, "vrxor": 0x43})
+            "vmr32": 0x31, "vwaitq": 0x3B, "vrnext": 0x40, "vrget": 0x41, "vrinit": 0x42, "vrxor": 0x43,
+            "vitof0": 0x10, "vitof4": 0x11, "vitof12": 0x12, "vitof15": 0x13, "vftoi0": 0x14, "vftoi4": 0x15,
+            "vftoi12": 0x16, "vftoi15": 0x17, "vclipw": 0x1F, "vopmula": 0x2E, "vdiv": 0x38, "vsqrt": 0x39,
+            "vrsqrt": 0x3A, "vmtir": 0x3C, "vmfir": 0x3D})
 
 
 def _dest(comps):
@@ -65,9 +68,25 @@ def asm(mnem, *ops):
         return _special2(SP2[name], FIELDS.index(field), 0, fs)
     if name in ("vrget", "vrnext"):
         return _special2(SP2[name], _dest(comps), ops[0], 0)
-    if name in ("vmove", "vmr32", "vabs"):
+    if name in ("vmove", "vmr32", "vabs") or name.startswith(("vitof", "vftoi")):
         ft, fs = ops
         return _special2(SP2[name], _dest(comps), ft, fs)
+    if name in ("vdiv", "vrsqrt"):                  # Q, fs.fsf, ft.ftf: fsf = bits 21-22, ftf = bits 23-24
+        fs, fsf, ft, ftf = ops
+        return _special2(SP2[name], FIELDS.index(fsf) | FIELDS.index(ftf) << 2, ft, fs)
+    if name == "vsqrt":                              # Q, ft.ftf (optional fsf: compiled code sets bits 21-22)
+        ft, ftf = ops[0], ops[1]
+        fsf = FIELDS.index(ops[2]) if len(ops) > 2 else 0
+        return _special2(SP2[name], fsf | FIELDS.index(ftf) << 2, ft, 0)
+    if name == "vclipw":                             # fs.xyz, ft.w
+        fs, ft = ops
+        return _special2(SP2[name], 0xE, ft, fs)
+    if name == "vmfir":                              # ft.dest, is
+        ft, vi = ops
+        return _special2(SP2[name], _dest(comps), ft, vi)
+    if name == "vmtir":                              # it, fs.fsf
+        it, fs, fsf = ops
+        return _special2(SP2[name], FIELDS.index(fsf), it, fs)
     if name in ("vnop", "vwaitq"):
         return _special2(SP2[name], 0, 0, 0)
     d, fs = ops[0], ops[1]

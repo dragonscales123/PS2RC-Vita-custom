@@ -56,7 +56,8 @@ TESTS = []
 
 def t(name, kind, lines, ref="both"):
     """kind: 'fl' (float lanes, ordinary + edge vectors) or 'raw' (random bytes); ref: oracle runs the host must
-    match: 'both' (interp everywhere, rec on ordinary vectors) or 'rec' (a documented interpreter quirk)."""
+    match: 'both' (interp everywhere, rec on ordinary vectors), 'rec' (a documented interpreter quirk) or 'rec_ord'
+    (rec on ordinary vectors; on edge vectors PCSX2's two paths each clamp their own way - reported, not checked)."""
     TESTS.append((name, kind, lines, ref))
 
 
@@ -170,6 +171,44 @@ t("bc0", "raw", ["move $8,$0", "bc0t 1f", "nop", "addiu $8,$8,1", "1: bc0f 2f", 
 
 
 # ---------------------------------------------------------------- vectors
+# ---------------------------------------------------------------- Q register, conversions, MAX/MINI
+# (appended after the older tests: their input vectors stay what they were), OPMULA, CLIP, MFIR
+t("fdiv_q", "fl", loads(1, 4) + [
+    W("vdiv", 1, "x", 2, "y"), W("cfc2", 8, 22), "sw $8,0($5)",
+    W("vsqrt", 3, "z"), W("cfc2", 8, 22), "sw $8,4($5)",
+    W("vsqrt", 2, "x", "y"), W("cfc2", 8, 22), "sw $8,12($5)",               # fsf bits set, as compiled code does
+    W("vdiv", 2, "w", 3, "w"), W("vwaitq"), W("vmulq.xyzw", 5, 4), sqc2(5, 16),
+    W("vdiv", 0, "w", 4, "z"), W("vaddq.xyzw", 7, 2), sqc2(7, 48)])
+# RSQRT by zero: PCSX2's interpreter and recompiler differ on ordinary values; the model follows the recompiler
+t("rsqrt_q", "fl", loads(1, 4) + [
+    W("vrsqrt", 4, "w", 1, "x"), W("cfc2", 8, 22), "sw $8,0($5)",
+    W("vrsqrt", 3, "y", 3, "y"), W("vmulq.xyzw", 6, 1), sqc2(6, 16),
+    W("vrsqrt", 0, "x", 1, "w"), W("cfc2", 8, 22), "sw $8,32($5)",
+    W("vrsqrt", 2, "z", 4, "y"), W("vmulq.xyzw", 7, 2), sqc2(7, 48)], ref="rec_ord")
+t("itof", "raw", loads(1, 4) + [
+    W("vitof0.xyzw", 5, 1), W("vitof4.xyzw", 6, 2), W("vitof12.xyzw", 7, 3), W("vitof15.xyzw", 8, 4),
+    W("vitof0.yw", 9, 2), lqc2(10, 64), W("vitof15.xz", 10, 1)] + stores([5, 6, 7, 8, 9, 10]))
+t("ftoi", "fl", loads(1, 4) + [
+    W("vftoi0.xyzw", 5, 1), W("vftoi4.xyzw", 6, 2), W("vftoi12.xyzw", 7, 3), W("vftoi15.xyzw", 8, 4),
+    W("vftoi0.xz", 9, 2), lqc2(10, 64), W("vftoi4.yw", 10, 1), W("vmul.xyzw", 11, 1, 2), W("vftoi0.xyzw", 12, 11)]
+  + stores([5, 6, 7, 8, 9, 10, 12]))
+t("maxmin", "fl", loads(1, 4) + ["lw $8,64($4)", W("ctc2", 8, 21)] + [
+    W("vmax.xyzw", 5, 1, 2), W("vmini.xyzw", 6, 1, 2), W("vmaxx.xyzw", 7, 3, 4), W("vminiw.yz", 3, 3, 4),
+    W("vmaxi.xyzw", 8, 2), W("vminii.xw", 9, 1), W("vmaxy.xyzw", 10, 4, 4), W("vminiz.xyzw", 11, 2, 1)]
+  + stores([5, 6, 7, 3, 8, 9, 10, 11]))
+t("opmula", "fl", loads(1, 6) + [
+    W("vopmula.xyz", "ACC", 1, 2), W("vopmsub.xyz", 7, 2, 1), acc_out(8),
+    W("vmula.xyzw", "ACC", 3, 4), W("vopmsub.xyz", 9, 5, 6), W("vopmula.xyz", "ACC", 6, 5), acc_out(10),
+    W("vopmsub.xyz", 6, 6, 6)] + stores([7, 8, 9, 10, 6]))
+t("clipw", "fl", loads(1, 4) + ["lw $8,64($4)", "andi $8,$8,0xfff", W("ctc2", 8, 18),
+    W("vclipw.xyz", 1, 2), W("cfc2", 9, 18), "sd $9,0($5)", W("vclipw.xyz", 3, 4), W("vclipw.xyz", 2, 1),
+    W("cfc2", 9, 18), "sd $9,8($5)", W("vclipw.xyz", 4, 3), W("vclipw.xyz", 1, 1), W("vclipw.xyz", 2, 2),
+    W("vclipw.xyz", 3, 3), W("cfc2", 9, 18), "sd $9,16($5)"])
+t("mfir_mtir", "raw", ["lw $8,0($4)", W("ctc2", 8, 1), "lw $8,4($4)", W("ctc2", 8, 2), lqc2(3, 16), lqc2(4, 32),
+    W("vmfir.xyzw", 3, 1), W("vmfir.yz", 4, 2), W("vmfir.x", 5, 0), sqc2(3, 0), sqc2(4, 16),
+    W("vmtir", 5, 3, "y"), W("vmtir", 6, 4, "w"), W("cfc2", 9, 5), "sd $9,32($5)", W("cfc2", 9, 6), "sd $9,40($5)"])
+
+
 def rand_lane(rnd, edge):
     r = rnd.random()
     if edge and r < 0.15:                                    # exponent 255: Inf / NaN bit patterns
