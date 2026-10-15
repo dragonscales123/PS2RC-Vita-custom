@@ -382,6 +382,22 @@ static void sd_set_core_attr(IopCpu *c)
     RET(0);
 }
 
+/* sceSdSetEffectAttr(core, SceSdEffectAttr *) / sceSdGetEffectAttr: the reverb settings (mode, depth_L, depth_R,
+   delay, feedback; 5 words) are remembered and read back; the effect itself is the sound back-end's (not applied) */
+static void sd_set_effect_attr(IopCpu *c)
+{
+    uint32_t core = A(0) & 1u;
+    for (int k = 0; k < 5; k++) c->rt->sd.effect[core][k] = rd32(c->rt, A(1) + 4u * k);
+    RET(0);
+}
+
+static void sd_get_effect_attr(IopCpu *c)
+{
+    uint32_t core = A(0) & 1u;
+    for (int k = 0; k < 5; k++) wr32(c->rt, A(1) + 4u * k, c->rt->sd.effect[core][k]);
+    RET(0);
+}
+
 static void sd_get_core_attr(IopCpu *c)
 {
     uint32_t e = A(0) & 0xFFFF;
@@ -730,7 +746,8 @@ static const Ent table[] = {
     {"libsd", 12, sd_get_core_attr, "sceSdGetCoreAttr"}, {"libsd", 13, sd_note2pitch, "sceSdNote2Pitch"},
     {"libsd", 17, sd_voice_trans, "sceSdVoiceTrans"}, {"libsd", 18, sd_block_trans, "sceSdBlockTrans"},
     {"libsd", 19, sd_trans_status, "sceSdVoiceTransStatus"}, {"libsd", 20, sd_trans_status, "sceSdBlockTransStatus"},
-    {"libsd", 22, sd_set_irq_callback, "sceSdSetIRQCallback"}, {"libsd", 23, hle_ok, "sceSdSetEffectAttr"},
+    {"libsd", 22, sd_set_irq_callback, "sceSdSetIRQCallback"}, {"libsd", 23, sd_set_effect_attr, "sceSdSetEffectAttr"},
+    {"libsd", 24, sd_get_effect_attr, "sceSdGetEffectAttr"},
     {"libsd", 25, hle_ok, "sceSdClearEffectWorkArea"},
     {"libsd", 26, sd_set_trans_intr_handler, "sceSdSetTransIntrHandler"},
     {"libsd", 27, sd_set_spu2_intr_handler, "sceSdSetSpu2IntrHandler"},

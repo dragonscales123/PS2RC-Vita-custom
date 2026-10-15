@@ -140,6 +140,7 @@ struct IopRt {
         uint32_t sw[2][32];
         uint32_t addr[2][64];
         uint32_t cattr[2][16];
+        uint32_t effect[2][5];          /* sceSdSetEffectAttr: mode, depth L / R, delay, feedback */
     } sd;
     IopRtStats st;
     int unimpl_logged;
