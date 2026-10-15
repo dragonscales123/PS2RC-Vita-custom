@@ -164,6 +164,27 @@ RMB_SIG = {"lb": ("uint8_t ", "", ""), "lh": ("uint16_t", "", ""), "lw": ("uint3
            "lq": ("void", ", R5900Reg128 *d", ", d"), "sq": ("void", ", const R5900Reg128 *s", ", s")}
 
 
+UNALIGNED = ("lwl", "lwr", "ldl", "ldr", "swl", "swr", "sdl", "sdr")
+
+
+def _unaligned_trapping(text):
+    """rtx_* / rmx_* of the unaligned accessors (LWL ... SDR) from their definitions in the original header: the same
+    bodies over the trapping aligned accessors, so a trap-set function's unaligned access reaches hardware / VU
+    memory through hle_mem_* like its aligned ones (rmb_* - back-end v5s4 - has none: not in trap sets so far)."""
+    out = []
+    for m in re.finditer(r"static inline [^\n]*?\b(r[tm])_(%s)\((.*?)\n}\n" % "|".join(UNALIGNED), text, re.S):
+        fam = m.group(1)
+        body = m.group(0)
+        body = body.replace("%s_%s(" % (fam, m.group(2)), "%sx_%s(" % (fam, m.group(2)), 1)
+        if fam == "rt":
+            body = re.sub(r"\brt_(l|s)([bhwd])\(", r"rtx_\1\2(", body)
+        else:
+            body = body.replace("(R5900Mem m, ", "(R5900Ctx *c, R5900Mem m, ", 1)
+            body = re.sub(r"\brm_(l|s)([bhwd])\(m, ", r"rmx_\1\2(c, m, ", body)
+        out.append(body.rstrip("\n"))
+    return "\n".join(out)
+
+
 def _rmb_trapping(key):
     """rmbx_* for back-end v5s4 (maskbase: rmb_<op>(m, base, offset, ...)) in the trap set - the
     trapping accessor of the full guest address base + offset, i.e. exactly rmx_* (v4 semantics: RAM below
@@ -268,6 +289,9 @@ def patch(text, mode="host", alias="inline", maskbase=False):
         text_out = "\n".join(out)
         extra = "\n".join(_trapping_variant(k, alias) for k in ACC if not k.endswith("_PTR") and hits[k] == 1)
         extra += "".join("\n" + _rmb_trapping(k) for k in rmb_hits if "rm_" + k[4:] in ACC and hits["rm_" + k[4:]] == 1)
+        unal = _unaligned_trapping(text)
+        if unal:
+            extra += "\n" + unal
         anchor = text_out.rfind("\n#endif")
         return text_out[:anchor] + "\n/* PSP delta: trapping accessors (trap-set functions only) */\n" + \
             extra + "\n" + text_out[anchor:]

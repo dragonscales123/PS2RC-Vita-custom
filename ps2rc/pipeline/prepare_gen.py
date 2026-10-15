@@ -62,6 +62,7 @@ DECL = re.compile(r"^    (int32_t|uint64_t) r\d+ = ")
 DECL_NAME = re.compile(r"\b(r\d+) = ")
 MFC0 = re.compile(r'(rt_fatal\(c, "mfc0", 0x[0-9a-f]+u, 0x([0-9a-f]+)u\);)')
 ACCESSOR = re.compile(r"\b(rt|rm|rmb)_(lb|lh|lw|ld|sb|sh|sw|sd|lq|sq)\(")   # rmb_: back-end v5s4
+ACCESSOR_UNAL = re.compile(r"\b(rt|rm)_(lwl|lwr|ldl|ldr|swl|swr|sdl|sdr)\(")   # unaligned (rtx_ / rmx_ twins)
 # an access whose base register is gp (r28) or sp (r29) is game data / stack: always RAM, stays a plain access
 GPSP_BASE = re.compile(r"(?:c|m_), \(uint32_t\)\((?:\(\(uint64_t\)\(int64_t\)r(?:28|29)\)|\(uint64_t\)r(?:28|29)\b|"
                        r"r(?:28|29)\b|c->r\[(?:28|29)\]\.d\[0\])"
@@ -280,6 +281,7 @@ def process_c(text, is_patch, ctx):
                 ctx.stats["trapped_accesses"] += 1
                 return "%sx_%s(%s" % (g.group(1), g.group(2), "c, " if g.group(1) in ("rm", "rmb") else "")
             line = ACCESSOR.sub(acc, line)
+            line = ACCESSOR_UNAL.sub(acc, line)
         if ctx.fix_mfc0 and 'rt_fatal(c, "mfc0"' in line:
             def reload(g):
                 rt = (int(g.group(2), 16) >> 16) & 31
