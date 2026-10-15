@@ -517,7 +517,7 @@ def _cop2(w, pc):
         return _bad(w, pc)
     if form == "none" and (dest_bits or ft or fs):
         return _bad(w, pc)
-    if form == "sqrt" and (fs or (w >> 21) & 3):
+    if form == "sqrt" and fs:                     # the fsf bits (21-22) are not used by SQRT: compiled code sets them
         return _bad(w, pc)
     if form == "rinit" and (ft or (w >> 23) & 3):
         return _bad(w, pc)
