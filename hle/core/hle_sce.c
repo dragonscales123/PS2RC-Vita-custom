@@ -607,6 +607,14 @@ HLE_SCE(memcpy)                                              /* memcpy(dst, src,
     uint32_t d = ARG(0), s = ARG(1), n = ARG(2);
     if (!n) { RET(d); return; }
     uint8_t *hd = plain_ram(d, n), *hs = plain_ram(s, n);
+    if ((!hd || !hs) && n <= (1u << 20)) {             /* hardware / VU memory: through the memory model, in order */
+        int w4 = !((d | s | n) & 3);
+        for (uint32_t i = 0; i < n; i += w4 ? 4 : 1)
+            hle_mem_write(c, d + i, w4 ? 4 : 1, hle_mem_read(c, s + i, w4 ? 4 : 1));
+        hle_time_charge(16 + n / 4);
+        RET(d);
+        return;
+    }
     if (!hd || !hs || (hd < hs + n && hs < hd + n)) { GUEST_SCE(memcpy)(c); return; }
     memcpy(hd, hs, n);
     hle_stat_fast_memcpy++;
@@ -620,6 +628,12 @@ HLE_SCE(memset)                                              /* memset(dst, c, n
     uint32_t d = ARG(0), v = ARG(1), n = ARG(2);
     if (!n) { RET(d); return; }
     uint8_t *hd = plain_ram(d, n);
+    if (!hd && n <= (1u << 20)) {                      /* hardware / VU memory: through the memory model */
+        for (uint32_t i = 0; i < n; i++) hle_mem_write(c, d + i, 1, v & 0xFF);
+        hle_time_charge(16 + n / 8);
+        RET(d);
+        return;
+    }
     if (!hd) { GUEST_SCE(memset)(c); return; }
     memset(hd, (int)(v & 0xFF), n);
     hle_stat_fast_memset++;

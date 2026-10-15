@@ -231,6 +231,8 @@ const char *hle_syscall_name(int n);
 
 /* ------------------------------------------------------------------ MMIO / devices (hle_mmio.c) */
 void hle_mmio_init(void);
+uint64_t hle_mem_read(R5900Ctx *c, uint32_t a, int size);         /* any guest address, 1-8 bytes */
+void hle_mem_write(R5900Ctx *c, uint32_t a, int size, uint64_t v);
 void hle_dma_kick(R5900Ctx *c, int ch);   /* a channel's CHCR.STR was set */
 extern uint32_t hle_gs_csr;
 
