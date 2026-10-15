@@ -335,6 +335,16 @@ static void sys_entry(R5900Ctx *c)
     case 91:
         r = 0;
         break;
+    case 252: case -252: {                                   /* SetAlarm(time in H-syncs, handler, arg) */
+        uint64_t hsync = EE_HZ / (hle_vblank_hz == 50 ? 15625u : 15734u);
+        r = hle_kernel_alarm_add(hle_vtime + (uint64_t)(a0 & 0xFFFF) * hsync, (uint16_t)a0, a1, a2,
+                                 (uint32_t)c->r[28].d[0]);
+        VLOG("SetAlarm(%u H, %08x, %08x) = %d\n", a0 & 0xFFFF, a1, a2, r);
+        break;
+    }
+    case 253: case -253:                                     /* ReleaseAlarm(id) */
+        r = hle_alarm_cancel((int)a0);
+        break;
     case 100: case -104:
         r = 0;
         break;

@@ -217,6 +217,7 @@ int hle_remove_dmac_handler(int ch, int id);
 extern uint32_t hle_intc_stat, hle_intc_mask, hle_dmac_stat;  /* D_STAT: CIS bits 0-9, CIM bits 16-25 */
 /* alarms: guest callback (interrupt context) or thread wakeup at an absolute virtual time */
 int hle_alarm_add(uint64_t when, uint32_t fn, uint32_t arg, uint32_t gp, int kind, int thread_id);
+int hle_kernel_alarm_add(uint64_t when, uint16_t time, uint32_t fn, uint32_t arg, uint32_t gp);
 int hle_alarm_cancel(int id);
 enum { ALARM_TIMER = 1, ALARM_THREAD_DELAY = 2, ALARM_KERNEL = 3 };
 

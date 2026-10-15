@@ -408,7 +408,7 @@ static uint32_t run_handler(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, 
 }
 
 /* ------------------------------------------------------------------ alarms */
-typedef struct { int used, id, kind, thread; uint64_t when; uint32_t fn, arg, gp; int pending; } Alarm;
+typedef struct { int used, id, kind, thread; uint64_t when; uint32_t fn, arg, gp; int pending; uint16_t ktime; } Alarm;
 #define MAX_ALARMS 64
 static Alarm alarms[MAX_ALARMS];
 static int next_alarm_id = 1;
@@ -421,13 +421,22 @@ int hle_alarm_add(uint64_t when, uint32_t fn, uint32_t arg, uint32_t gp, int kin
 {
     for (int i = 0; i < MAX_ALARMS; i++)
         if (!alarms[i].used) {
-            alarms[i] = (Alarm){1, next_alarm_id++, kind, thread_id, when, fn, arg, gp, 0};
+            alarms[i] = (Alarm){1, next_alarm_id++, kind, thread_id, when, fn, arg, gp, 0, 0};
             next_due = 0;
             if (next_alarm_id > 0x7FFF) next_alarm_id = 1;
             return alarms[i].id;
         }
     LOG("WARNING: alarm table full\n");
     return -1;
+}
+
+/* the kernel's SetAlarm (syscall 252): one shot, the handler gets (id, time, arg) - time in H-sync units */
+int hle_kernel_alarm_add(uint64_t when, uint16_t time, uint32_t fn, uint32_t arg, uint32_t gp)
+{
+    int id = hle_alarm_add(when, fn, arg, gp, ALARM_KERNEL, 0);
+    for (int i = 0; id >= 0 && i < MAX_ALARMS; i++)
+        if (alarms[i].used && alarms[i].id == id) alarms[i].ktime = time;
+    return id;
 }
 
 int hle_alarm_cancel(int id)
@@ -605,6 +614,10 @@ static void run_interrupts(void)
             ic->r[6].d[0] = hle_vtime / 2;
             ic->r[7].d[0] = (uint64_t)(int64_t)(int32_t)a->arg;
             ic->r[8].d[0] = 0;
+            if (a->kind == ALARM_KERNEL) {                  /* kernel SetAlarm: handler(id, time, arg), one shot */
+                ic->r[5].d[0] = a->ktime;
+                ic->r[6].d[0] = (uint64_t)(int64_t)(int32_t)a->arg;
+            }
             ic->r[28].d[0] = (uint64_t)(int64_t)(int32_t)a->gp;
             ic->r[29].d[0] = HLE_INTR_STACK_TOP - 0x40;
             ic->r[31].d[0] = 0;
@@ -613,7 +626,7 @@ static void run_interrupts(void)
             rc_dispatch(ic, a->fn);
             uint64_t again = ic->r[2].d[0];
             if (a->used && a->id == id) {
-                if (again) { a->when = hle_vtime + 2 * again; next_due = 0; }   /* re-arm (handler returned a new delay) */
+                if (again && a->kind != ALARM_KERNEL) { a->when = hle_vtime + 2 * again; next_due = 0; }   /* re-arm */
                 else a->used = 0;
             }
         }
