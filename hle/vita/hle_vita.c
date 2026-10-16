@@ -142,6 +142,7 @@ static void status_update(int final)
         next_log = (int)real + 10;
     }
     if (logf_) fflush(logf_);                                 /* a crash loses at most a second of log */
+    sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);   /* no dimming or auto-sleep during a run */
 }
 
 /* ------------------------------------------------------------------ logging */
