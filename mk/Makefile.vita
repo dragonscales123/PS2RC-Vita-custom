@@ -18,8 +18,8 @@ GEN_OPT ?= -O2
 CFLAGS_GEN = $(GEN_OPT) $(ARCH) -std=gnu11 -w $(FPFLAGS) -Ihle/rt -Igen $(GEN_EXTRA)
 CFLAGS_HLE = -O2 -g $(ARCH) -std=gnu11 -DHLE_VITA -Wall -Wno-unused-function -Wno-unused-variable -Wno-format \
              -Wno-format-truncation $(FPFLAGS) -Ihle/rt -Ihle -Igen $(HLE_DEFS)
-LIBS     = -lvitaGL -lvitashark -lSceShaccCgExt -lmathneon -ltaihen_stub -lSceShaccCg_stub -lSceKernelDmacMgr_stub \
-           -lSceGxm_stub -lSceCommonDialog_stub -lSceAppUtil_stub -lSceIme_stub -lSceSysmodule_stub -lSceAppMgr_stub -lSceDisplay_stub -lSceCtrl_stub -lScePower_stub -lSceSysmem_stub -lSceIofilemgr_stub \
+LIBS     = -lvitashark -lSceShaccCgExt -ltaihen_stub -lSceShaccCg_stub \
+           -lSceGxm_stub -lSceSysmodule_stub -lSceAppMgr_stub -lSceDisplay_stub -lSceCtrl_stub -lScePower_stub -lSceSysmem_stub -lSceIofilemgr_stub \
            -lSceLibKernel_stub -lSceKernelThreadMgr_stub -lz -lm -lstdc++
 # the VPK: title id / name from build.sh (VITA_TITLEID: 9 characters, VITA_TITLE)
 VITA_TITLEID ?= PSRC00001

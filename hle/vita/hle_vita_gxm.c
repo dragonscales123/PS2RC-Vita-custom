@@ -1,0 +1,319 @@
+/* hle_vita_gxm.c - the Vita's GPU (sceGxm) for the platform layer and a pack's GPU back-end: see hle_vita_gxm.h.
+ *
+ * The screen: three 960x544 display buffers in CDRAM, flipped through the display queue; each present is one scene
+ * (black, the game picture, the status overlay) drawn with a textured-quad shader. Shaders are Cg compiled at start-up
+ * by vitaShaRK, which loads the system's shader compiler (ur0:data/libshacccg.suprx). */
+#include <psp2/display.h>
+#include <psp2/gxm.h>
+#include <psp2/kernel/sysmem.h>
+#include <stdlib.h>
+#include <string.h>
+#include <vitashark.h>
+#include "hle.h"
+#include "hle_vita_gxm.h"
+
+#define DISP_W 960
+#define DISP_H 544
+#define DISP_N 3
+#define ALIGN(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
+
+SceGxmContext *hle_gxm_ctx;
+SceGxmShaderPatcher *hle_gxm_patcher;
+uint32_t hle_gxm_epoch = 1;
+static void (*scene_closer)(void);
+
+/* ------------------------------------------------------------------ memory */
+void *hle_gxm_mem_alloc(unsigned type, size_t size, SceUID *uid)
+{
+    size = type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW ? ALIGN(size, 256 * 1024) : ALIGN(size, 4096);
+    *uid = sceKernelAllocMemBlock("ps2rc_gpu", type, size, NULL);
+    if (*uid < 0) return NULL;
+    void *mem = NULL;
+    if (sceKernelGetMemBlockBase(*uid, &mem) < 0 || sceGxmMapMemory(mem, size, SCE_GXM_MEMORY_ATTRIB_RW) < 0) {
+        sceKernelFreeMemBlock(*uid);
+        *uid = -1;
+        return NULL;
+    }
+    return mem;
+}
+
+void hle_gxm_mem_free(SceUID uid)
+{
+    void *mem = NULL;
+    if (uid < 0) return;
+    if (sceKernelGetMemBlockBase(uid, &mem) >= 0) sceGxmUnmapMemory(mem);
+    sceKernelFreeMemBlock(uid);
+}
+
+static void *usse_alloc(size_t size, int fragment, unsigned *offset)
+{
+    SceUID uid;
+    size = ALIGN(size, 4096);
+    uid = sceKernelAllocMemBlock("ps2rc_usse", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, size, NULL);
+    if (uid < 0) return NULL;
+    void *mem = NULL;
+    sceKernelGetMemBlockBase(uid, &mem);
+    int e = fragment ? sceGxmMapFragmentUsseMemory(mem, size, offset) : sceGxmMapVertexUsseMemory(mem, size, offset);
+    return e < 0 ? NULL : mem;
+}
+
+/* ------------------------------------------------------------------ scenes, sync */
+void hle_gxm_scene_owner(void (*close)(void)) { scene_closer = close; }
+
+void hle_gxm_close_scene(void)
+{
+    void (*c)(void) = scene_closer;
+    scene_closer = NULL;
+    if (c) c();
+}
+
+void hle_gxm_finish(void)
+{
+    hle_gxm_close_scene();
+    sceGxmFinish(hle_gxm_ctx);
+    hle_gxm_epoch++;
+}
+
+/* ------------------------------------------------------------------ shaders */
+static void shark_log(const char *msg, shark_log_level level, int line)
+{
+    LOG("GXM: shader compiler %s, line %d: %s\n", level == SHARK_LOG_ERROR ? "error" : level == SHARK_LOG_WARNING ?
+        "warning" : "info", line, msg);
+}
+
+SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
+{
+    uint32_t size = 0;
+    SceGxmProgram *p = shark_compile_shader_extended(src, &size, fragment ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER,
+                                                     SHARK_OPT_DEFAULT, 0, 0, 0);
+    SceGxmProgram *copy = p && size ? malloc(size) : NULL;
+    if (copy) memcpy(copy, p, size);
+    shark_clear_output();
+    if (!copy) LOG("GXM: the %s shader (%s) did not compile\n", what, fragment ? "fragment" : "vertex");
+    hle_plat_log_flush();
+    return copy;
+}
+
+SceGxmShaderPatcherId hle_gxm_register(const SceGxmProgram *p)
+{
+    SceGxmShaderPatcherId id = NULL;
+    int e = sceGxmShaderPatcherRegisterProgram(hle_gxm_patcher, p, &id);
+    if (e < 0) { LOG("GXM: sceGxmShaderPatcherRegisterProgram: %08x\n", (unsigned)e); return NULL; }
+    return id;
+}
+
+static void *patcher_host_alloc(void *user, SceSize size) { (void)user; return malloc(size); }
+static void patcher_host_free(void *user, void *mem) { (void)user; free(mem); }
+
+/* ------------------------------------------------------------------ the screen */
+typedef struct { void *address; } DispData;
+static void *disp_mem[DISP_N];
+static SceGxmColorSurface disp_surf[DISP_N];
+static SceGxmSyncObject *disp_sync[DISP_N];
+static SceGxmDepthStencilSurface disp_ds;
+static SceGxmRenderTarget *disp_rt;
+static int disp_front, disp_back = 1;
+
+static SceGxmVertexProgram *blit_vp;
+static SceGxmFragmentProgram *blit_fp, *blit_fp_alpha;
+static const SceGxmProgramParameter *blit_u_scr, *blit_u_tex;
+typedef struct { float x, y, u, v; } QuadV;
+static QuadV *quad_mem;                            /* per display buffer: 3 quads of 4 vertices */
+static uint16_t *quad_idx;
+static SceGxmTexture black_tex;
+
+static void display_cb(const void *data)
+{
+    const DispData *d = data;
+    SceDisplayFrameBuf fb;
+    memset(&fb, 0, sizeof fb);
+    fb.size = sizeof fb;
+    fb.base = d->address;
+    fb.pitch = DISP_W;
+    fb.pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
+    fb.width = DISP_W;
+    fb.height = DISP_H;
+    sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
+    sceDisplayWaitVblankStart();
+}
+
+static const char *blit_vs =
+    "void main(float2 a_pos, float2 a_uv, uniform float2 u_scr, float4 out o_pos : POSITION,\n"
+    "          float2 out o_uv : TEXCOORD0) {\n"
+    "  o_pos = float4(a_pos * u_scr - 1.0, 0.5, 1.0);\n"
+    "  o_uv = a_uv;\n"
+    "}\n";
+static const char *blit_fs =
+    "float4 main(float2 o_uv : TEXCOORD0, uniform sampler2D u_tex) : COLOR { return tex2D(u_tex, o_uv); }\n";
+
+#define FAIL(what, e) do { LOG("GXM: %s failed: %08x\n", what, (unsigned)(e)); hle_plat_log_flush(); return 0; } while (0)
+
+int hle_gxm_init(void)
+{
+    static int state;                              /* 0 not tried, 1 up, -1 failed */
+    if (state) return state > 0;
+    state = -1;
+    int e;
+    SceGxmInitializeParams ip;
+    memset(&ip, 0, sizeof ip);
+    ip.displayQueueMaxPendingCount = DISP_N - 1;
+    ip.displayQueueCallback = display_cb;
+    ip.displayQueueCallbackDataSize = sizeof(DispData);
+    ip.parameterBufferSize = SCE_GXM_DEFAULT_PARAMETER_BUFFER_SIZE;
+    if ((e = sceGxmInitialize(&ip)) < 0) FAIL("sceGxmInitialize", e);
+
+    /* the context */
+    SceUID uid;
+    SceGxmContextParams cp;
+    memset(&cp, 0, sizeof cp);
+    cp.hostMem = malloc(SCE_GXM_MINIMUM_CONTEXT_HOST_MEM_SIZE);
+    cp.hostMemSize = SCE_GXM_MINIMUM_CONTEXT_HOST_MEM_SIZE;
+    cp.vdmRingBufferMem = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE, &uid);
+    cp.vdmRingBufferMemSize = SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE;
+    cp.vertexRingBufferMem = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE, &uid);
+    cp.vertexRingBufferMemSize = SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE;
+    cp.fragmentRingBufferMem = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE, &uid);
+    cp.fragmentRingBufferMemSize = SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE;
+    cp.fragmentUsseRingBufferMem = usse_alloc(SCE_GXM_DEFAULT_FRAGMENT_USSE_RING_BUFFER_SIZE, 1, &cp.fragmentUsseRingBufferOffset);
+    cp.fragmentUsseRingBufferMemSize = SCE_GXM_DEFAULT_FRAGMENT_USSE_RING_BUFFER_SIZE;
+    if (!cp.hostMem || !cp.vdmRingBufferMem || !cp.vertexRingBufferMem || !cp.fragmentRingBufferMem ||
+        !cp.fragmentUsseRingBufferMem)
+        FAIL("context memory", 0);
+    if ((e = sceGxmCreateContext(&cp, &hle_gxm_ctx)) < 0) FAIL("sceGxmCreateContext", e);
+
+    /* the shader patcher */
+    enum { PB = 64 * 1024, PU = 64 * 1024 };
+    SceGxmShaderPatcherParams pp;
+    memset(&pp, 0, sizeof pp);
+    pp.hostAllocCallback = patcher_host_alloc;
+    pp.hostFreeCallback = patcher_host_free;
+    pp.bufferMem = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, PB, &uid);
+    pp.bufferMemSize = PB;
+    pp.vertexUsseMem = usse_alloc(PU, 0, &pp.vertexUsseOffset);
+    pp.vertexUsseMemSize = PU;
+    pp.fragmentUsseMem = usse_alloc(PU, 1, &pp.fragmentUsseOffset);
+    pp.fragmentUsseMemSize = PU;
+    if (!pp.bufferMem || !pp.vertexUsseMem || !pp.fragmentUsseMem) FAIL("shader patcher memory", 0);
+    if ((e = sceGxmShaderPatcherCreate(&pp, &hle_gxm_patcher)) < 0) FAIL("sceGxmShaderPatcherCreate", e);
+
+    /* the display buffers */
+    SceGxmRenderTargetParams rp;
+    memset(&rp, 0, sizeof rp);
+    rp.width = DISP_W;
+    rp.height = DISP_H;
+    rp.scenesPerFrame = 1;
+    rp.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+    rp.driverMemBlock = -1;
+    if ((e = sceGxmCreateRenderTarget(&rp, &disp_rt)) < 0) FAIL("sceGxmCreateRenderTarget (screen)", e);
+    for (int i = 0; i < DISP_N; i++) {
+        disp_mem[i] = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, DISP_W * DISP_H * 4, &uid);
+        if (!disp_mem[i]) FAIL("display buffer memory", 0);
+        memset(disp_mem[i], 0, DISP_W * DISP_H * 4);
+        sceGxmColorSurfaceInit(&disp_surf[i], SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR,
+                               SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, DISP_W, DISP_H, DISP_W,
+                               disp_mem[i]);
+        if ((e = sceGxmSyncObjectCreate(&disp_sync[i])) < 0) FAIL("sceGxmSyncObjectCreate", e);
+    }
+    void *dmem = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, ALIGN(DISP_W, 32) * ALIGN(DISP_H, 32) * 4, &uid);
+    if (!dmem) FAIL("screen depth memory", 0);
+    sceGxmDepthStencilSurfaceInit(&disp_ds, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,
+                                  ALIGN(DISP_W, 32), dmem, NULL);
+
+    /* the shader compiler and the quad shaders */
+    if ((e = shark_init(NULL)) < 0) {
+        LOG("GXM: the runtime shader compiler did not start (%d): ur0:data/libshacccg.suprx is needed\n", e);
+        hle_plat_log_flush();
+        return 0;
+    }
+    shark_install_log_cb(shark_log);
+    shark_set_warnings_level(SHARK_WARN_SILENT);
+    SceGxmProgram *vs = hle_gxm_compile(blit_vs, 0, "screen"), *fs = hle_gxm_compile(blit_fs, 1, "screen");
+    if (!vs || !fs) return 0;
+    SceGxmShaderPatcherId vid = hle_gxm_register(vs), fid = hle_gxm_register(fs);
+    if (!vid || !fid) return 0;
+    SceGxmVertexAttribute at[2];
+    SceGxmVertexStream st = {sizeof(QuadV), SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
+    memset(at, 0, sizeof at);
+    at[0].offset = 0; at[0].format = SCE_GXM_ATTRIBUTE_FORMAT_F32; at[0].componentCount = 2;
+    at[0].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(vs, "a_pos"));
+    at[1].offset = 8; at[1].format = SCE_GXM_ATTRIBUTE_FORMAT_F32; at[1].componentCount = 2;
+    at[1].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(vs, "a_uv"));
+    if ((e = sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vid, at, 2, &st, 1, &blit_vp)) < 0)
+        FAIL("screen vertex program", e);
+    SceGxmBlendInfo bl;
+    memset(&bl, 0, sizeof bl);
+    bl.colorMask = SCE_GXM_COLOR_MASK_ALL;
+    bl.colorFunc = SCE_GXM_BLEND_FUNC_ADD; bl.alphaFunc = SCE_GXM_BLEND_FUNC_ADD;
+    bl.colorSrc = SCE_GXM_BLEND_FACTOR_SRC_ALPHA; bl.colorDst = SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    bl.alphaSrc = SCE_GXM_BLEND_FACTOR_ONE; bl.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
+    if ((e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, fid, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+                                                      SCE_GXM_MULTISAMPLE_NONE, NULL, vs, &blit_fp)) < 0)
+        FAIL("screen fragment program", e);
+    if ((e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, fid, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+                                                      SCE_GXM_MULTISAMPLE_NONE, &bl, vs, &blit_fp_alpha)) < 0)
+        FAIL("screen fragment program (blended)", e);
+    blit_u_scr = sceGxmProgramFindParameterByName(vs, "u_scr");
+    blit_u_tex = sceGxmProgramFindParameterByName(fs, "u_tex");
+    quad_mem = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, DISP_N * 12 * sizeof(QuadV) + 4096, &uid);
+    if (!quad_mem) FAIL("quad memory", 0);
+    quad_idx = (uint16_t *)(quad_mem + DISP_N * 12);
+    for (int i = 0; i < 4; i++) quad_idx[i] = (uint16_t)i;
+    uint32_t *black = (uint32_t *)(quad_idx + 8);  /* 8 x 8, zero: opaque black needs alpha 255 */
+    for (int i = 0; i < 64; i++) black[i] = 0xFF000000u;
+    sceGxmTextureInitLinear(&black_tex, black, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 8, 8, 0);
+    state = 1;
+    LOG("GXM: ready (screen %dx%d, %d display buffers)\n", DISP_W, DISP_H, DISP_N);
+    return 1;
+}
+
+static void quad(QuadV *q, const SceGxmTexture *t, const SceGxmFragmentProgram *fp, float x0, float y0, float x1,
+                 float y1, const float uv[4])
+{
+    q[0] = (QuadV){x0, y0, uv[0], uv[1]};
+    q[1] = (QuadV){x1, y0, uv[2], uv[1]};
+    q[2] = (QuadV){x0, y1, uv[0], uv[3]};
+    q[3] = (QuadV){x1, y1, uv[2], uv[3]};
+    sceGxmSetFragmentProgram(hle_gxm_ctx, fp);
+    void *ub;
+    sceGxmReserveVertexDefaultUniformBuffer(hle_gxm_ctx, &ub);
+    float scr[2] = {2.0f / DISP_W, 2.0f / DISP_H};
+    sceGxmSetUniformDataF(ub, blit_u_scr, 0, 2, scr);
+    sceGxmSetFragmentTexture(hle_gxm_ctx, sceGxmProgramParameterGetResourceIndex(blit_u_tex), t);
+    sceGxmSetVertexStream(hle_gxm_ctx, 0, q);
+    sceGxmDraw(hle_gxm_ctx, SCE_GXM_PRIMITIVE_TRIANGLE_STRIP, SCE_GXM_INDEX_FORMAT_U16, quad_idx, 4);
+}
+
+void hle_gxm_present(const SceGxmTexture *game, float x0, float y0, float x1, float y1, const float uv[4],
+                     const SceGxmTexture *overlay)
+{
+    static const float all[4] = {0, 0, 1, 1};
+    if (!hle_gxm_ctx || !blit_vp) return;
+    hle_gxm_close_scene();
+    int e = sceGxmBeginScene(hle_gxm_ctx, 0, disp_rt, NULL, NULL, disp_sync[disp_back], &disp_surf[disp_back], &disp_ds);
+    if (e < 0) {
+        static int warned;
+        if (warned++ < 4) LOG("GXM: sceGxmBeginScene (screen): %08x\n", (unsigned)e);
+        return;
+    }
+    sceGxmSetDefaultRegionClipAndViewport(hle_gxm_ctx, DISP_W, DISP_H);
+    sceGxmSetViewport(hle_gxm_ctx, DISP_W / 2.0f, DISP_W / 2.0f, DISP_H / 2.0f, DISP_H / 2.0f, 0.5f, 0.5f);   /* y down */
+    sceGxmSetCullMode(hle_gxm_ctx, SCE_GXM_CULL_NONE);
+    sceGxmSetFrontDepthFunc(hle_gxm_ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(hle_gxm_ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    sceGxmSetVertexProgram(hle_gxm_ctx, blit_vp);
+    QuadV *q = quad_mem + disp_back * 12;
+    quad(q, &black_tex, blit_fp, 0, 0, DISP_W, DISP_H, all);
+    if (game) {
+        SceGxmTexture g = *game;                   /* scaled to the screen: filtered */
+        sceGxmTextureSetMinFilter(&g, SCE_GXM_TEXTURE_FILTER_LINEAR);
+        sceGxmTextureSetMagFilter(&g, SCE_GXM_TEXTURE_FILTER_LINEAR);
+        quad(q + 4, &g, blit_fp, x0, y0, x1, y1, uv);
+    }
+    if (overlay) quad(q + 8, overlay, blit_fp_alpha, 0, 0, DISP_W, DISP_H, all);
+    sceGxmEndScene(hle_gxm_ctx, NULL, NULL);
+    sceGxmPadHeartbeat(&disp_surf[disp_back], disp_sync[disp_back]);
+    DispData d = {disp_mem[disp_back]};
+    sceGxmDisplayQueueAddEntry(disp_sync[disp_front], disp_sync[disp_back], &d);
+    disp_front = disp_back;
+    disp_back = (disp_back + 1) % DISP_N;
+}

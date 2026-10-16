@@ -23,10 +23,10 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
-#include <vitaGL.h>
 #include "hle.h"
 #include "hle_prof.h"
 #include "hle_memcard.h"
+#include "hle_vita_gxm.h"
 
 #ifndef HLE_BUILD_ID
 #define HLE_BUILD_ID "DEV"                                    /* mk/build.sh vita sets it */
@@ -35,8 +35,8 @@
 #define VITA_DATA_DIR "ux0:data/ps2rc/" HLE_PACK_NAME
 #endif
 
-/* the run uses ~43 MB of heap (FF12: 32 MB guest RAM + GS / SPU / IOP memory, stacks, log buffer); the rest of the
-   game partition is left to vitaGL's pools */
+/* the run uses ~48 MB of heap (FF12: 32 MB guest RAM + GS / SPU / IOP memory, stacks, log buffer); the rest of the
+   game partition is left to GPU memory blocks (hle_vita_gxm.c, a pack's GPU back-end) */
 int _newlib_heap_size_user = 96 * 1024 * 1024;
 unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 
@@ -110,101 +110,68 @@ static void fb_textf(int line, uint32_t abgr, const char *fmt, ...)
     va_end(ap);
     fb_text(line, abgr, buf);
 }
-/* The screen (vitaGL): the game picture (the pack's GS output, a texture) scaled to the screen height, under the
-   status text (fb: a 960x544 RGBA overlay in RAM, transparent where empty, uploaded when it changed). */
+/* The screen (sceGxm, hle_vita_gxm.c): the game picture (a texture of the pack's GPU back-end, or the pack's GS output
+   as RGB) scaled to the screen height, under the status text (fb: a 960x544 RGBA overlay, transparent where empty).
+   Until the GPU is up, fb is plain memory; then it is the overlay texture's memory itself (no copies; the GPU may see a
+   line being written, which the next present corrects). */
 extern int hle_pack_display(const uint8_t **rgb, int *w, int *h) __attribute__((weak));   /* the GS picture, RGB */
-extern int hle_pack_display_tex(unsigned *tex, float uv[4]) __attribute__((weak));       /* ... or a GL texture */
-static GLuint tex_game, tex_text;
-static int gl_ok;
+extern int hle_pack_display_tex(uintptr_t *tex, float uv[4]) __attribute__((weak));       /* ... or a SceGxmTexture */
+static int gpu_ok;
+static SceGxmTexture tex_text, tex_game;
+static uint32_t *game_px;                                     /* 640 x 512 RGBA: the software picture */
+#define GAME_W 640
+#define GAME_H 512
 static void fb_init(void)
 {
     fb = memalign(16, FB_W * FB_H * 4);
-    if (!fb) return;
-    memset(fb, 0, FB_W * FB_H * 4);
-    vglSetupGarbageCollector(127, SCE_KERNEL_CPU_MASK_USER_1);
-    /* 8 MB of RAM left free. The return value is not a success flag in this vitaGL (r1488): it is 1 when the size
-       asked exceeds the display's maximum framebuffer (and was adjusted), else 0 */
-    vglInitExtended(0x100000, FB_W, FB_H, 8 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
-    glGenTextures(1, &tex_game);
-    glGenTextures(1, &tex_text);
-    GLuint ts[2] = {tex_game, tex_text};
-    for (int k = 0; k < 2; k++) {
-        glBindTexture(GL_TEXTURE_2D, ts[k]);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    }
-    glViewport(0, 0, FB_W, FB_H);
-    glMatrixMode(GL_PROJECTION);
-    glLoadIdentity();
-    glOrtho(0, FB_W, FB_H, 0, -1, 1);
-    glMatrixMode(GL_MODELVIEW);
-    glLoadIdentity();
-    glEnable(GL_TEXTURE_2D);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glClearColor(0, 0, 0, 1);
-    gl_ok = 1;
+    if (fb) memset(fb, 0, FB_W * FB_H * 4);
 }
-static void quad_uv(float x0, float y0, float x1, float y1, const float r[4])
+/* the GPU and the screen; again after a failure does nothing (the log has the reason) */
+static void gpu_init(void)
 {
-    float uv[8] = {r[0], r[1], r[2], r[1], r[0], r[3], r[2], r[3]};
-    float xy[8] = {x0, y0, x1, y0, x0, y1, x1, y1};
-    glEnableClientState(GL_VERTEX_ARRAY);
-    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-    glVertexPointer(2, GL_FLOAT, 0, xy);
-    glTexCoordPointer(2, GL_FLOAT, 0, uv);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    static int tried;
+    if (tried) return;
+    tried = 1;
+    if (!hle_gxm_init()) return;
+    SceUID uid;
+    uint32_t *t = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, FB_W * FB_H * 4, &uid);
+    game_px = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, GAME_W * GAME_H * 4, &uid);
+    if (!t || !game_px) { LOG("VITA: no memory for the screen's textures\n"); return; }
+    if (fb) { memcpy(t, fb, FB_W * FB_H * 4); free(fb); }
+    else memset(t, 0, FB_W * FB_H * 4);
+    fb = t;
+    sceGxmTextureInitLinear(&tex_text, fb, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, FB_W, FB_H, 0);
+    sceGxmTextureInitLinear(&tex_game, game_px, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, GAME_W, GAME_H, 0);
+    gpu_ok = 1;
 }
-static void quad(float x0, float y0, float x1, float y1)
-{
-    static const float all[4] = {0, 0, 1, 1};
-    quad_uv(x0, y0, x1, y1, all);
-}
-/* one screen: the current game picture (when `game`), then the text; costs a frame of the GPU */
+/* one screen: the current game picture (when `game`), then the text */
 static void present(int game)
 {
-    if (!gl_ok) return;
+    if (!gpu_ok) return;
     static int gw, gh;
-    static unsigned gpu_tex;
+    static uintptr_t gpu_tex;
     static float gpu_uv[4];
     if (game && hle_pack_display_tex && hle_pack_display_tex(&gpu_tex, gpu_uv)) gw = -1;   /* the GPU drew it */
     else if (game && hle_pack_display) {
         const uint8_t *rgb;
         int w, h;
         if (hle_pack_display(&rgb, &w, &h) && w > 0 && h > 0) {
-            glBindTexture(GL_TEXTURE_2D, tex_game);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb);
+            if (w > GAME_W) w = GAME_W;
+            if (h > GAME_H) h = GAME_H;
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++) {
+                    const uint8_t *c = rgb + 3 * (y * w + x);
+                    game_px[y * GAME_W + x] = 0xFF000000u | c[0] | (uint32_t)c[1] << 8 | (uint32_t)c[2] << 16;
+                }
             gw = w, gh = h;
         }
     }
-    if (fb_dirty) {
-        glBindTexture(GL_TEXTURE_2D, tex_text);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, FB_W, FB_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, fb);
-        fb_dirty = 0;
-    }
-    /* the pack's GPU back-end leaves its own state: back to the screen and the fixed-function pipeline */
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glUseProgram(0);
-    for (int k = 0; k < 3; k++) glDisableVertexAttribArray(k);
-    glViewport(0, 0, FB_W, FB_H);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_SCISSOR_TEST);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glBlendEquation(GL_FUNC_ADD);
-    glClear(GL_COLOR_BUFFER_BIT);
-    if (gw) {                                                  /* 4:3 at the screen height */
-        float w = FB_H * 4.0f / 3.0f, x0 = (FB_W - w) / 2;
-        glDisable(GL_BLEND);
-        if (gw < 0) { glBindTexture(GL_TEXTURE_2D, gpu_tex); quad_uv(x0, 0, x0 + w, FB_H, gpu_uv); }
-        else { glBindTexture(GL_TEXTURE_2D, tex_game); quad(x0, 0, x0 + w, FB_H); }
-    }
-    glEnable(GL_BLEND);
-    glBindTexture(GL_TEXTURE_2D, tex_text);
-    quad(0, 0, FB_W, FB_H);
-    glDisable(GL_BLEND);
-    vglSwapBuffers(GL_FALSE);
+    float w = FB_H * 4.0f / 3.0f, x0 = (FB_W - w) / 2;          /* 4:3 at the screen height */
+    if (gw < 0) hle_gxm_present((const SceGxmTexture *)gpu_tex, x0, 0, x0 + w, FB_H, gpu_uv, &tex_text);
+    else if (gw > 0) {
+        float uv[4] = {0, 0, (float)gw / GAME_W, (float)gh / GAME_H};
+        hle_gxm_present(&tex_game, x0, 0, x0 + w, FB_H, uv, &tex_text);
+    } else hle_gxm_present(NULL, 0, 0, 0, 0, NULL, &tex_text);
 }
 #define WHITE 0xFFFFFFFFu
 #define GREY 0xFF909090u
@@ -265,6 +232,7 @@ void __assert_func(const char *file, int line, const char *func, const char *exp
     fb_text(7, RED, expr);
     fb_text(8, RED, func ? func : "?");
     fb_text(9, WHITE, "PRESS START TO QUIT");
+    gpu_init();
     for (;;) {                                                /* not hle_plat_exit: it formats, and may assert again */
         SceCtrlData d;
         present(0);
@@ -439,6 +407,7 @@ void hle_plat_exit(int code)
     logf_ = NULL;
     fb_textf(7, code == 0 ? GREEN : RED, "FINISHED (CODE %d). RESULTS IN UX0:DATA/PS2RC", code);
     fb_text(8, WHITE, "PRESS START TO QUIT");
+    gpu_init();
     for (;;) {
         SceCtrlData d;
         present(0);
@@ -574,9 +543,15 @@ static int app_main(void)
         VITA_DATA_DIR, scePowerGetArmClockFrequency(), clock_mhz);
     LOG("VITA: coroutine stacks carved from the thread stack: %u KB%s\n",
         carve_lo ? (unsigned)((carve_hi - carve_lo) >> 10) : 0u, carve_lo ? "" : " (NONE: system calls will crash)");
-    LOG("VITA: vitaGL %s; free KB: VRAM %u, RAM %u, PHYCONT %u, CDLG %u\n", gl_ok ? "ready" : "FAILED TO START",
-        gl_ok ? (unsigned)(vglMemFree(VGL_MEM_VRAM) >> 10) : 0u, gl_ok ? (unsigned)(vglMemFree(VGL_MEM_RAM) >> 10) : 0u,
-        gl_ok ? (unsigned)(vglMemFree(VGL_MEM_PHYCONT) >> 10) : 0u, gl_ok ? (unsigned)(vglMemFree(VGL_MEM_BUDGET) >> 10) : 0u);
+    gpu_init();
+    {
+        SceKernelFreeMemorySizeInfo fm;
+        memset(&fm, 0, sizeof fm);
+        fm.size = sizeof fm;
+        sceKernelGetFreeMemorySize(&fm);
+        LOG("VITA: GPU %s; free KB: main %u, CDRAM %u, phycont %u\n", gpu_ok ? "ready" : "NOT STARTED (see above)",
+            (unsigned)(fm.size_user >> 10), (unsigned)(fm.size_cdram >> 10), (unsigned)(fm.size_phycont >> 10));
+    }
     /* R5900 FPU model: VFP round toward zero (FPSCR.RMode = 3) + flush-to-zero (FZ); NEON always flushes */
     uint32_t fpscr;
     __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
