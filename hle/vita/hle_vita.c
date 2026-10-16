@@ -131,7 +131,7 @@ static void status_update(int final)
     if (wr >= 10.0) { win_us = us; win_vt = hle_vtime; win_fr = hle_frame; }
     fb_textf(2, WHITE, "REAL %.0f S   GAME %.1f S   FRAME %llu", real, game, (unsigned long long)hle_frame);
     fb_textf(3, GREEN, "SPEED %.1f%% (WHOLE RUN %.1f%%)", wr > 0 ? 100.0 * wg / wr : 0.0, real > 0 ? 100.0 * game / real : 0.0);
-    fb_textf(4, GREY, "GAME FRAMES PER REAL S %.1f", wr > 0 ? wf / wr : 0.0);
+    fb_textf(4, GREY, "VBLANKS PER REAL S %.1f (60 = FULL SPEED)", wr > 0 ? wf / wr : 0.0);
     struct mallinfo mi = mallinfo();
     unsigned heap_kb = (unsigned)(mi.uordblks >> 10), heap_max_kb = (unsigned)(_newlib_heap_size_user >> 10);
     fb_textf(5, heap_kb > heap_max_kb - heap_max_kb / 16 ? RED : GREY, "HEAP %u / %u KB", heap_kb, heap_max_kb);
@@ -394,6 +394,8 @@ static void read_args(void)
         else if (!strcmp(a, "--no-live-pad")) live_pad = 0;
         else if (!strcmp(a, "--full-layout")) psp_layout = 0;
         else if (!strcmp(a, "--clock") && v) clock_mhz = atoi(argv[++i]);
+        else if (!strcmp(a, "--prof")) hle_pz_opt_on = 1;
+        else if (!strcmp(a, "--prof-summary") && v) hle_pz_opt_summary_s = atoi(argv[++i]);
         else if (hle_pack_host_arg && hle_pack_host_arg(argc, argv, &i)) ;
         else LOG("args.txt: unknown option %s\n", a);
     }
