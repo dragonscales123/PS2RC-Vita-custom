@@ -31,7 +31,7 @@
 #define VITA_DATA_DIR "ux0:data/ps2rc/" HLE_PACK_NAME
 #endif
 
-int _newlib_heap_size_user = 256 * 1024 * 1024;              /* guest RAM, GS / SPU / IOP memory, stacks, log buffer */
+int _newlib_heap_size_user = 160 * 1024 * 1024;              /* guest RAM, GS / SPU / IOP memory, stacks, log buffer */
 unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 
 static FILE *logf_;
@@ -272,7 +272,7 @@ void hle_plat_frame(void) { status_update(0); }
 
 static void hole_check(void)
 {
-    if (!psp_layout) return;
+    if (!psp_layout || !hle_ram) return;                      /* (an exit before the guest RAM exists) */
     uint32_t bad = 0;
     for (uint32_t a = HLE_CODE_LO; a < HLE_CODE_HI; a += 4)
         if (gw(a) != 0xA5A5A5A5u) bad++;
@@ -363,11 +363,23 @@ int main(void)
     fb_init();
     fb_text(0, WHITE, "PS2RC VITA TIMING BUILD  " HLE_PACK_NAME);
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
+    sceIoMkdir("ux0:data/ps2rc", 0777);                       /* the data folder and its card, if missing */
+    sceIoMkdir(VITA_DATA_DIR, 0777);
     sceIoMkdir(VITA_DATA_DIR "/memcard", 0777);
+    {   /* the log: first a plain sceIo write (its error code on screen), then the newlib stream */
+        SceUID t = sceIoOpen(VITA_DATA_DIR "/run.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+        if (t < 0) {
+            fb_textf(2, RED, "CANNOT CREATE %s/RUN.LOG", VITA_DATA_DIR);
+            fb_textf(3, RED, "SCEIO ERROR %08X", (unsigned)t);
+            hle_plat_exit(4);
+        }
+        sceIoClose(t);
+    }
     logf_ = fopen(VITA_DATA_DIR "/run.log", "w");
     if (!logf_) {
-        fb_text(2, RED, "CANNOT WRITE UX0:DATA/PS2RC/" HLE_PACK_NAME "/RUN.LOG");
-        fb_text(3, WHITE, "COPY THE DATA FOLDER FIRST (SEE THE KIT DOCS)");
+        void *probe = malloc(1 << 20);
+        fb_textf(2, RED, "RUN.LOG: FOPEN FAILED, HEAP %s", probe ? "OK" : "NOT AVAILABLE");
+        free(probe);
         hle_plat_exit(4);
     }
     setvbuf(logf_, NULL, _IOFBF, 1 << 20);
@@ -393,12 +405,13 @@ int main(void)
     uint32_t entry = 0;
     if (!load_elf(hle_elf_path, &entry)) {
         LOG("cannot load ELF %s\n", hle_elf_path);
-        fb_text(2, RED, "MISSING DISC/" HLE_PACK_BOOT_ELF " IN THE DATA FOLDER");
+        fb_textf(2, RED, "MISSING %s", hle_elf_path);
         hle_plat_exit(4);
     }
     if (!hle_disc_init(VITA_DATA_DIR "/disc", VITA_DATA_DIR "/discmap.txt", VITA_DATA_DIR "/iso_meta.bin")) {
         LOG("cannot initialise the disc map\n");
-        fb_text(2, RED, "DISC MAP OR DISC.ISO MISSING IN THE DATA FOLDER");
+        fb_textf(2, RED, "MISSING %s/DISCMAP.TXT", VITA_DATA_DIR);
+        fb_textf(3, RED, "OR %s/DISC/DISC.ISO", VITA_DATA_DIR);
         hle_plat_exit(4);
     }
     fb_textf(1, GREY, "ARM %d MHZ   RUN LIMIT %d S", scePowerGetArmClockFrequency(), hle_max_seconds);

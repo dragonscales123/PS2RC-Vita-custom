@@ -119,7 +119,7 @@ int hle_plat_hw_totals(uint64_t tot[20], uint64_t *us) { (void)tot; (void)us; re
    button bits, active high, as hle/psp/hle_pad.c returns them, e.g. 4000 = Cross, 0008 = START) - deterministic.
    "T0-T1:MASK@XX,YY" also holds the LEFT stick at XX,YY (hex 00-ff, 80 = centre; 80,00 = full forward) for that
    interval, e.g. 60-90:0@80,00 pushes the stick forward for 30 s. */
-#define MAX_PAD_EV 32
+#define MAX_PAD_EV 256
 static struct { double t0, t1; uint16_t m; int lx, ly; } pad_ev[MAX_PAD_EV];
 static int n_pad_ev;
 static void pad_script(const char *s)
