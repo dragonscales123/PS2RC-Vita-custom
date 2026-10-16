@@ -80,6 +80,7 @@ void hle_pz_wrap(int z, void (*body)(R5900Ctx *), R5900Ctx *c);   /* generated g
 void hle_pz_switch(int guest_thread_id);    /* the scheduler switches to another guest thread */
 void hle_pz_thread_reset(int guest_thread_id);  /* a guest thread (re)starts / exits: drop its open zones */
 void hle_pz_iteration(void);            /* a main-loop iteration starts (main_loop entry) */
+void hle_pz_boot_tick(void);           /* every vblank: the boot table every summary period until a main loop */
 void hle_pz_report_final(void);         /* end of run: final tables (+ prof.bin) */
 
 /* scope helper for HLE functions: PZ_SCOPE(dma); at the top of the body (GCC cleanup attribute closes it) */

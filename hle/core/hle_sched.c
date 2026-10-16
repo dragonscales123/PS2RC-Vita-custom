@@ -483,6 +483,7 @@ static void process_due_events(void)
             hle_vsync_flag_update();
             hle_frame_event();
             hle_iop_rt_vblank();
+            hle_pz_boot_tick();
             if (hle_plat_frame) hle_plat_frame();
             next_vblank_start += frame_cycles();
         } else {

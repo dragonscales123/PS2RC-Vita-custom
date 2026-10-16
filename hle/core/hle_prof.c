@@ -805,6 +805,18 @@ void hle_pz_iteration(void)
     if (per && now - pz_win_t0 >= per) pz_window_report(now);
 }
 
+/* no main loop yet (a game whose loop is not marked): the boot table so far, every summary period (from the vblank) */
+void hle_pz_boot_tick(void)
+{
+    if (!hle_pz_on || pz_ml) return;
+    static uint64_t last;
+    uint64_t now = pz_now();
+    uint64_t per = hle_pz_opt_summary_ms > 0 ? (uint64_t)hle_pz_opt_summary_ms * PZ_TPS / 1000
+                                             : (uint64_t)(hle_pz_opt_summary_s > 0 ? hle_pz_opt_summary_s : 0) * PZ_TPS;
+    if (!last) last = now;
+    if (per && now - last >= per) { last = now; pz_boot_report(now); }
+}
+
 /* ---- the final tree: rows per (parent, zone) edge, siblings by inclusive time; a zone called from several parents
    shows its children under the first row printed (later rows say "children shown above") */
 static uint64_t pz_rep_div, pz_rep_iter_ticks;
