@@ -13,8 +13,8 @@
  *     and the EE is charged that time (it was blocked in the call);
  *   - IOP threads are coroutines of the platform layer (hle_plat_ctx_*): the same code on every platform;
  *   - disc: cdvdman / ioman of the modules read through hle_disc (the EE side's map and sector reads);
- *   - sound: a silent back-end for libsd (registers kept, key on / off counted, SPU RAM kept); the SPU2 model
- *     (audio/) is a later step;
+ *   - sound: libsd's back-end is the SPU2 voice model (hle_spu2.c: ADPCM voices, envelopes, NAX / ENVX, the IRQ
+ *     address), played with the IOP clock at each vblank; its mix is not output yet;
  *   - EE memory: the modules' SIF DMA to the EE (sceSifSetDma) and reads of EE memory (sceSifGetOtherData) copy
  *     to / from guest RAM;
  *   - controllers: the runtime answers sio2man's transfers with a DualShock 2 on port 0, fed by the platform's
@@ -97,21 +97,20 @@ static int disc_read(void *user, uint32_t lsn, uint32_t nsect, void *dst)
     return hle_disc_read_lsn(lsn, nsect, dst);
 }
 
-/* ------------------------------------------------------------------ sound: silent back-end */
-static struct {
-    uint16_t param[48][5];
-    uint32_t addr[48][2];
-    uint32_t key_on, key_off, irq_addr;
-    int irq_on;
-} sd;
+/* ------------------------------------------------------------------ sound: the SPU2 voice model (hle_spu2.c) */
+static uint64_t sdtrace_clock(void) { return hle_vtime * 1000000ull / EE_HZ; }
+#include "hle_spu2.h"
+static uint64_t spu_us, spu_frac;                     /* IOP time the SPU has played up to; sample fraction (us * 48000) */
 
-static void sd_set_param(void *u, unsigned v, unsigned p, uint16_t val) { (void)u; if (v < 48 && p < 5) sd.param[v][p] = val; }
-static void sd_set_addr(void *u, unsigned v, unsigned w, uint32_t a) { (void)u; if (v < 48 && w < 2) sd.addr[v][w] = a; }
-static uint16_t sd_get_envx(void *u, unsigned v) { (void)u; (void)v; return 0; }
-static uint32_t sd_get_nax(void *u, unsigned v) { (void)u; return v < 48 ? sd.addr[v][0] : 0; }
-static void sd_key_on(void *u, unsigned core, uint32_t m) { (void)u; (void)core; sd.key_on += (uint32_t)__builtin_popcount(m); }
-static void sd_key_off(void *u, unsigned core, uint32_t m) { (void)u; (void)core; sd.key_off += (uint32_t)__builtin_popcount(m); }
-static void sd_set_irq(void *u, uint32_t a, int en) { (void)u; sd.irq_addr = a; sd.irq_on = en; }
+static void spu_play(void)
+{
+    if (iop_us <= spu_us) return;
+    spu_frac += (iop_us - spu_us) * 48000ull;
+    spu_us = iop_us;
+    unsigned n = (unsigned)(spu_frac / 1000000ull);
+    spu_frac -= (uint64_t)n * 1000000ull;
+    if (n && hle_spu2_run(n, NULL)) iop_rt_spu_irq(rt, 1);
+}
 
 /* ------------------------------------------------------------------ EE memory and controllers */
 static void ee_write(void *user, uint32_t a, const void *src, uint32_t n)
@@ -180,13 +179,19 @@ void hle_iop_rt_init(void)
     cfg.disc.read = disc_read;
     cfg.sd.ram = spu_ram;
     cfg.sd.ram_size = SPU_RAM_SIZE;
-    cfg.sd.set_param = sd_set_param;
-    cfg.sd.set_addr = sd_set_addr;
-    cfg.sd.get_envx = sd_get_envx;
-    cfg.sd.get_nax = sd_get_nax;
-    cfg.sd.key_on = sd_key_on;
-    cfg.sd.key_off = sd_key_off;
-    cfg.sd.set_irq = sd_set_irq;
+    hle_spu2_init(spu_ram, SPU_RAM_SIZE);
+    {
+        extern uint64_t (*iop_sd_trace_clock)(void);
+        if (getenv("PS2RC_SDTRACE")) iop_sd_trace_clock = sdtrace_clock;
+    }
+    cfg.sd.set_param = hle_spu2_set_param;
+    cfg.sd.set_addr = hle_spu2_set_addr;
+    cfg.sd.get_envx = hle_spu2_get_envx;
+    cfg.sd.get_nax = hle_spu2_get_nax;
+    cfg.sd.key_on = hle_spu2_key_on;
+    cfg.sd.key_off = hle_spu2_key_off;
+    cfg.sd.set_irq = hle_spu2_set_irq;
+    cfg.sd.dma_done = hle_spu2_dma_done;
     cfg.sd_dma_round64 = 1;
     cfg.log = rt_log;
     cfg.ee_write = ee_write;
@@ -297,6 +302,7 @@ void hle_iop_rt_vblank(void)
     if (!rt) return;
     uint64_t before = iop_us;
     sync_time();
+    spu_play();
     uint64_t dns = (iop_us - before) * 1000ull;
     int nt = iop_rt_timer_count(rt);
     for (int k = 0; k < nt && k < IOP_MAX_TIMERS; k++) {
@@ -324,9 +330,46 @@ void hle_iop_rt_report(void)
     LOG("IOP runtime: threads %u, switches %u, semas %u, evflags %u, unresolved imports %u, unimplemented calls %u, "
         "interrupt calls %u, heap %u (peak %u) bytes, clock %.3f s\n", s->threads, s->switches, s->semas, s->evflags,
         s->imports_unresolved, s->unimpl_calls, s->intr_calls, s->mem_used, s->mem_peak, (double)iop_us / 1e6);
-    LOG("IOP runtime: timer expiries %llu (dropped %llu), SPU key on %u / off %u, SPU DMA %u (%u bytes) [silent "
-        "sound back-end], EE time blocked in RPC waits %.3f s, EE -> IOP SIF DMA %llu bytes\n",
-        (unsigned long long)timer_expiries, (unsigned long long)timer_dropped, sd.key_on, sd.key_off, s->sd_dmas,
+    {
+        char line[1024];
+        int o = snprintf(line, sizeof line, "IOP libsd calls:");
+        for (int k = 0; k < iop_sd_call_count && o < 960; k++)
+            if (iop_sd_calls[k]) o += snprintf(line + o, sizeof line - o, " %s %llu", iop_sd_call_names[k],
+                                               (unsigned long long)iop_sd_calls[k]);
+        LOG("%s\n", line);
+    }
+    {
+        extern uint64_t hle_spu2_irq_sets;
+        extern uint32_t hle_spu2_irq_log[16][2];
+        char line[512];
+        int o = snprintf(line, sizeof line, "SPU2 IRQ settings: %llu; first:", (unsigned long long)hle_spu2_irq_sets);
+        for (unsigned k = 0; k < 16 && k < hle_spu2_irq_sets; k++)
+            o += snprintf(line + o, sizeof line - o, " %x/%u", hle_spu2_irq_log[k][0], hle_spu2_irq_log[k][1]);
+        LOG("%s\n", line);
+    }
+    {
+        extern uint64_t iop_sd_envx_polls[48], iop_sd_param_polls[8];
+        extern uint16_t iop_sd_envx_last[48];
+        extern uint32_t hle_spu2_debug_voice(unsigned v, char *out, int n);
+        char line[1400];
+        int o = snprintf(line, sizeof line, "libsd GetParam: other params %llu %llu %llu %llu %llu; ENVX polls by voice:",
+                         (unsigned long long)iop_sd_param_polls[0], (unsigned long long)iop_sd_param_polls[1],
+                         (unsigned long long)iop_sd_param_polls[2], (unsigned long long)iop_sd_param_polls[3],
+                         (unsigned long long)iop_sd_param_polls[4]);
+        for (unsigned k = 0; k < 48 && o < 1200; k++)
+            if (iop_sd_envx_polls[k]) {
+                o += snprintf(line + o, sizeof line - o, " v%u:%llu(env %x ", k, (unsigned long long)iop_sd_envx_polls[k],
+                              iop_sd_envx_last[k]);
+                o += (int)hle_spu2_debug_voice(k, line + o, (int)(sizeof line - o));
+                o += snprintf(line + o, sizeof line - o, ")");
+            }
+        LOG("%s\n", line);
+    }
+    LOG("IOP runtime: timer expiries %llu (dropped %llu), SPU key on %llu, %llu blocks, %llu IRQs, SPU DMA %u (%u bytes) ["
+        "SPU2 model], EE time blocked in RPC waits %.3f s, EE -> IOP SIF DMA %llu bytes\n",
+        (unsigned long long)timer_expiries, (unsigned long long)timer_dropped,
+        (unsigned long long)hle_spu2_stats[3], (unsigned long long)hle_spu2_stats[1],
+        (unsigned long long)hle_spu2_stats[2], s->sd_dmas,
         s->sd_dma_bytes, (double)rpc_wait_us / 1e6, (unsigned long long)dma_to_iop_bytes);
     iop_rt_report_threads(rt);
 }

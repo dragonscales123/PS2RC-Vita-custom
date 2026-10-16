@@ -199,7 +199,10 @@ int iop_rt_sif_call(IopRt *rt, uint32_t sid, uint32_t fno, const void *send, uin
                     uint32_t rsize);
 
 /* events from the outside (interrupt context; call iop_rt_run afterwards to let woken threads run) */
-void iop_rt_spu_irq(IopRt *rt, unsigned core_bits);     /* SPU2 IRQ -> libsd's SPU2 interrupt handler */
+void iop_rt_spu_irq(IopRt *rt, unsigned core_bits);
+extern uint64_t iop_sd_calls[];                         /* libsd calls per function */
+extern const char *const iop_sd_call_names[];
+extern const int iop_sd_call_count;     /* SPU2 IRQ -> libsd's SPU2 interrupt handler */
 int iop_rt_timer_count(IopRt *rt);                      /* hardware timers allocated so far */
 int iop_rt_timer_active(IopRt *rt, int k);              /* started and has a handler */
 uint64_t iop_rt_timer_period_ns(IopRt *rt, int k);      /* compare value as time (0 = unknown source) */

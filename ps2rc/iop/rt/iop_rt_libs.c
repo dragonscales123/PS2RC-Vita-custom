@@ -293,6 +293,14 @@ static void cd_disk_type(IopCpu *c) { RET(0x14); }      /* PS2 DVD */
 static void cd_disk_ready(IopCpu *c) { RET(2); }        /* ready */
 
 /* ------------------------------------------------------------------ libsd */
+static void sd_trace(IopRt *rt, const char *what, uint32_t a, uint32_t b, uint32_t d);
+uint64_t iop_sd_envx_polls[48], iop_sd_param_polls[8];         /* debug: sceSdGetParam by voice (ENVX) / param */
+uint16_t iop_sd_envx_last[48];
+/* libsd calls per function (iop_sd_call_names), for the embedding's report */
+uint64_t iop_sd_calls[18];
+const char *const iop_sd_call_names[18] = {"init", "set_param", "get_param", "set_switch", "get_switch", "set_addr", "get_addr", "set_core_attr", "set_effect_attr", "get_effect_attr", "get_core_attr", "voice_trans", "block_trans", "set_trans_intr_handler", "set_spu2_intr_handler", "set_irq_callback", "trans_status", "note2pitch"};
+const int iop_sd_call_count = 18;
+
 
 #define SD_SPU(rt) (&(rt)->cfg.sd)
 
@@ -303,6 +311,7 @@ static void sd_set_irq(IopRt *rt)
 
 static void sd_init(IopCpu *c)
 {
+    iop_sd_calls[0]++;
     IopRt *rt = c->rt;
     /* the sound processor itself is the back-end's (its reset state); only the library's view is reset here */
     memset(rt->sd.vparam, 0, sizeof rt->sd.vparam);
@@ -311,6 +320,7 @@ static void sd_init(IopCpu *c)
 
 static void sd_set_param(IopCpu *c)
 {
+    iop_sd_calls[1]++;
     IopRt *rt = c->rt;
     uint32_t e = A(0) & 0xFFFF, core = e & 1u, v = (e >> 1) & 31u, id = (e >> 8) & 0xFF;
     uint16_t val = (uint16_t)A(1);
@@ -322,19 +332,29 @@ static void sd_set_param(IopCpu *c)
 
 static void sd_get_param(IopCpu *c)
 {
+    iop_sd_calls[2]++;
     IopRt *rt = c->rt;
     uint32_t e = A(0) & 0xFFFF, core = e & 1u, v = (e >> 1) & 31u, id = (e >> 8) & 0xFF;
     if (e & 0x80) { RET(rt->sd.cparam[core][id & 31u]); return; }
     if (v >= 24) { RET(0); return; }
-    if (id == 5 && SD_SPU(rt)->get_envx) { RET(SD_SPU(rt)->get_envx(SD_SPU(rt)->user, core * 24u + v)); return; }
+    if (id == 5 && SD_SPU(rt)->get_envx) {
+        uint16_t ev = SD_SPU(rt)->get_envx(SD_SPU(rt)->user, core * 24u + v);
+        iop_sd_envx_polls[core * 24u + v]++;
+        iop_sd_envx_last[core * 24u + v] = ev;
+        RET(ev);
+        return;
+    }
+    iop_sd_param_polls[id & 7u]++;
     RET(rt->sd.vparam[core][v][id & 7u]);
 }
 
 static void sd_set_switch(IopCpu *c)
 {
+    iop_sd_calls[3]++;
     IopRt *rt = c->rt;
     uint32_t e = A(0) & 0xFFFF, core = e & 1u, id = (e >> 8) & 0xFF, val = A(1) & 0xFFFFFFu;
     rt->sd.sw[core][id & 31u] = val;
+    if (id == 0x15 || id == 0x16) sd_trace(rt, id == 0x15 ? "keyon" : "keyoff", core, val, 0);
     if (id == 0x15 && SD_SPU(rt)->key_on) SD_SPU(rt)->key_on(SD_SPU(rt)->user, core, val);
     else if (id == 0x16 && SD_SPU(rt)->key_off) SD_SPU(rt)->key_off(SD_SPU(rt)->user, core, val);
     RET(0);
@@ -342,12 +362,14 @@ static void sd_set_switch(IopCpu *c)
 
 static void sd_get_switch(IopCpu *c)
 {
+    iop_sd_calls[4]++;
     uint32_t e = A(0) & 0xFFFF;
     RET(c->rt->sd.sw[e & 1u][(e >> 8) & 31u]);
 }
 
 static void sd_set_addr(IopCpu *c)
 {
+    iop_sd_calls[5]++;
     IopRt *rt = c->rt;
     uint32_t e = A(0) & 0xFFFF, core = e & 1u, v = (e >> 1) & 31u, id = (e >> 8) & 0xFF, val = A(1);
     rt->sd.addr[core][id & 63u] = val;
@@ -364,14 +386,23 @@ static void sd_set_addr(IopCpu *c)
 
 static void sd_get_addr(IopCpu *c)
 {
+    iop_sd_calls[6]++;
     IopRt *rt = c->rt;
     uint32_t e = A(0) & 0xFFFF, core = e & 1u, v = (e >> 1) & 31u, id = (e >> 8) & 0xFF;
-    if (id == 0x22 && v < 24 && SD_SPU(rt)->get_nax) { RET(SD_SPU(rt)->get_nax(SD_SPU(rt)->user, core * 24u + v)); return; }
+    if (id == 0x22 && v < 24 && SD_SPU(rt)->get_nax) {
+        uint32_t nax = SD_SPU(rt)->get_nax(SD_SPU(rt)->user, core * 24u + v);
+        static uint32_t last[48];
+        if ((nax ^ last[core * 24u + v]) & ~0x3FFu) sd_trace(rt, "nax", core * 24u + v, nax, 0);   /* coarse steps */
+        last[core * 24u + v] = nax;
+        RET(nax);
+        return;
+    }
     RET(rt->sd.addr[core][id & 63u]);
 }
 
 static void sd_set_core_attr(IopCpu *c)
 {
+    iop_sd_calls[7]++;
     IopRt *rt = c->rt;
     uint32_t e = A(0) & 0xFFFF, core = e & 1u, id = e & ~1u;
     rt->sd.cattr[core][(id >> 1) & 15u] = A(1);
@@ -386,6 +417,7 @@ static void sd_set_core_attr(IopCpu *c)
    delay, feedback; 5 words) are remembered and read back; the effect itself is the sound back-end's (not applied) */
 static void sd_set_effect_attr(IopCpu *c)
 {
+    iop_sd_calls[8]++;
     uint32_t core = A(0) & 1u;
     for (int k = 0; k < 5; k++) c->rt->sd.effect[core][k] = rd32(c->rt, A(1) + 4u * k);
     RET(0);
@@ -393,6 +425,7 @@ static void sd_set_effect_attr(IopCpu *c)
 
 static void sd_get_effect_attr(IopCpu *c)
 {
+    iop_sd_calls[9]++;
     uint32_t core = A(0) & 1u;
     for (int k = 0; k < 5; k++) wr32(c->rt, A(1) + 4u * k, c->rt->sd.effect[core][k]);
     RET(0);
@@ -400,6 +433,7 @@ static void sd_get_effect_attr(IopCpu *c)
 
 static void sd_get_core_attr(IopCpu *c)
 {
+    iop_sd_calls[10]++;
     uint32_t e = A(0) & 0xFFFF;
     RET(c->rt->sd.cattr[e & 1u][((e & ~1u) >> 1) & 15u]);
 }
@@ -429,10 +463,20 @@ static void sd_trans_done(IopCpu *c, uint32_t ch)
 }
 
 /* sceSdVoiceTrans(channel, mode, iop_addr, spu_addr, size): the transfer completes at once */
+uint64_t (*iop_sd_trace_clock)(void);                         /* debug: the embedding's clock (us), NULL = off */
+static void sd_trace(IopRt *rt, const char *what, uint32_t a, uint32_t b, uint32_t d)
+{
+    static unsigned n;
+    if (!iop_sd_trace_clock || n++ > 3000) return;
+    iop_rt_log(rt, 1, "SDTRACE %llu %s %x %x %x\n", (unsigned long long)iop_sd_trace_clock(), what, a, b, d);
+}
+
 static void sd_voice_trans(IopCpu *c)
 {
+    iop_sd_calls[11]++;
     IopRt *rt = c->rt;
     uint32_t ch = A(0), mode = A(1), iop = A(2), spu = A(3), size = A(4);
+    sd_trace(c->rt, "voicetrans", spu, size, mode);
     if ((mode & 3u) == 0) sd_dma_to_spu(rt, iop, spu, size);
     else if (SD_SPU(rt)->ram && spu < SD_SPU(rt)->ram_size) {  /* read back */
         uint32_t n = size > SD_SPU(rt)->ram_size - spu ? SD_SPU(rt)->ram_size - spu : size;
@@ -445,14 +489,16 @@ static void sd_voice_trans(IopCpu *c)
 /* sceSdBlockTrans(channel, mode, iop_addr, size, ...): a one-shot write is a plain transfer to the core's block */
 static void sd_block_trans(IopCpu *c)
 {
+    iop_sd_calls[12]++;
     RET(0);
     sd_trans_done(c, A(0));
 }
 
-static void sd_trans_status(IopCpu *c) { RET(1); }          /* finished */
+static void sd_trans_status(IopCpu *c) { iop_sd_calls[16]++; RET(1); }          /* finished */
 
 static void sd_set_trans_intr_handler(IopCpu *c)
 {
+    iop_sd_calls[13]++;
     IopRt *rt = c->rt;
     uint32_t ch = A(0) & 1u;
     RET(rt->sd.trans_func[ch]);
@@ -463,6 +509,7 @@ static void sd_set_trans_intr_handler(IopCpu *c)
 
 static void sd_set_spu2_intr_handler(IopCpu *c)
 {
+    iop_sd_calls[14]++;
     IopRt *rt = c->rt;
     RET(rt->sd.spu2_func);
     rt->sd.spu2_func = A(0);
@@ -472,13 +519,14 @@ static void sd_set_spu2_intr_handler(IopCpu *c)
 
 static void sd_set_irq_callback(IopCpu *c)
 {
+    iop_sd_calls[15]++;
     IopRt *rt = c->rt;
     RET(rt->sd.irq_cb);
     rt->sd.irq_cb = A(0);
     rt->sd.irq_cb_gp = c->r[28];
 }
 
-static void sd_note2pitch(IopCpu *c) { RET(0x1000); }
+static void sd_note2pitch(IopCpu *c) { iop_sd_calls[17]++; RET(0x1000); }
 
 void iop_rt_spu_irq(IopRt *rt, unsigned core_bits)
 {
