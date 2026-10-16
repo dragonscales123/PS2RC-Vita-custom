@@ -231,6 +231,11 @@ static void status_update(int final)
     struct mallinfo mi = mallinfo();
     unsigned heap_kb = (unsigned)(mi.uordblks >> 10), heap_max_kb = (unsigned)(_newlib_heap_size_user >> 10);
     fb_textf(5, heap_kb > heap_max_kb - heap_max_kb / 16 ? RED : GREY, "HEAP %u / %u KB", heap_kb, heap_max_kb);
+    extern const char *hle_pack_renderer(void) __attribute__((weak));   /* which renderer draws: no silent fallback */
+    if (hle_pack_renderer) {
+        const char *rn = hle_pack_renderer();
+        fb_textf(6, strncmp(rn, "GPU", 3) ? RED : GREEN, "RENDERER: %s", rn);
+    }
     if (real >= next_log || final) {
         LOG("VITA: real %.1f s, game %.3f s, frame %llu, speed last %.0f s %.1f%%, whole run %.1f%%, heap %u KB\n", real,
             game, (unsigned long long)hle_frame, wr, wr > 0 ? 100.0 * wg / wr : 0.0,
