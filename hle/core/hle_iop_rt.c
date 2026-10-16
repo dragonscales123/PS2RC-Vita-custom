@@ -110,6 +110,7 @@ static void spu_play(void)
     unsigned n = (unsigned)(spu_frac / 1000000ull);
     spu_frac -= (uint64_t)n * 1000000ull;
     if (n && hle_spu2_run(n, NULL)) iop_rt_spu_irq(rt, 1);
+    if (n) iop_rt_sd_tick(rt, n);
 }
 
 /* ------------------------------------------------------------------ EE memory and controllers */

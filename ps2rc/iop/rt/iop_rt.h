@@ -200,6 +200,8 @@ int iop_rt_sif_call(IopRt *rt, uint32_t sid, uint32_t fno, const void *send, uin
 
 /* events from the outside (interrupt context; call iop_rt_run afterwards to let woken threads run) */
 void iop_rt_spu_irq(IopRt *rt, unsigned core_bits);
+/* the SPU2 played `samples` 48 kHz samples: advances the AutoDMA (sceSdBlockTrans loop) buffers */
+void iop_rt_sd_tick(IopRt *rt, unsigned samples);
 extern uint64_t iop_sd_calls[];                         /* libsd calls per function */
 extern const char *const iop_sd_call_names[];
 extern const int iop_sd_call_count;     /* SPU2 IRQ -> libsd's SPU2 interrupt handler */

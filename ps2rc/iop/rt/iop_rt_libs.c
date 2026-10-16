@@ -486,15 +486,74 @@ static void sd_voice_trans(IopCpu *c)
     sd_trans_done(c, ch);
 }
 
-/* sceSdBlockTrans(channel, mode, iop_addr, size, ...): a one-shot write is a plain transfer to the core's block */
+/* sceSdBlockTrans(channel, mode, iop_addr, size[, start]): mode bits 0-1 = write / read / stop / write from `start`,
+   0x10 = loop. A one-shot write completes at once. A loop write is the core's AutoDMA input: the ring buffer is read
+   at 48 kHz (4 bytes per stereo sample, iop_rt_sd_tick) and the transfer handler runs at the end of each half, as the
+   sound driver refills the other half. */
 static void sd_block_trans(IopCpu *c)
 {
     iop_sd_calls[12]++;
+    IopRt *rt = c->rt;
+    uint32_t ch = A(0) & 1u, mode = A(1), iop = A(2), size = A(3);
+    sd_trace(rt, "blocktrans", A(0), mode, size);
+    if ((mode & 3u) == 2u) {                                   /* stop: the bytes not yet played */
+        uint32_t left = rt->sd.bt_loop[ch] ? rt->sd.bt_size[ch] - rt->sd.bt_pos[ch] : 0;
+        rt->sd.bt_loop[ch] = 0;
+        RET(left);
+        return;
+    }
+    if ((mode & 0x10u) && ((mode & 3u) == 0 || (mode & 3u) == 3u) && size >= 1024u) {
+        rt->sd.bt_loop[ch] = 1;
+        rt->sd.bt_buf[ch] = iop;
+        rt->sd.bt_size[ch] = size & ~3u;
+        rt->sd.bt_pos[ch] = (mode & 3u) == 3u && A(4) > iop && A(4) - iop < size ? (A(4) - iop) & ~3u : 0;
+        RET(0);
+        return;
+    }
     RET(0);
-    sd_trans_done(c, A(0));
+    sd_trans_done(c, ch);
+}
+
+void iop_rt_sd_tick(IopRt *rt, unsigned samples)
+{
+    for (unsigned ch = 0; ch < 2; ch++) {
+        if (!rt->sd.bt_loop[ch]) continue;
+        uint32_t half = rt->sd.bt_size[ch] / 2u, pos = rt->sd.bt_pos[ch], adv = samples * 4u;
+        while (adv && rt->sd.bt_loop[ch]) {
+            uint32_t end = pos < half ? half : rt->sd.bt_size[ch], step = end - pos < adv ? end - pos : adv;
+            pos += step;
+            adv -= step;
+            if (pos == end) {
+                if (pos == rt->sd.bt_size[ch]) pos = 0;
+                rt->sd.bt_pos[ch] = pos;
+                rt->sd.bt_halves[ch]++;
+                if (rt->sd.bt_halves[ch] <= 4 || (rt->sd.bt_halves[ch] & 1023) == 0)   /* debug */
+                    iop_rt_log(rt, 1, "libsd: AutoDMA core %u half %llu done (buffer %x + %x), handler %x\n", ch,
+                               (unsigned long long)rt->sd.bt_halves[ch], rt->sd.bt_buf[ch], rt->sd.bt_size[ch],
+                               rt->sd.trans_func[ch]);
+                if (rt->sd.trans_func[ch]) {
+                    iop_rt_call_handler(rt, rt->sd.trans_func[ch], rt->sd.trans_gp[ch], ch, rt->sd.trans_data[ch], 0);
+                    iop_rt_preempt_check(rt);
+                }
+                pos = rt->sd.bt_pos[ch];
+            }
+        }
+        rt->sd.bt_pos[ch] = pos;
+    }
 }
 
 static void sd_trans_status(IopCpu *c) { iop_sd_calls[16]++; RET(1); }          /* finished */
+
+/* sceSdBlockTransStatus(channel, flag): in loop mode, the half being played (bit 24) and the read address */
+static void sd_block_trans_status(IopCpu *c)
+{
+    iop_sd_calls[16]++;
+    IopRt *rt = c->rt;
+    uint32_t ch = A(0) & 1u;
+    if (!rt->sd.bt_loop[ch]) { RET(0); return; }
+    uint32_t pos = rt->sd.bt_pos[ch];
+    RET(((pos >= rt->sd.bt_size[ch] / 2u) ? 1u << 24 : 0u) | ((rt->sd.bt_buf[ch] + pos) & 0xFFFFFFu));
+}
 
 static void sd_set_trans_intr_handler(IopCpu *c)
 {
@@ -793,7 +852,7 @@ static const Ent table[] = {
     {"libsd", 10, sd_get_addr, "sceSdGetAddr"}, {"libsd", 11, sd_set_core_attr, "sceSdSetCoreAttr"},
     {"libsd", 12, sd_get_core_attr, "sceSdGetCoreAttr"}, {"libsd", 13, sd_note2pitch, "sceSdNote2Pitch"},
     {"libsd", 17, sd_voice_trans, "sceSdVoiceTrans"}, {"libsd", 18, sd_block_trans, "sceSdBlockTrans"},
-    {"libsd", 19, sd_trans_status, "sceSdVoiceTransStatus"}, {"libsd", 20, sd_trans_status, "sceSdBlockTransStatus"},
+    {"libsd", 19, sd_trans_status, "sceSdVoiceTransStatus"}, {"libsd", 20, sd_block_trans_status, "sceSdBlockTransStatus"},
     {"libsd", 22, sd_set_irq_callback, "sceSdSetIRQCallback"}, {"libsd", 23, sd_set_effect_attr, "sceSdSetEffectAttr"},
     {"libsd", 24, sd_get_effect_attr, "sceSdGetEffectAttr"},
     {"libsd", 25, hle_ok, "sceSdClearEffectWorkArea"},
