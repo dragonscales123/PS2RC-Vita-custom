@@ -118,8 +118,9 @@ static void fb_init(void)
     if (!fb) return;
     memset(fb, 0, FB_W * FB_H * 4);
     vglSetupGarbageCollector(127, SCE_KERNEL_CPU_MASK_USER_1);
-    if (!vglInitWithCustomSizes(0x100000, FB_W, FB_H, 4 * 1024 * 1024, 32 * 1024 * 1024, 0, 0, SCE_GXM_MULTISAMPLE_NONE))
-        return;
+    /* 8 MB of RAM left free. The return value is not a success flag in this vitaGL (r1488): it is 1 when the size
+       asked exceeds the display's maximum framebuffer (and was adjusted), else 0 */
+    vglInitExtended(0x100000, FB_W, FB_H, 8 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
     glGenTextures(1, &tex_game);
     glGenTextures(1, &tex_text);
     GLuint ts[2] = {tex_game, tex_text};
@@ -545,6 +546,9 @@ static int app_main(void)
         VITA_DATA_DIR, scePowerGetArmClockFrequency(), clock_mhz);
     LOG("VITA: coroutine stacks carved from the thread stack: %u KB%s\n",
         carve_lo ? (unsigned)((carve_hi - carve_lo) >> 10) : 0u, carve_lo ? "" : " (NONE: system calls will crash)");
+    LOG("VITA: vitaGL %s; free KB: VRAM %u, RAM %u, PHYCONT %u, CDLG %u\n", gl_ok ? "ready" : "FAILED TO START",
+        gl_ok ? (unsigned)(vglMemFree(VGL_MEM_VRAM) >> 10) : 0u, gl_ok ? (unsigned)(vglMemFree(VGL_MEM_RAM) >> 10) : 0u,
+        gl_ok ? (unsigned)(vglMemFree(VGL_MEM_PHYCONT) >> 10) : 0u, gl_ok ? (unsigned)(vglMemFree(VGL_MEM_BUDGET) >> 10) : 0u);
     /* R5900 FPU model: VFP round toward zero (FPSCR.RMode = 3) + flush-to-zero (FZ); NEON always flushes */
     uint32_t fpscr;
     __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
