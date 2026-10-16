@@ -110,6 +110,11 @@ static void fb_textf(int line, uint32_t abgr, const char *fmt, ...)
     va_end(ap);
     fb_text(line, abgr, buf);
 }
+#define WHITE 0xFFFFFFFFu
+#define GREY 0xFF909090u
+#define GREEN 0xFF60FF60u
+#define YELLOW 0xFF40FFFFu
+#define RED 0xFF4040FFu
 /* The screen (sceGxm, hle_vita_gxm.c): the game picture (a texture of the pack's GPU back-end, or the pack's GS output
    as RGB) scaled to the screen height, under the status text (fb: a 960x544 RGBA overlay, transparent where empty).
    Until the GPU is up, fb is plain memory; then it is the overlay texture's memory itself (no copies; the GPU may see a
@@ -126,13 +131,33 @@ static void fb_init(void)
     fb = memalign(16, FB_W * FB_H * 4);
     if (fb) memset(fb, 0, FB_W * FB_H * 4);
 }
+/* no GPU: the status text straight to the screen (fb becomes a frame buffer in CDRAM; no game picture) */
+static void direct_screen(void)
+{
+    SceUID uid = sceKernelAllocMemBlock("ps2rc_fb", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, 0x240000, NULL);
+    void *mem = NULL;
+    if (uid < 0 || sceKernelGetMemBlockBase(uid, &mem) < 0 || !mem) return;
+    if (fb) { memcpy(mem, fb, FB_W * FB_H * 4); free(fb); }
+    else memset(mem, 0, FB_W * FB_H * 4);
+    fb = mem;
+    SceDisplayFrameBuf d;
+    memset(&d, 0, sizeof d);
+    d.size = sizeof d;
+    d.base = fb;
+    d.pitch = FB_W;
+    d.pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8;
+    d.width = FB_W;
+    d.height = FB_H;
+    sceDisplaySetFrameBuf(&d, SCE_DISPLAY_SETBUF_NEXTFRAME);
+    fb_text(1, RED, "GPU NOT STARTED - SEE RUN.LOG");
+}
 /* the GPU and the screen; again after a failure does nothing (the log has the reason) */
 static void gpu_init(void)
 {
     static int tried;
     if (tried) return;
     tried = 1;
-    if (!hle_gxm_init()) return;
+    if (!hle_gxm_init()) { direct_screen(); return; }
     SceUID uid;
     uint32_t *t = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, FB_W * FB_H * 4, &uid);
     game_px = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, GAME_W * GAME_H * 4, &uid);
@@ -173,11 +198,6 @@ static void present(int game)
         hle_gxm_present(&tex_game, x0, 0, x0 + w, FB_H, uv, &tex_text);
     } else hle_gxm_present(NULL, 0, 0, 0, 0, NULL, &tex_text);
 }
-#define WHITE 0xFFFFFFFFu
-#define GREY 0xFF909090u
-#define GREEN 0xFF60FF60u
-#define YELLOW 0xFF40FFFFu
-#define RED 0xFF4040FFu
 
 /* once per real second (from the vblank hook): the status block, and every 10 s a timeline line in the log */
 static int milestone_line = 9;

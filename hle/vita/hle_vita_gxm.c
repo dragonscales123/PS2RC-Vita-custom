@@ -226,7 +226,6 @@ int hle_gxm_init(void)
         return 0;
     }
     shark_install_log_cb(shark_log);
-    shark_set_warnings_level(SHARK_WARN_SILENT);
     SceGxmProgram *vs = hle_gxm_compile(blit_vs, 0, "screen"), *fs = hle_gxm_compile(blit_fs, 1, "screen");
     if (!vs || !fs) return 0;
     SceGxmShaderPatcherId vid = hle_gxm_register(vs), fid = hle_gxm_register(fs);
