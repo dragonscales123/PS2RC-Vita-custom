@@ -62,3 +62,10 @@ Things learned the hard way, with the evidence. Hardware: PS Vita 2000 (henkaku/
 - `shark_compile_shader_extended(src, &size, ...)` reads `*size` as the source length on input and writes the program
   size on output. `*size = 0` compiles an empty source: the compiler reports only "fatal internal error" (line -1).
 - `shark_init(NULL)` loads `ur0:data/libshacccg.suprx`; vitaGL also tries `ur0:data/external/libshacccg.suprx`.
+
+## sceGxm back-end, first hardware runs (2026-10-16)
+
+- Render targets keep their contents between scenes (GXM loads the colour surface): no flicker, menus correct.
+- First GXM build vs vitaGL at the same point (~650 s): same overall pace. Read-backs 77 s -> 17 s (memcpy from
+  CDRAM after sceGxmFinish), texture decode 93 -> 77 s, render-target uploads 94 -> 178 s (a GPU wait per upload).
+  Since build 1016-1748 uploads are drawn in by the GPU from a staging copy (no wait); `--rtsync 2` = CPU write.
