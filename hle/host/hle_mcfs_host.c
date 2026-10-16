@@ -20,6 +20,19 @@
 
 const char *hle_mc_host_dir;              /* --memcard DIR */
 
+#ifdef HLE_VITA
+/* newlib on the Vita has no timegm: UTC broken-down time to seconds (days from the civil date) */
+static time_t timegm(struct tm *tm)
+{
+    int y = tm->tm_year + 1900, m = tm->tm_mon + 1;
+    y -= m <= 2;
+    int era = (y >= 0 ? y : y - 399) / 400, yoe = y - era * 400;
+    int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + tm->tm_mday - 1;
+    long days = (long)era * 146097 + (long)yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    return (time_t)days * 86400 + tm->tm_hour * 3600 + tm->tm_min * 60 + tm->tm_sec;
+}
+#endif
+
 int hle_plat_mc_config(char *root, size_t n)
 {
     if (!hle_mc_host_dir || !hle_mc_host_dir[0]) return 0;

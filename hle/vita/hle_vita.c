@@ -1,0 +1,414 @@
+/* hle_vita.c - Vita platform layer (ARMv7, VitaSDK) of the HLE runtime + the entry point of the Vita build.
+ *
+ * The host harness's choices (hle/host/hle_host.c) on the Vita: newlib files and logs, sceIo positioned reads for the
+ * disc, guest threads as coroutines (vita/hle_ctx_vita.S), a scripted pad merged with the real one, the PSP memory
+ * layout. Everything the run needs is in the data directory VITA_DATA_DIR (ux0:data/ps2rc/<pack>/, made from the
+ * user's own disc on their PC):
+ *     disc/            the extracted boot files + DISC.ISO (the user's disc image)   discmap.txt, iso_meta.bin
+ *     memcard/         slot 1 (optional)        args.txt   host-harness options (optional, one line)
+ * Outputs there: run.log (the core's log) and results.txt (the timing summary). The screen shows a status block:
+ * real time, game (virtual) time, their ratio over the last 10 s and the whole run, vblanks per second.
+ * Options in args.txt: --max-seconds N, --max-frames N, --verbose N, --pad T0-T1:MASK,..., --paced, --no-idle-skip,
+ * --mainloop-limit N, --no-live-pad (the Vita's buttons are not read), --clock MHZ (CPU, default 444).
+ */
+#include <psp2/ctrl.h>
+#include <psp2/display.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/power.h>
+#include <malloc.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include "hle.h"
+#include "hle_prof.h"
+#include "hle_memcard.h"
+
+#ifndef VITA_DATA_DIR
+#define VITA_DATA_DIR "ux0:data/ps2rc/" HLE_PACK_NAME
+#endif
+
+int _newlib_heap_size_user = 256 * 1024 * 1024;              /* guest RAM, GS / SPU / IOP memory, stacks, log buffer */
+unsigned int sceUserMainThreadStackSize = 1024 * 1024;
+
+static FILE *logf_;
+static uint64_t t0_us;
+static int paced, live_pad = 1, psp_layout = 1, clock_mhz = 444;
+
+/* ------------------------------------------------------------------ time */
+static uint64_t now_us(void) { return sceKernelGetProcessTimeWide() - t0_us; }
+double hle_host_seconds(void) { return (double)now_us() / 1e6; }
+static int64_t pace_shift_us;
+uint64_t hle_plat_pace_now_us(void)
+{
+    int64_t n = (int64_t)now_us() - pace_shift_us;
+    return n > 0 ? (uint64_t)n : 0u;
+}
+void hle_plat_pace_adjust(int64_t us) { pace_shift_us += us; }
+void hle_plat_pace(uint64_t vtime)
+{
+    if (!paced) return;
+    uint64_t due = vtime * 1000000ull / EE_HZ, now = hle_plat_pace_now_us();
+    if (due > now) sceKernelDelayThread((SceUInt)(due - now));
+}
+
+/* ------------------------------------------------------------------ status screen: a 960x544 framebuffer, a 3x5 font */
+#define FB_W 960
+#define FB_H 544
+static uint32_t *fb;
+static const char font_chars[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ.%:/-()+=,_";
+static const uint8_t font_rows[][5] = {
+    {7,5,5,5,7},{2,6,2,2,7},{7,1,7,4,7},{7,1,7,1,7},{5,5,7,1,1},{7,4,7,1,7},{7,4,7,5,7},{7,1,1,1,1},{7,5,7,5,7},
+    {7,5,7,1,7},{2,5,7,5,5},{6,5,6,5,6},{3,4,4,4,3},{6,5,5,5,6},{7,4,6,4,7},{7,4,6,4,4},{3,4,5,5,3},{5,5,7,5,5},
+    {7,2,2,2,7},{1,1,1,5,2},{5,5,6,5,5},{4,4,4,4,7},{5,7,7,5,5},{6,5,5,5,5},{2,5,5,5,2},{6,5,6,4,4},{2,5,5,6,3},
+    {6,5,6,5,5},{3,4,2,1,6},{7,2,2,2,2},{5,5,5,5,7},{5,5,5,5,2},{5,5,7,7,5},{5,5,2,5,5},{5,5,2,2,2},{7,1,2,4,7},
+    {0,0,0,0,2},{5,1,2,4,5},{0,2,0,2,0},{1,1,2,4,4},{0,0,7,0,0},{1,2,2,2,1},{4,2,2,2,4},{0,2,7,2,0},{0,7,0,7,0},
+    {0,0,0,2,4},{0,0,0,0,7},
+};
+#define SC 4                                                  /* pixels per font pixel */
+static void fb_fill(int y0, int h, uint32_t abgr)
+{
+    for (int y = y0; y < y0 + h && y < FB_H; y++)
+        for (int x = 0; x < FB_W; x++) fb[y * FB_W + x] = abgr;
+}
+static void fb_text(int line, uint32_t abgr, const char *s)
+{
+    if (!fb || line < 0 || line > 18) return;
+    int y0 = 16 + line * 28;
+    fb_fill(y0, 28, 0xFF000000u);
+    for (int col = 0; *s && col < 59; s++, col++) {
+        char ch = (*s >= 'a' && *s <= 'z') ? (char)(*s - 32) : *s;
+        const char *p = strchr(font_chars, ch);
+        if (!p || !ch) continue;
+        const uint8_t *g = font_rows[p - font_chars];
+        for (int r = 0; r < 5; r++)
+            for (int b = 0; b < 3; b++)
+                if (g[r] & (4 >> b))
+                    for (int yy = 0; yy < SC; yy++)
+                        for (int xx = 0; xx < SC; xx++)
+                            fb[(y0 + r * SC + yy) * FB_W + 16 + col * 16 + b * SC + xx] = abgr;
+    }
+}
+static void fb_textf(int line, uint32_t abgr, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void fb_textf(int line, uint32_t abgr, const char *fmt, ...)
+{
+    char buf[128];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    fb_text(line, abgr, buf);
+}
+static void fb_init(void)
+{
+    SceUID b = sceKernelAllocMemBlock("ps2rc_fb", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, 2u * 1024 * 1024, NULL);
+    if (b < 0 || sceKernelGetMemBlockBase(b, (void **)&fb) < 0) { fb = NULL; return; }
+    fb_fill(0, FB_H, 0xFF000000u);
+    SceDisplayFrameBuf f = {sizeof f, fb, FB_W, SCE_DISPLAY_PIXELFORMAT_A8B8G8R8, FB_W, FB_H};
+    sceDisplaySetFrameBuf(&f, SCE_DISPLAY_SETBUF_NEXTFRAME);
+}
+#define WHITE 0xFFFFFFFFu
+#define GREY 0xFF909090u
+#define GREEN 0xFF60FF60u
+#define YELLOW 0xFF40FFFFu
+#define RED 0xFF4040FFu
+
+/* once per real second (from the vblank hook): the status block, and every 10 s a timeline line in the log */
+static int milestone_line = 9;
+static void status_update(int final)
+{
+    static uint64_t last_us, win_us, win_vt, win_fr;
+    static int next_log = 10;
+    uint64_t us = now_us();
+    if (!final && us - last_us < 1000000u) return;
+    last_us = us;
+    double real = us / 1e6, game = (double)hle_vtime / EE_HZ;
+    double wr = (us - win_us) / 1e6, wg = (double)(hle_vtime - win_vt) / EE_HZ;
+    uint64_t wf = hle_frame - win_fr;
+    if (wr >= 10.0) { win_us = us; win_vt = hle_vtime; win_fr = hle_frame; }
+    fb_textf(2, WHITE, "REAL %.0f S   GAME %.1f S   FRAME %llu", real, game, (unsigned long long)hle_frame);
+    fb_textf(3, GREEN, "SPEED %.1f%% (WHOLE RUN %.1f%%)", wr > 0 ? 100.0 * wg / wr : 0.0, real > 0 ? 100.0 * game / real : 0.0);
+    fb_textf(4, GREY, "GAME FRAMES PER REAL S %.1f", wr > 0 ? wf / wr : 0.0);
+    if (real >= next_log || final) {
+        LOG("VITA: real %.1f s, game %.3f s, frame %llu, speed last %.0f s %.1f%%, whole run %.1f%%\n", real, game,
+            (unsigned long long)hle_frame, wr, wr > 0 ? 100.0 * wg / wr : 0.0, real > 0 ? 100.0 * game / real : 0.0);
+        next_log = (int)real + 10;
+    }
+}
+
+/* ------------------------------------------------------------------ logging */
+void hle_plat_log_write(const char *s, size_t n) { if (logf_) fwrite(s, 1, n, logf_); }
+void hle_plat_log_flush(void) { if (logf_) fflush(logf_); }
+void hle_plat_milestone(const char *line)
+{
+    if (milestone_line < 18) fb_text(milestone_line++, YELLOW, line);
+}
+void hle_plat_result_line(const char *line)
+{
+    FILE *f = fopen(VITA_DATA_DIR "/results.txt", "a");
+    if (f) { fprintf(f, "%s\n", line); fclose(f); }
+}
+int hle_plat_shot(const char *tag, char *why, unsigned why_n)
+{
+    (void)tag;
+    if (why && why_n) snprintf(why, why_n, "vita: no screenshots yet");
+    return -1;
+}
+int hle_plat_hw_totals(uint64_t tot[20], uint64_t *us) { (void)tot; (void)us; return 0; }
+int hle_plat_hw_door(uint32_t raw[20]) { (void)raw; return 0; }
+void *hle_plat_prof_alloc(size_t n) { return malloc(n); }
+int hle_plat_write_file(const char *name, const void *data, size_t n)
+{
+    char path[400];
+    snprintf(path, sizeof path, "%s/%s", VITA_DATA_DIR, name);
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t w = fwrite(data, 1, n, f);
+    return fclose(f) == 0 && w == n ? 0 : -1;
+}
+
+/* ------------------------------------------------------------------ input: the scripted presses (as the host's
+   --pad, by virtual time) OR the Vita's own buttons (DualShock 2 bits, active high) */
+#define MAX_PAD_EV 256
+static struct { double t0, t1; uint16_t m; } pad_ev[MAX_PAD_EV];
+static int n_pad_ev;
+static void pad_script(const char *s)
+{
+    while (*s && n_pad_ev < MAX_PAD_EV) {
+        double a, b;
+        unsigned m;
+        int n = 0;
+        if (sscanf(s, "%lf-%lf:%x%n", &a, &b, &m, &n) != 3) break;
+        pad_ev[n_pad_ev].t0 = a;
+        pad_ev[n_pad_ev].t1 = b;
+        pad_ev[n_pad_ev++].m = (uint16_t)m;
+        s += n;
+        if (*s == ',') s++;
+    }
+}
+uint16_t hle_plat_pad_read(uint8_t sticks[4])
+{
+    double t = (double)hle_vtime / EE_HZ;
+    uint16_t m = 0;
+    for (int i = 0; i < n_pad_ev; i++)
+        if (t >= pad_ev[i].t0 && t < pad_ev[i].t1) m |= pad_ev[i].m;
+    if (live_pad) {
+        SceCtrlData d;
+        if (sceCtrlPeekBufferPositive(0, &d, 1) > 0) {
+            static const struct { uint32_t v; uint16_t p; } map[] = {
+                {SCE_CTRL_SELECT, 0x0001}, {SCE_CTRL_START, 0x0008}, {SCE_CTRL_UP, 0x0010}, {SCE_CTRL_RIGHT, 0x0020},
+                {SCE_CTRL_DOWN, 0x0040}, {SCE_CTRL_LEFT, 0x0080}, {SCE_CTRL_LTRIGGER, 0x0400},
+                {SCE_CTRL_RTRIGGER, 0x0800}, {SCE_CTRL_TRIANGLE, 0x1000}, {SCE_CTRL_CIRCLE, 0x2000},
+                {SCE_CTRL_CROSS, 0x4000}, {SCE_CTRL_SQUARE, 0x8000},
+            };
+            for (unsigned k = 0; k < sizeof map / sizeof map[0]; k++)
+                if (d.buttons & map[k].v) m |= map[k].p;
+            sticks[0] = d.rx; sticks[1] = d.ry; sticks[2] = d.lx; sticks[3] = d.ly;
+        }
+    }
+    return m;
+}
+
+/* ------------------------------------------------------------------ stacks / coroutines */
+void *hle_plat_stack_alloc(size_t size)
+{
+    void *p = memalign(16, size);
+    if (p) memset(p, 0x5A, size);                             /* painted: hle_plat_stack_used */
+    return p;
+}
+size_t hle_plat_stack_used(void *stack, size_t size)
+{
+    const uint8_t *p = stack;
+    size_t i = 0;
+    while (i < size && p[i] == 0x5A) i++;
+    return size - i;
+}
+void hle_plat_ctx_make(hle_hostctx *ctx, void *stack, size_t size, void (*fn)(void))
+{
+    memset(ctx, 0, sizeof *ctx);
+    ctx->r[8] = (uint32_t)(((uintptr_t)stack + size) & ~(uintptr_t)15);   /* sp */
+    ctx->r[9] = (uint32_t)(uintptr_t)fn;                                    /* lr: the first swap "returns" into fn */
+}
+void *hle_plat_big_alloc(size_t size)
+{
+    void *p = calloc(1, size);
+    if (!p) { LOG("FATAL: out of memory (%u bytes)\n", (unsigned)size); hle_exit(4); }
+    return p;
+}
+
+/* ------------------------------------------------------------------ files: sceIo, positioned reads */
+#define MAX_FILES 256
+static SceUID fds[MAX_FILES];
+static int nfds;
+int hle_plat_open(const char *path)
+{
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0 || nfds >= MAX_FILES) return -1;
+    fds[nfds] = fd;
+    return nfds++;
+}
+int64_t hle_plat_pread(int h, uint64_t off, void *dst, uint32_t n)
+{
+    if (h < 0 || h >= nfds) return -1;
+    return sceIoPread(fds[h], dst, n, (SceOff)off);
+}
+int64_t hle_plat_size(int h)
+{
+    if (h < 0 || h >= nfds) return -1;
+    SceOff cur = sceIoLseek(fds[h], 0, SCE_SEEK_CUR), end = sceIoLseek(fds[h], 0, SCE_SEEK_END);
+    sceIoLseek(fds[h], cur, SCE_SEEK_SET);
+    return end;
+}
+const char *hle_plat_disc_root(void) { return ""; }
+
+/* ------------------------------------------------------------------ diagnostics, end of run */
+const char *hle_plat_fn_name(void *pc) { (void)pc; return NULL; }
+void hle_plat_backtrace(void) { LOG("vita: no host backtrace\n"); }
+void hle_plat_note_mmio(void *ra, uint32_t a) { (void)ra; (void)a; }
+void hle_plat_frame(void) { status_update(0); }
+
+static void hole_check(void)
+{
+    if (!psp_layout) return;
+    uint32_t bad = 0;
+    for (uint32_t a = HLE_CODE_LO; a < HLE_CODE_HI; a += 4)
+        if (gw(a) != 0xA5A5A5A5u) bad++;
+    LOG("code-region hole check: %u words changed\n", bad);
+}
+
+void hle_plat_exit(int code)
+{
+    status_update(1);
+    hole_check();
+    LOG("VITA: exit code %d after %.1f s\n", code, hle_host_seconds());
+    hle_plat_log_flush();
+    if (logf_) fclose(logf_);
+    logf_ = NULL;
+    fb_textf(7, code == 0 ? GREEN : RED, "FINISHED (CODE %d). RESULTS IN UX0:DATA/PS2RC", code);
+    fb_text(8, WHITE, "PRESS START TO QUIT");
+    for (;;) {
+        SceCtrlData d;
+        if (sceCtrlPeekBufferPositive(0, &d, 1) > 0 && (d.buttons & SCE_CTRL_START)) break;
+        sceKernelDelayThread(50000);
+    }
+    sceKernelExitProcess(0);
+    for (;;) sceKernelDelayThread(1000000);
+}
+
+/* ------------------------------------------------------------------ ELF loading (as the host harness) */
+static int load_elf(const char *path, uint32_t *entry)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint8_t eh[52];
+    if (fread(eh, 1, 52, f) != 52 || memcmp(eh, "\x7f" "ELF", 4) != 0) { fclose(f); return 0; }
+    uint32_t phoff, e;
+    uint16_t phentsize, phnum;
+    memcpy(&e, eh + 24, 4);
+    memcpy(&phoff, eh + 28, 4);
+    memcpy(&phentsize, eh + 42, 2);
+    memcpy(&phnum, eh + 44, 2);
+    for (int i = 0; i < phnum; i++) {
+        uint32_t ph[8];
+        fseek(f, phoff + i * phentsize, SEEK_SET);
+        if (fread(ph, 4, 8, f) != 8) { fclose(f); return 0; }
+        if (ph[0] != 1 || ph[4] == 0) continue;
+        if (ph[2] + ph[5] > hle_ram_end) { fclose(f); return 0; }
+        uint32_t skip = 0;
+        if (psp_layout && ph[2] <= HLE_CODE_LO && ph[2] + ph[4] > HLE_CODE_HI) skip = HLE_CODE_HI - ph[2];
+        fseek(f, ph[1] + skip, SEEK_SET);
+        if (fread(hle_ram + ph[2] + skip, 1, ph[4] - skip, f) != ph[4] - skip) { fclose(f); return 0; }
+        LOG("loaded segment %08x filesz %x memsz %x%s\n", ph[2], ph[4], ph[5], skip ? " (code region skipped)" : "");
+    }
+    fclose(f);
+    *entry = e;
+    return 1;
+}
+
+/* args.txt: one line of options, split on blanks */
+static void read_args(void)
+{
+    static char buf[16384];
+    FILE *f = fopen(VITA_DATA_DIR "/args.txt", "r");
+    if (!f) return;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    char *argv[64];
+    int argc = 0;
+    for (char *p = strtok(buf, " \t\r\n"); p && argc < 64; p = strtok(NULL, " \t\r\n")) argv[argc++] = p;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
+        if (!strcmp(a, "--max-seconds") && v) hle_max_seconds = atoi(argv[++i]);
+        else if (!strcmp(a, "--max-frames") && v) hle_max_frames = strtoull(argv[++i], 0, 10);
+        else if (!strcmp(a, "--mainloop-limit") && v) hle_opt_mainloop_limit = strtoull(argv[++i], 0, 10);
+        else if (!strcmp(a, "--verbose") && v) hle_verbose = atoi(argv[++i]);
+        else if (!strcmp(a, "--pad") && v) pad_script(argv[++i]);
+        else if (!strcmp(a, "--paced")) paced = 1;
+        else if (!strcmp(a, "--no-idle-skip")) hle_opt_idle_skip = 0;
+        else if (!strcmp(a, "--no-live-pad")) live_pad = 0;
+        else if (!strcmp(a, "--full-layout")) psp_layout = 0;
+        else if (!strcmp(a, "--clock") && v) clock_mhz = atoi(argv[++i]);
+        else if (hle_pack_host_arg && hle_pack_host_arg(argc, argv, &i)) ;
+        else LOG("args.txt: unknown option %s\n", a);
+    }
+}
+
+int main(void)
+{
+    t0_us = sceKernelGetProcessTimeWide();
+    fb_init();
+    fb_text(0, WHITE, "PS2RC VITA TIMING BUILD  " HLE_PACK_NAME);
+    sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
+    sceIoMkdir(VITA_DATA_DIR "/memcard", 0777);
+    logf_ = fopen(VITA_DATA_DIR "/run.log", "w");
+    if (!logf_) {
+        fb_text(2, RED, "CANNOT WRITE UX0:DATA/PS2RC/" HLE_PACK_NAME "/RUN.LOG");
+        fb_text(3, WHITE, "COPY THE DATA FOLDER FIRST (SEE THE KIT DOCS)");
+        hle_plat_exit(4);
+    }
+    setvbuf(logf_, NULL, _IOFBF, 1 << 20);
+    remove(VITA_DATA_DIR "/results.txt");
+    hle_max_seconds = 600;
+    hle_mc_host_dir = VITA_DATA_DIR "/memcard";
+    read_args();
+    scePowerSetArmClockFrequency(clock_mhz);
+    scePowerSetBusClockFrequency(222);
+    LOG("PS2RC Vita build %d, pack %s, data %s, ARM clock %d MHz (asked %d)\n", HLE_BUILD_NUM, HLE_PACK_NAME,
+        VITA_DATA_DIR, scePowerGetArmClockFrequency(), clock_mhz);
+    /* R5900 FPU model: VFP round toward zero (FPSCR.RMode = 3) + flush-to-zero (FZ); NEON always flushes */
+    uint32_t fpscr;
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
+    fpscr |= (3u << 22) | (1u << 24);
+    __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr));
+    void *ram = memalign(4096, HLE_RAM_SIZE);
+    if (!ram) { LOG("cannot allocate guest RAM\n"); hle_plat_exit(4); }
+    hle_ram = ram;
+    memset(hle_ram, 0, HLE_RAM_SIZE);
+    if (psp_layout) { hle_ram_end = HLE_PACK_RAM_END_PSP; memset(hle_ram + HLE_CODE_LO, 0xA5, HLE_CODE_HI - HLE_CODE_LO); }
+    hle_elf_path = VITA_DATA_DIR "/disc/" HLE_PACK_BOOT_ELF;
+    uint32_t entry = 0;
+    if (!load_elf(hle_elf_path, &entry)) {
+        LOG("cannot load ELF %s\n", hle_elf_path);
+        fb_text(2, RED, "MISSING DISC/" HLE_PACK_BOOT_ELF " IN THE DATA FOLDER");
+        hle_plat_exit(4);
+    }
+    if (!hle_disc_init(VITA_DATA_DIR "/disc", VITA_DATA_DIR "/discmap.txt", VITA_DATA_DIR "/iso_meta.bin")) {
+        LOG("cannot initialise the disc map\n");
+        fb_text(2, RED, "DISC MAP OR DISC.ISO MISSING IN THE DATA FOLDER");
+        hle_plat_exit(4);
+    }
+    fb_textf(1, GREY, "ARM %d MHZ   RUN LIMIT %d S", scePowerGetArmClockFrequency(), hle_max_seconds);
+    LOG("disc map ready (%.1f s)\n", hle_host_seconds());
+    hle_set_vcallms_mode(hle_opt_vcallms);
+    hle_pz_init();
+    hle_boot_init(entry);
+    hle_plat_log_flush();
+    hle_sched_run();
+    LOG("scheduler returned\n");
+    hle_exit(0);
+    return 0;
+}

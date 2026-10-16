@@ -2,6 +2,8 @@
  *
  * Two implementations of the same interface:
  *   host (x86-64 Linux, WSL): src/hle/hle_host.c - ucontext coroutines on mmap'ed stacks, POSIX files, SIGALRM watchdog
+ *   Vita (ARMv7, VitaSDK):     hle/vita/hle_vita.c + vita/hle_ctx_vita.S - the host layer's file / time / log choices on
+ *                              sceIo and newlib, a hand-written context switch, an on-screen status line
  *   PSP  (Allegrex, pspsdk):   src/hle/psp/hle_psp.c + psp/hle_ctx.S - a hand-written context switch on stacks carved
  *                              from the game PSP thread's own stack (build 14; build 13 put them in the guest code hole
  *                              and the PSP-3000 died at the first sceIo call from a coroutine), sceIo files, a watchdog
@@ -22,6 +24,11 @@ typedef struct { uint32_t w[24]; } hle_hostctx;
    thread 1 5 KB, the others <= 3 KB */
 #define HLE_STACK_MAIN   (512u * 1024u)       /* guest thread 1 (crt0/main) */
 #define HLE_STACK_THREAD (128u * 1024u)       /* every other guest thread */
+#elif defined(HLE_VITA)
+/* ARMv7 callee-saved state: r4-r11, sp, lr (10 words) + d8-d15 (8 doublewords); see vita/hle_ctx_vita.S */
+typedef struct { uint32_t r[10]; uint64_t d[8]; } hle_hostctx;
+#define HLE_STACK_MAIN   (1024u * 1024u)
+#define HLE_STACK_THREAD (256u * 1024u)
 #else
 #include <ucontext.h>
 typedef ucontext_t hle_hostctx;

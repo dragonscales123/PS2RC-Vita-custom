@@ -1,7 +1,10 @@
 #!/bin/bash
 # build.sh - builds a translated PS2 program with the HLE runtime: the PSP EBOOT or the host (Linux x86-64) harness.
 #
-#   bash mk/build.sh [--pack NAME] [psp|host] [JOBS] [clean]
+#   bash mk/build.sh [--pack NAME] [psp|host|vita] [JOBS] [clean]
+#
+# vita: the VPK (VitaSDK, hle/vita, mk/Makefile.vita; VITASDK = its root, default ~/vitasdk). It reads the game's
+#   files from ux0:data/ps2rc/<pack>/ on the Vita (hle/vita/hle_vita.c); the VPK holds the program only.
 #
 # The game pack (games/<NAME>/pack.toml; --pack, else PACK=, else local.toml [defaults] pack) gives every input:
 #   [build] translation   the translated C (ps2rc/pipeline/translate.py output, in the work dir)
@@ -23,7 +26,8 @@
 #   psp-fixup-imports counts as a build error.
 set -e
 export PSPDEV=${PSPDEV:-$HOME/pspdev}
-export PATH=$PSPDEV/bin:$PATH
+export VITASDK=${VITASDK:-$HOME/vitasdk}
+export PATH=$PSPDEV/bin:$VITASDK/bin:$PATH
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 J=6
 TARGET=psp
@@ -32,7 +36,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --pack) PACK=$2; shift ;;
     clean) CLEAN=1 ;;
-    host|psp) TARGET=$1 ;;
+    host|psp|vita) TARGET=$1 ;;
     [0-9]*) J=$1 ;;
   esac
   shift
@@ -44,7 +48,7 @@ LAYOUT=${LAYOUT:-$PACK_LAYOUT}
 Y_HDR=${Y_HDR-$PACK_Y_HDR}
 Y_GEN=${Y_GEN-$PACK_Y_GEN}
 Y_NATIVE=${Y_NATIVE-$PACK_NATIVES}
-if [ "$TARGET" = host ]; then B=${BDIR:-$HOME/ps2rc-build/${PACK_NAME}_host}; else B=${BDIR:-$HOME/ps2rc-build/${PACK_NAME}_psp}; fi
+B=${BDIR:-$HOME/ps2rc-build/${PACK_NAME}_$TARGET}
 PKG_OUT=${PKG_OUT:-$PACK_PKG_OUT}
 [ -n "$TRANS" ] && [ -f "$TRANS/stats.json" ] || { echo "no translation at '$TRANS' (pack $PACK_NAME [build] translation)"; exit 1; }
 [ "$CLEAN" = 1 ] && rm -rf "$B"
@@ -103,6 +107,10 @@ cp -pu "$PACK_HOOKS" "$B/hle/hooks.def"                 # the pack's hook list (
 if [ "$TARGET" = psp ]; then
   copy_dir "$SRC/hle/psp"
   cp -pu "$SRC/psp_exc/exc_user.c" "$SRC/psp_exc/ps2rc_exc.h" "$B/hle/"   # the user side of the kernel PRX
+  rm -f "$B/hle/rmb_check.c"
+elif [ "$TARGET" = vita ]; then
+  copy_dir "$SRC/hle/vita"
+  cp -pu "$SRC/hle/host/hle_mcfs_host.c" "$B/hle/"         # the memory card as a directory tree (newlib files)
   rm -f "$B/hle/rmb_check.c"
 else
   cp -pu "$SRC/hle/host/hle_host.c" "$SRC/hle/host/hle_mcfs_host.c" "$B/hle/"
@@ -175,11 +183,25 @@ echo "translation: $TRANS ($TRANS_NAME)"
 python3 "$SRC/ps2rc/bind.py" "$PACK_HOOKS" "$B/hle/hle_bind.h" "$B/hle"
 python3 "$SRC/ps2rc/pack.py" cheader ${PACK:+"$PACK"} "$B/hle/hle_pack.h"
 # 3. runtime header: original + target delta (psp: masked accessors + rtx_/rmx_; host: the same with alias checks)
-if [ "$TARGET" = psp ]; then MODE=psp; else MODE=check; fi
-YH="$Y_HDR"; [ "$TARGET" = host ] && YH=$(echo "$Y_HDR" | tr ',' '\n' | grep -v '^ca2\?$' | paste -sd, -)
+if [ "$TARGET" = host ]; then MODE=check; else MODE=psp; fi
+YH="$Y_HDR"; [ "$TARGET" != psp ] && YH=$(echo "$Y_HDR" | tr ',' '\n' | grep -v '^ca2\?$' | paste -sd, -)
 python3 "$SRC/ps2rc/pipeline/patch_rt_header.py" "$SRC/runtime/r5900_rt.h" "$B/hle/rt/r5900_rt.h" --mode $MODE \
     --alias "$ALIAS" $MASKBASE ${YH:+--y "$YH"}
 cd "$B"
+if [ "$TARGET" = vita ]; then
+  echo "$Y_GEN" > flags.new                                # objects of other flags are rebuilt
+  cmp -s flags.new flags.txt || rm -rf obj/gen obj/hle
+  mv flags.new flags.txt
+  make -f "$SRC/mk/Makefile.vita" -j"$J" gen_objs GEN_EXTRA="$Y_GEN" > make_gen.log 2>&1       || { grep -E "error|Error" make_gen.log | head -20; exit 1; }
+  echo "generated units compiled: $(grep -c 'arm-vita-eabi-gcc -c' make_gen.log) in $(( $(date +%s) - start )) s"
+  rm -f ps2rc.elf
+  make -f "$SRC/mk/Makefile.vita" vpk HLE_DEFS="$HLE_DEFS" VITA_TITLE="${PACK_TITLE:-PS2RC} (PS2RC)" 2>&1 | tee make.log       | grep -E "error|warning: implicit|undefined reference" | head -40 || true
+  test -f ps2rc.vpk
+  arm-vita-eabi-size ps2rc.elf
+  ls -la eboot.bin ps2rc.vpk
+  echo "build wall time: $(( $(date +%s) - start )) s (VPK: $B/ps2rc.vpk)"
+  exit 0
+fi
 if [ "$TARGET" = host ]; then
   GEN_OPT="-O1"
   [ -n "$MASKBASE" ] && GEN_OPT="$GEN_OPT -DRMB_CHECK"

@@ -1,0 +1,55 @@
+# Makefile.vita - the Vita VPK of a translated program + the HLE runtime. Run from the build dir by mk/build.sh vita:
+#   make -f <this> -jN gen_objs   (all generated units)   then   make -f <this> vpk   (HLE, link, eboot.bin, VPK)
+# gen/ = the generated units (hooks, trap set, patches applied)     hle/ = the HLE sources (+ rt/: the runtime header)
+# Toolchain: VitaSDK (arm-vita-eabi-gcc; VITASDK = its root). Cortex-A9: Thumb-2 for code density (I-cache), VFP for
+# the R5900 float model (round toward zero via FPSCR); NEON is never used for floats (no IEEE rounding modes):
+# -frounding-math keeps the vectoriser off them.
+PREFIX   = arm-vita-eabi
+CC       = $(PREFIX)-gcc
+GEN_C   := $(sort $(wildcard gen/*.c))
+GEN_O   := $(patsubst gen/%.c,obj/gen/%.o,$(GEN_C))
+HLE_C   := $(sort $(wildcard hle/*.c))
+HLE_O   := $(patsubst hle/%.c,obj/hle/%.o,$(HLE_C))
+HLE_S   := $(sort $(wildcard hle/*.S))
+OBJS     = $(GEN_O) $(HLE_O) $(patsubst hle/%.S,obj/hle/%.o,$(HLE_S))
+ARCH     = -mcpu=cortex-a9 -mfpu=neon -mthumb
+FPFLAGS  = -fno-fast-math -fno-math-errno -frounding-math -ffp-contract=off -fno-strict-aliasing
+GEN_OPT ?= -O2
+CFLAGS_GEN = $(GEN_OPT) $(ARCH) -std=gnu11 -w $(FPFLAGS) -Ihle/rt -Igen $(GEN_EXTRA)
+CFLAGS_HLE = -O2 -g $(ARCH) -std=gnu11 -DHLE_VITA -Wall -Wno-unused-function -Wno-unused-variable -Wno-format \
+             -Wno-format-truncation $(FPFLAGS) -Ihle/rt -Ihle -Igen $(HLE_DEFS)
+LIBS     = -lSceDisplay_stub -lSceCtrl_stub -lScePower_stub -lSceSysmem_stub -lSceIofilemgr_stub \
+           -lSceLibKernel_stub -lSceKernelThreadMgr_stub -lz -lm
+# the VPK: title id / name from build.sh (VITA_TITLEID: 9 characters, VITA_TITLE)
+VITA_TITLEID ?= PSRC00001
+VITA_TITLE   ?= PS2RC
+
+gen_objs: $(GEN_O)
+
+vpk: ps2rc.vpk
+
+obj/gen/%.o: gen/%.c hle/rt/r5900_rt.h
+	@mkdir -p obj/gen
+	@t0=$$(date +%s); $(CC) $(CFLAGS_GEN) -c $< -o $@ && echo "arm-vita-eabi-gcc -c $< $$(( $$(date +%s) - t0 )) s"
+
+obj/hle/%.o: hle/%.c $(wildcard hle/*.h) hle/hooks.def hle/rt/r5900_rt.h
+	@mkdir -p obj/hle
+	$(CC) $(CFLAGS_HLE) -c $< -o $@
+
+obj/hle/%.o: hle/%.S
+	@mkdir -p obj/hle
+	$(CC) $(ARCH) -c $< -o $@
+
+ps2rc.elf: $(OBJS)
+	$(CC) $(ARCH) -Wl,-q -o $@ $(OBJS) $(LIBS)
+
+eboot.bin: ps2rc.elf
+	vita-elf-create ps2rc.elf ps2rc.velf
+	vita-make-fself -s ps2rc.velf eboot.bin
+
+ps2rc.vpk: eboot.bin
+	vita-mksfoex -s TITLE_ID=$(VITA_TITLEID) "$(VITA_TITLE)" param.sfo
+	vita-pack-vpk -s param.sfo -b eboot.bin $@
+
+clean:
+	rm -rf obj ps2rc.elf ps2rc.velf eboot.bin param.sfo ps2rc.vpk
