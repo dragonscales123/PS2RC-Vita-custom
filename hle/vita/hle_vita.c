@@ -132,16 +132,45 @@ static void status_update(int final)
     fb_textf(2, WHITE, "REAL %.0f S   GAME %.1f S   FRAME %llu", real, game, (unsigned long long)hle_frame);
     fb_textf(3, GREEN, "SPEED %.1f%% (WHOLE RUN %.1f%%)", wr > 0 ? 100.0 * wg / wr : 0.0, real > 0 ? 100.0 * game / real : 0.0);
     fb_textf(4, GREY, "GAME FRAMES PER REAL S %.1f", wr > 0 ? wf / wr : 0.0);
+    struct mallinfo mi = mallinfo();
+    unsigned heap_kb = (unsigned)(mi.uordblks >> 10), heap_max_kb = (unsigned)(_newlib_heap_size_user >> 10);
+    fb_textf(5, heap_kb > heap_max_kb - heap_max_kb / 16 ? RED : GREY, "HEAP %u / %u KB", heap_kb, heap_max_kb);
     if (real >= next_log || final) {
-        LOG("VITA: real %.1f s, game %.3f s, frame %llu, speed last %.0f s %.1f%%, whole run %.1f%%\n", real, game,
-            (unsigned long long)hle_frame, wr, wr > 0 ? 100.0 * wg / wr : 0.0, real > 0 ? 100.0 * game / real : 0.0);
+        LOG("VITA: real %.1f s, game %.3f s, frame %llu, speed last %.0f s %.1f%%, whole run %.1f%%, heap %u KB\n", real,
+            game, (unsigned long long)hle_frame, wr, wr > 0 ? 100.0 * wg / wr : 0.0,
+            real > 0 ? 100.0 * game / real : 0.0, heap_kb);
         next_log = (int)real + 10;
     }
+    if (logf_) fflush(logf_);                                 /* a crash loses at most a second of log */
 }
 
 /* ------------------------------------------------------------------ logging */
 void hle_plat_log_write(const char *s, size_t n) { if (logf_) fwrite(s, 1, n, logf_); }
 void hle_plat_log_flush(void) { if (logf_) fflush(logf_); }
+
+/* newlib's assert (it aborts, and the crash screen hides everything): no printf here, the heap may be gone */
+void __assert_func(const char *file, int line, const char *func, const char *expr)
+{
+    char num[12], *q = num + sizeof num - 1;
+    *q = 0;
+    do { *--q = (char)('0' + line % 10); line /= 10; } while (line && q > num);
+    const char *parts[] = { "ASSERT FAILED: ", expr, " IN ", func ? func : "?", " (", file, ":", q, ")\n" };
+    if (logf_) {
+        for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) fputs(parts[i], logf_);
+        fflush(logf_);
+    }
+    fb_text(6, RED, "ASSERT FAILED (SEE RUN.LOG):");
+    fb_text(7, RED, expr);
+    fb_text(8, RED, func ? func : "?");
+    fb_text(9, WHITE, "PRESS START TO QUIT");
+    for (;;) {                                                /* not hle_plat_exit: it formats, and may assert again */
+        SceCtrlData d;
+        if (sceCtrlPeekBufferPositive(0, &d, 1) > 0 && (d.buttons & SCE_CTRL_START)) break;
+        sceKernelDelayThread(50000);
+    }
+    sceKernelExitProcess(0);
+    for (;;) sceKernelDelayThread(1000000);
+}
 void hle_plat_milestone(const char *line)
 {
     if (milestone_line < 18) fb_text(milestone_line++, YELLOW, line);
@@ -213,9 +242,22 @@ uint16_t hle_plat_pad_read(uint8_t sticks[4])
 }
 
 /* ------------------------------------------------------------------ stacks / coroutines */
+/* The kernel kills a thread whose sp is outside its own stack when it makes a system call (sceIoWrite from a
+   heap-allocated coroutine stack crashed in the svc), so every coroutine stack is carved from the bottom of one
+   big thread stack: the emulator runs in that thread (main) and keeps its own frames at the top. */
+#define APP_STACK_BYTES   (24u << 20)
+#define APP_STACK_RESERVE (2u << 20)                          /* the app thread's own frames, at the top */
+static uint8_t *carve_lo, *carve_hi;
 void *hle_plat_stack_alloc(size_t size)
 {
-    void *p = memalign(16, size);
+    size = (size + 15) & ~(size_t)15;
+    void *p;
+    if (carve_lo && carve_lo + size <= carve_hi) { p = carve_lo; carve_lo += size; }
+    else {
+        LOG("VITA: coroutine stack of %u bytes outside the thread stack (carve region full); system calls from it "
+            "will crash\n", (unsigned)size);
+        p = memalign(16, size);
+    }
     if (p) memset(p, 0x5A, size);                             /* painted: hle_plat_stack_used */
     return p;
 }
@@ -357,7 +399,35 @@ static void read_args(void)
     }
 }
 
+static int app_main(void);
+static int app_thread(SceSize args, void *argp)
+{
+    (void)args; (void)argp;
+    SceKernelThreadInfo ti;
+    memset(&ti, 0, sizeof ti);
+    ti.size = sizeof ti;
+    if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &ti) >= 0 && ti.stackSize > (int)APP_STACK_RESERVE) {
+        carve_lo = (uint8_t *)ti.stack;
+        carve_hi = carve_lo + ti.stackSize - APP_STACK_RESERVE;
+    }
+    sceKernelExitThread(app_main());
+    return 0;
+}
+
 int main(void)
+{
+    /* the emulator runs in its own thread, with the coroutine stacks inside that thread's stack (see above) */
+    SceUID th = -1;
+    for (unsigned mb = APP_STACK_BYTES >> 20; th < 0 && mb >= 8; mb -= 4)
+        th = sceKernelCreateThread("ps2rc", app_thread, 0x10000100, mb << 20, 0, 0, NULL);
+    if (th < 0) return app_main();                            /* no big stack: the old way (crashes on syscalls) */
+    sceKernelStartThread(th, 0, NULL);
+    sceKernelWaitThreadEnd(th, NULL, NULL);
+    sceKernelExitProcess(0);
+    return 0;
+}
+
+static int app_main(void)
 {
     t0_us = sceKernelGetProcessTimeWide();
     fb_init();
@@ -391,6 +461,8 @@ int main(void)
     scePowerSetBusClockFrequency(222);
     LOG("PS2RC Vita build %d, pack %s, data %s, ARM clock %d MHz (asked %d)\n", HLE_BUILD_NUM, HLE_PACK_NAME,
         VITA_DATA_DIR, scePowerGetArmClockFrequency(), clock_mhz);
+    LOG("VITA: coroutine stacks carved from the thread stack: %u KB%s\n",
+        carve_lo ? (unsigned)((carve_hi - carve_lo) >> 10) : 0u, carve_lo ? "" : " (NONE: system calls will crash)");
     /* R5900 FPU model: VFP round toward zero (FPSCR.RMode = 3) + flush-to-zero (FZ); NEON always flushes */
     uint32_t fpscr;
     __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
