@@ -83,7 +83,7 @@ def test_static_flag_resolution_reads_the_producer_four_cycles_back():
 
 def test_unsupported_is_reported():
     from vu_testlib import lo_sp
-    prog = [(lo_sp(112, fs=1), up("NOP")), (LOWER_NOP, up("NOP", e=True)),      # ESADD (EFU): refused
+    prog = [(lo_sp(124, fs=1), up("NOP")), (LOWER_NOP, up("NOP", e=True)),      # ESIN (EFU): refused
             (LOWER_NOP, up("NOP"))]
     with pytest.raises(G.Unsupported):
         G.translate(to_bytes(prog), [0], "t")
@@ -170,7 +170,7 @@ def _flat(st):
 
 @pytest.mark.wsl
 @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5, 6])
-@pytest.mark.parametrize("mode", ["memory", "locals"])
+@pytest.mark.parametrize("mode", ["memory", "locals", "dynamic"])
 @pytest.mark.parametrize("mem,loop", [(0.0, 0), (0.4, 0), (0.0, 3)], ids=["mixed", "memory-dense", "loop"])
 def test_generated_c_matches_the_reference(tmp_path, seed, mode, mem, loop):
     r = rnd(seed)
@@ -179,7 +179,8 @@ def test_generated_c_matches_the_reference(tmp_path, seed, mode, mem, loop):
         prog = random_program(r, n=40 if loop else 80, mem=mem, loop=loop)
         code = to_bytes(prog)
         try:
-            src, stats = G.translate(code, [0], "tprog", mode)
+            src, stats = G.translate(code, [0], "tprog", "memory" if mode == "dynamic" else mode,
+                                     timing="dynamic" if mode == "dynamic" else "static")
             break
         except G.Unsupported:
             prog = None

@@ -87,8 +87,12 @@ class Op:
             return [(self.fs, 8 >> self.fsf), (self.ft, 8 >> self.ftf)]
         if n == "SQRT":
             return [(self.ft, 8 >> self.ftf)]
-        if n in ("MTIR", "RINIT", "RXOR"):
+        if n in ("MTIR", "RINIT", "RXOR", "ESQRT", "ERSQRT", "ERCPR", "ESIN", "EATAN", "EEXP"):
             return [(self.fs, 8 >> self.fsf)]
+        if n in ("ESADD", "ERSADD", "ELENG", "ERLENG"):
+            return [(self.fs, 0xE)]
+        if n == "ESUM":
+            return [(self.fs, 0xF)]
         if n in ("SQ", "SQI", "SQD"):                            # the stored VF lanes
             return [(self.fs, self.dest)]
         return []
@@ -101,7 +105,7 @@ class Op:
             return None if self.acc_dst else (self.fd, self.dest)
         if self.base == "OPMSUB":
             return (self.fd, 0xE)
-        if self.name in ("MOVE", "MR32", "MFIR", "LQ", "LQI", "LQD", "RGET", "RNEXT"):
+        if self.name in ("MOVE", "MR32", "MFIR", "LQ", "LQI", "LQD", "RGET", "RNEXT", "MFP"):
             return (self.ft, self.dest)
         return None
 
