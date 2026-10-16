@@ -29,3 +29,30 @@ Things learned the hard way, with the evidence. Hardware: PS Vita 2000 (henkaku/
 ## Executable size
 
 - An eboot of 50 MB (43 MB of text) loads and runs as a normal app.
+- `vita-elf-create` appends its SCE data to the text segment; when the text ends within ~3 KB of the next 64 KB
+  boundary (where the linker script starts the data segment) it fails with "Cannot allocate N bytes for SCE data
+  at end of segment 0; segment 1 overlaps". `mk/Makefile.vita` relinks with an 8 KB pad when the gap is < 8 KB.
+
+## vitaGL (r1488, the VitaSDK package) - found by disassembling the library
+
+- `vglInitExtended` / `vglInitWithCustomSizes` return value is NOT a success flag: 1 means the requested size was
+  larger than the display's maximum framebuffer (and was adjusted), 0 otherwise. Treating 0 as failure leaves the
+  boot splash spinning forever (it is cleared by the first scene, `scene_reset`).
+- The splash screen runs on its own thread from init until the app's first frame.
+- `glTexSubImage2D` is copy-on-write: new storage, a CPU copy of the whole old texture, the update, the old storage
+  freed later. Costs a full-texture copy per call however small the update, and a framebuffer object attached to the
+  texture keeps the old storage (two double-buffered frame buffers drifted apart: flickering text). Re-attaching the
+  texture after the update, with `glFinish` before it (pending GPU draws into the old storage), keeps them coherent.
+- No `glBlendColor` / constant blend factors.
+- The GLSL to Cg translator crashed (in SceGxm, from `glLinkProgram`) on a fragment shader Mesa accepts; shaders given
+  directly as Cg (`GL_CG_VERTEX_SHADER_EXT` / `GL_CG_FRAGMENT_SHADER_EXT`) work. Cg reserves `pass` (and the other
+  CgFX words) as keywords; a failed compile gives an empty info log.
+- The runtime shader compiler needs `ur0:data/libshacccg.suprx` (vitaShaRK also tries `ur0:data/external/`).
+- Link needs `-lstdc++` (its GLSL preprocessor) and `-lSceAppMgr_stub` (budget info, shared framebuffer).
+
+## GPU back-end measurements (FF12, PS Vita 2000, 444 MHz, one core)
+
+- Software GS drawing: 2.6 % of real speed at the title; nothing drawn (front end only): ~12 %.
+- vitaGL back-end, first working build: title ~20 %, storybook 18-31 %, 3D scene 1.5-3 %. vitaGL's draw calls and
+  state were ~3 % of the run; GS-memory traffic (uploads, texture decode, read-backs, render-target syncs) > 50 %,
+  VU1 + VIF1 ~ 23 %.
