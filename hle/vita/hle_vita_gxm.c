@@ -83,7 +83,7 @@ static void shark_log(const char *msg, shark_log_level level, int line)
 
 SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
 {
-    uint32_t size = 0;
+    uint32_t size = (uint32_t)strlen(src);           /* in: the source length; out: the program size */
     SceGxmProgram *p = shark_compile_shader_extended(src, &size, fragment ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER,
                                                      SHARK_OPT_DEFAULT, 0, 0, 0);
     SceGxmProgram *copy = p && size ? malloc(size) : NULL;
