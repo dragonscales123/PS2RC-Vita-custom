@@ -41,8 +41,19 @@ obj/hle/%.o: hle/%.S
 	@mkdir -p obj/hle
 	$(CC) $(ARCH) -c $< -o $@
 
+# vita-elf-create appends its SCE data to the text segment, and the linker script starts the data segment at the next
+# 64 KB boundary: when the text ends less than 8 KB before it, the link is redone with an 8 KB pad at the end of the
+# text, which moves the data segment one boundary further
 ps2rc.elf: $(OBJS)
-	$(CC) $(ARCH) -Wl,-q -o $@ $(OBJS) $(LIBS)
+	$(CC) $(ARCH) -Wl,-q -o $@ $(OBJS) $(PACK_LDFLAGS) $(LIBS)
+	@gap=$$(arm-vita-eabi-readelf -lW $@ | awk '$$1 == "LOAD" { n++; if (n == 1) e = strtonum($$3) + strtonum($$5); \
+	        if (n == 2) d = strtonum($$3) } END { print d - e }'); \
+	if [ "$$gap" -lt 8192 ]; then \
+	  echo "text ends $$gap bytes before the data segment: relinking with a pad"; \
+	  printf '\t.section .text.zz_vita_pad,"ax"\n\t.space 8192\n' > obj/vita_pad.S; \
+	  $(CC) $(ARCH) -c obj/vita_pad.S -o obj/vita_pad.o; \
+	  $(CC) $(ARCH) -Wl,-q -o $@ $(OBJS) obj/vita_pad.o $(PACK_LDFLAGS) $(LIBS); \
+	fi
 
 eboot.bin: ps2rc.elf
 	vita-elf-create ps2rc.elf ps2rc.velf

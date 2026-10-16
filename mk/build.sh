@@ -194,8 +194,11 @@ if [ "$TARGET" = vita ]; then
   mv flags.new flags.txt
   make -f "$SRC/mk/Makefile.vita" -j"$J" gen_objs GEN_EXTRA="$Y_GEN" > make_gen.log 2>&1       || { grep -E "error|Error" make_gen.log | head -20; exit 1; }
   echo "generated units compiled: $(grep -c 'arm-vita-eabi-gcc -c' make_gen.log) in $(( $(date +%s) - start )) s"
-  rm -f ps2rc.elf
-  make -f "$SRC/mk/Makefile.vita" vpk HLE_DEFS="$HLE_DEFS" VITA_TITLE="${PACK_TITLE:-PS2RC} (PS2RC)" 2>&1 | tee make.log       | grep -E "error|warning: implicit|undefined reference" | head -40 || true
+  rm -f ps2rc.elf eboot.bin ps2rc.vpk                   # a failed step must not leave the previous VPK behind
+  make -f "$SRC/mk/Makefile.vita" vpk HLE_DEFS="$HLE_DEFS" PACK_LDFLAGS="$PACK_VITA_LDFLAGS" VITA_TITLE="${PACK_TITLE:-PS2RC} (PS2RC)" > make.log 2>&1
+  mk_status=$?
+  grep -E "error|warning: implicit|undefined reference|vita-elf-create:|Aborted" make.log | head -40
+  [ $mk_status -eq 0 ] || { echo "FAILED: make vpk (exit $mk_status), see $B/make.log"; exit 1; }
   test -f ps2rc.vpk
   arm-vita-eabi-size ps2rc.elf
   ls -la eboot.bin ps2rc.vpk
@@ -208,7 +211,7 @@ if [ "$TARGET" = host ]; then
   echo "$GEN_OPT" > flags.new                              # objects of other flags are rebuilt
   cmp -s flags.new flags.txt || rm -rf obj/gen ps2rc_host
   mv flags.new flags.txt
-  make -f "$SRC/mk/Makefile.host" -j"$J" ps2rc_host GEN_OPT="$GEN_OPT" CFLAGS_HLE_EXTRA="$HLE_DEFS" 2>&1 \
+  make -f "$SRC/mk/Makefile.host" -j"$J" ps2rc_host GEN_OPT="$GEN_OPT" CFLAGS_HLE_EXTRA="$HLE_DEFS" PACK_LDFLAGS="$PACK_HOST_LDFLAGS" 2>&1 \
       | grep -v "^make" | tail -40
   test "${PIPESTATUS[0]}" = 0
   echo "build wall time: $(( $(date +%s) - start )) s"

@@ -110,6 +110,7 @@ static void fb_textf(int line, uint32_t abgr, const char *fmt, ...)
 /* The screen (vitaGL): the game picture (the pack's GS output, a texture) scaled to the screen height, under the
    status text (fb: a 960x544 RGBA overlay in RAM, transparent where empty, uploaded when it changed). */
 extern int hle_pack_display(const uint8_t **rgb, int *w, int *h) __attribute__((weak));   /* the GS picture, RGB */
+extern int hle_pack_display_tex(unsigned *tex, float uv[4]) __attribute__((weak));       /* ... or a GL texture */
 static GLuint tex_game, tex_text;
 static int gl_ok;
 static void fb_init(void)
@@ -142,9 +143,9 @@ static void fb_init(void)
     glClearColor(0, 0, 0, 1);
     gl_ok = 1;
 }
-static void quad(float x0, float y0, float x1, float y1)
+static void quad_uv(float x0, float y0, float x1, float y1, const float r[4])
 {
-    static const float uv[8] = {0, 0, 1, 0, 0, 1, 1, 1};
+    float uv[8] = {r[0], r[1], r[2], r[1], r[0], r[3], r[2], r[3]};
     float xy[8] = {x0, y0, x1, y0, x0, y1, x1, y1};
     glEnableClientState(GL_VERTEX_ARRAY);
     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -152,12 +153,20 @@ static void quad(float x0, float y0, float x1, float y1)
     glTexCoordPointer(2, GL_FLOAT, 0, uv);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
+static void quad(float x0, float y0, float x1, float y1)
+{
+    static const float all[4] = {0, 0, 1, 1};
+    quad_uv(x0, y0, x1, y1, all);
+}
 /* one screen: the current game picture (when `game`), then the text; costs a frame of the GPU */
 static void present(int game)
 {
     if (!gl_ok) return;
     static int gw, gh;
-    if (game && hle_pack_display) {
+    static unsigned gpu_tex;
+    static float gpu_uv[4];
+    if (game && hle_pack_display_tex && hle_pack_display_tex(&gpu_tex, gpu_uv)) gw = -1;   /* the GPU drew it */
+    else if (game && hle_pack_display) {
         const uint8_t *rgb;
         int w, h;
         if (hle_pack_display(&rgb, &w, &h) && w > 0 && h > 0) {
@@ -171,11 +180,22 @@ static void present(int game)
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, FB_W, FB_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, fb);
         fb_dirty = 0;
     }
+    /* the pack's GPU back-end leaves its own state: back to the screen and the fixed-function pipeline */
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glUseProgram(0);
+    for (int k = 0; k < 3; k++) glDisableVertexAttribArray(k);
+    glViewport(0, 0, FB_W, FB_H);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendEquation(GL_FUNC_ADD);
     glClear(GL_COLOR_BUFFER_BIT);
     if (gw) {                                                  /* 4:3 at the screen height */
         float w = FB_H * 4.0f / 3.0f, x0 = (FB_W - w) / 2;
-        glBindTexture(GL_TEXTURE_2D, tex_game);
-        quad(x0, 0, x0 + w, FB_H);
+        glDisable(GL_BLEND);
+        if (gw < 0) { glBindTexture(GL_TEXTURE_2D, gpu_tex); quad_uv(x0, 0, x0 + w, FB_H, gpu_uv); }
+        else { glBindTexture(GL_TEXTURE_2D, tex_game); quad(x0, 0, x0 + w, FB_H); }
     }
     glEnable(GL_BLEND);
     glBindTexture(GL_TEXTURE_2D, tex_text);

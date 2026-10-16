@@ -134,6 +134,8 @@ SHELL_VARS = [
     ("PACK_ELF", "id.boot_elf", False),
     ("PACK_TITLE", "id.psp_title", False),
     ("PACK_PSP_LDFLAGS", "build.psp_ldflags", False),
+    ("PACK_HOST_LDFLAGS", "build.host_ldflags", False),
+    ("PACK_VITA_LDFLAGS", "build.vita_ldflags", False),
     ("PACK_SOURCES", "build.sources", True),
     ("PACK_AUDIO_SOURCES", "build.audio_sources", True),
     ("PACK_IOP_MODULES", "build.iop_modules", True),
