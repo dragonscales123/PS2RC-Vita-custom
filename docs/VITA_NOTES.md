@@ -56,3 +56,9 @@ Things learned the hard way, with the evidence. Hardware: PS Vita 2000 (henkaku/
 - vitaGL back-end, first working build: title ~20 %, storybook 18-31 %, 3D scene 1.5-3 %. vitaGL's draw calls and
   state were ~3 % of the run; GS-memory traffic (uploads, texture decode, read-backs, render-target syncs) > 50 %,
   VU1 + VIF1 ~ 23 %.
+
+## sceGxm + vitaShaRK (found by disassembling libvitashark.a)
+
+- `shark_compile_shader_extended(src, &size, ...)` reads `*size` as the source length on input and writes the program
+  size on output. `*size = 0` compiles an empty source: the compiler reports only "fatal internal error" (line -1).
+- `shark_init(NULL)` loads `ur0:data/libshacccg.suprx`; vitaGL also tries `ur0:data/external/libshacccg.suprx`.
