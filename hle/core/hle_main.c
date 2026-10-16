@@ -236,7 +236,9 @@ static void watch_check(void)
     for (int i = 0; i < hle_watch_n; i++) {
         uint32_t v = gw(hle_watch_addr[i]);
         if (v == watch_last[i]) continue;
-        if (watch_hits++ < 64) {
+        static double from = -1;                       /* PS2RC_WATCH_FROM=<game seconds>: log changes from then on */
+        if (from < 0) { const char *e = getenv("PS2RC_WATCH_FROM"); from = e ? atof(e) : 0; }
+        if ((double)hle_vtime / EE_HZ >= from && watch_hits++ < 64) {
             float f, g;
             memcpy(&f, &v, 4);
             memcpy(&g, &watch_last[i], 4);

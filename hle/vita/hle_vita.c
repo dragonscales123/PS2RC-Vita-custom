@@ -23,6 +23,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vitaGL.h>
 #include "hle.h"
 #include "hle_prof.h"
 #include "hle_memcard.h"
@@ -31,7 +32,9 @@
 #define VITA_DATA_DIR "ux0:data/ps2rc/" HLE_PACK_NAME
 #endif
 
-int _newlib_heap_size_user = 160 * 1024 * 1024;              /* guest RAM, GS / SPU / IOP memory, stacks, log buffer */
+/* the run uses ~43 MB of heap (FF12: 32 MB guest RAM + GS / SPU / IOP memory, stacks, log buffer); the rest of the
+   game partition is left to vitaGL's pools */
+int _newlib_heap_size_user = 96 * 1024 * 1024;
 unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 
 static FILE *logf_;
@@ -59,6 +62,7 @@ void hle_plat_pace(uint64_t vtime)
 #define FB_W 960
 #define FB_H 544
 static uint32_t *fb;
+static int fb_dirty = 1;                                      /* the overlay changed since the last upload */
 static const char font_chars[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ.%:/-()+=,_";
 static const uint8_t font_rows[][5] = {
     {7,5,5,5,7},{2,6,2,2,7},{7,1,7,4,7},{7,1,7,1,7},{5,5,7,1,1},{7,4,7,1,7},{7,4,7,5,7},{7,1,1,1,1},{7,5,7,5,7},
@@ -78,7 +82,8 @@ static void fb_text(int line, uint32_t abgr, const char *s)
 {
     if (!fb || line < 0 || line > 18) return;
     int y0 = 16 + line * 28;
-    fb_fill(y0, 28, 0xFF000000u);
+    fb_fill(y0, 28, 0xA0000000u);                             /* a translucent band under the text */
+    fb_dirty = 1;
     for (int col = 0; *s && col < 59; s++, col++) {
         char ch = (*s >= 'a' && *s <= 'z') ? (char)(*s - 32) : *s;
         const char *p = strchr(font_chars, ch);
@@ -102,13 +107,80 @@ static void fb_textf(int line, uint32_t abgr, const char *fmt, ...)
     va_end(ap);
     fb_text(line, abgr, buf);
 }
+/* The screen (vitaGL): the game picture (the pack's GS output, a texture) scaled to the screen height, under the
+   status text (fb: a 960x544 RGBA overlay in RAM, transparent where empty, uploaded when it changed). */
+extern int hle_pack_display(const uint8_t **rgb, int *w, int *h) __attribute__((weak));   /* the GS picture, RGB */
+static GLuint tex_game, tex_text;
+static int gl_ok;
 static void fb_init(void)
 {
-    SceUID b = sceKernelAllocMemBlock("ps2rc_fb", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, 2u * 1024 * 1024, NULL);
-    if (b < 0 || sceKernelGetMemBlockBase(b, (void **)&fb) < 0) { fb = NULL; return; }
-    fb_fill(0, FB_H, 0xFF000000u);
-    SceDisplayFrameBuf f = {sizeof f, fb, FB_W, SCE_DISPLAY_PIXELFORMAT_A8B8G8R8, FB_W, FB_H};
-    sceDisplaySetFrameBuf(&f, SCE_DISPLAY_SETBUF_NEXTFRAME);
+    fb = memalign(16, FB_W * FB_H * 4);
+    if (!fb) return;
+    memset(fb, 0, FB_W * FB_H * 4);
+    vglSetupGarbageCollector(127, SCE_KERNEL_CPU_MASK_USER_1);
+    if (!vglInitWithCustomSizes(0x100000, FB_W, FB_H, 4 * 1024 * 1024, 32 * 1024 * 1024, 0, 0, SCE_GXM_MULTISAMPLE_NONE))
+        return;
+    glGenTextures(1, &tex_game);
+    glGenTextures(1, &tex_text);
+    GLuint ts[2] = {tex_game, tex_text};
+    for (int k = 0; k < 2; k++) {
+        glBindTexture(GL_TEXTURE_2D, ts[k]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    glViewport(0, 0, FB_W, FB_H);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, FB_W, FB_H, 0, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glEnable(GL_TEXTURE_2D);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glClearColor(0, 0, 0, 1);
+    gl_ok = 1;
+}
+static void quad(float x0, float y0, float x1, float y1)
+{
+    static const float uv[8] = {0, 0, 1, 0, 0, 1, 1, 1};
+    float xy[8] = {x0, y0, x1, y0, x0, y1, x1, y1};
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glVertexPointer(2, GL_FLOAT, 0, xy);
+    glTexCoordPointer(2, GL_FLOAT, 0, uv);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+/* one screen: the current game picture (when `game`), then the text; costs a frame of the GPU */
+static void present(int game)
+{
+    if (!gl_ok) return;
+    static int gw, gh;
+    if (game && hle_pack_display) {
+        const uint8_t *rgb;
+        int w, h;
+        if (hle_pack_display(&rgb, &w, &h) && w > 0 && h > 0) {
+            glBindTexture(GL_TEXTURE_2D, tex_game);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, rgb);
+            gw = w, gh = h;
+        }
+    }
+    if (fb_dirty) {
+        glBindTexture(GL_TEXTURE_2D, tex_text);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, FB_W, FB_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, fb);
+        fb_dirty = 0;
+    }
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (gw) {                                                  /* 4:3 at the screen height */
+        float w = FB_H * 4.0f / 3.0f, x0 = (FB_W - w) / 2;
+        glBindTexture(GL_TEXTURE_2D, tex_game);
+        quad(x0, 0, x0 + w, FB_H);
+    }
+    glEnable(GL_BLEND);
+    glBindTexture(GL_TEXTURE_2D, tex_text);
+    quad(0, 0, FB_W, FB_H);
+    glDisable(GL_BLEND);
+    vglSwapBuffers(GL_FALSE);
 }
 #define WHITE 0xFFFFFFFFu
 #define GREY 0xFF909090u
@@ -166,6 +238,7 @@ void __assert_func(const char *file, int line, const char *func, const char *exp
     fb_text(9, WHITE, "PRESS START TO QUIT");
     for (;;) {                                                /* not hle_plat_exit: it formats, and may assert again */
         SceCtrlData d;
+        present(0);
         if (sceCtrlPeekBufferPositive(0, &d, 1) > 0 && (d.buttons & SCE_CTRL_START)) break;
         sceKernelDelayThread(50000);
     }
@@ -311,7 +384,12 @@ const char *hle_plat_disc_root(void) { return ""; }
 const char *hle_plat_fn_name(void *pc) { (void)pc; return NULL; }
 void hle_plat_backtrace(void) { LOG("vita: no host backtrace\n"); }
 void hle_plat_note_mmio(void *ra, uint32_t a) { (void)ra; (void)a; }
-void hle_plat_frame(void) { status_update(0); }
+void hle_plat_frame(void)
+{
+    static unsigned n;
+    status_update(0);
+    if (++n & 1) present(1);                                  /* the game picture every second vblank */
+}
 
 static void hole_check(void)
 {
@@ -334,6 +412,7 @@ void hle_plat_exit(int code)
     fb_text(8, WHITE, "PRESS START TO QUIT");
     for (;;) {
         SceCtrlData d;
+        present(0);
         if (sceCtrlPeekBufferPositive(0, &d, 1) > 0 && (d.buttons & SCE_CTRL_START)) break;
         sceKernelDelayThread(50000);
     }
