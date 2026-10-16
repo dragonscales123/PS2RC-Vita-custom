@@ -195,7 +195,15 @@ if [ "$TARGET" = vita ]; then
   make -f "$SRC/mk/Makefile.vita" -j"$J" gen_objs GEN_EXTRA="$Y_GEN" > make_gen.log 2>&1       || { grep -E "error|Error" make_gen.log | head -20; exit 1; }
   echo "generated units compiled: $(grep -c 'arm-vita-eabi-gcc -c' make_gen.log) in $(( $(date +%s) - start )) s"
   rm -f ps2rc.elf eboot.bin ps2rc.vpk                   # a failed step must not leave the previous VPK behind
-  make -f "$SRC/mk/Makefile.vita" vpk HLE_DEFS="$HLE_DEFS" PACK_LDFLAGS="$PACK_VITA_LDFLAGS" VITA_TITLE="${PACK_TITLE:-PS2RC} (PS2RC)" > make.log 2>&1
+  # the build id: build time + the core's and the pack's commits (+ = uncommitted changes), on the screen, in run.log
+  # and in the app's name on the home screen
+  rev() { local h; h=$(git -C "$1" rev-parse --short=7 HEAD 2>/dev/null) || { echo 0000000; return; }
+          git -C "$1" diff --quiet HEAD 2>/dev/null && echo "$h" || echo "$h+"; }
+  BUILD_ID="$(date +%m%d-%H%M)_core-$(rev "$SRC")_pack-$(rev "$PACK_DIR")"   # no spaces: a make variable
+  echo "build id: $BUILD_ID"
+  rm -f obj/hle/hle_vita.o                               # its build id define changes every build
+  make -f "$SRC/mk/Makefile.vita" vpk HLE_DEFS="$HLE_DEFS -DHLE_BUILD_ID=\\\"$BUILD_ID\\\"" PACK_LDFLAGS="$PACK_VITA_LDFLAGS" \
+       VITA_TITLE="${PACK_TITLE:-PS2RC} $(date +%m%d-%H%M)" > make.log 2>&1
   mk_status=$?
   grep -E "error|warning: implicit|undefined reference|vita-elf-create:|Aborted" make.log | head -40
   [ $mk_status -eq 0 ] || { echo "FAILED: make vpk (exit $mk_status), see $B/make.log"; exit 1; }

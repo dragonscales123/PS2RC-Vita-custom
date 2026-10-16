@@ -28,6 +28,9 @@
 #include "hle_prof.h"
 #include "hle_memcard.h"
 
+#ifndef HLE_BUILD_ID
+#define HLE_BUILD_ID "DEV"                                    /* mk/build.sh vita sets it */
+#endif
 #ifndef VITA_DATA_DIR
 #define VITA_DATA_DIR "ux0:data/ps2rc/" HLE_PACK_NAME
 #endif
@@ -534,7 +537,7 @@ static int app_main(void)
 {
     t0_us = sceKernelGetProcessTimeWide();
     fb_init();
-    fb_text(0, WHITE, "PS2RC VITA TIMING BUILD  " HLE_PACK_NAME);
+    fb_text(0, WHITE, "PS2RC " HLE_BUILD_ID);                /* the build id: time, core and pack commits */
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
     sceIoMkdir("ux0:data/ps2rc", 0777);                       /* the data folder and its card, if missing */
     sceIoMkdir(VITA_DATA_DIR, 0777);
@@ -562,7 +565,7 @@ static int app_main(void)
     read_args();
     scePowerSetArmClockFrequency(clock_mhz);
     scePowerSetBusClockFrequency(222);
-    LOG("PS2RC Vita build %d, pack %s, data %s, ARM clock %d MHz (asked %d)\n", HLE_BUILD_NUM, HLE_PACK_NAME,
+    LOG("PS2RC Vita build %d (%s), pack %s, data %s, ARM clock %d MHz (asked %d)\n", HLE_BUILD_NUM, HLE_BUILD_ID, HLE_PACK_NAME,
         VITA_DATA_DIR, scePowerGetArmClockFrequency(), clock_mhz);
     LOG("VITA: coroutine stacks carved from the thread stack: %u KB%s\n",
         carve_lo ? (unsigned)((carve_hi - carve_lo) >> 10) : 0u, carve_lo ? "" : " (NONE: system calls will crash)");
