@@ -203,7 +203,7 @@ if [ "$TARGET" = vita ]; then
   echo "build id: $BUILD_ID"
   rm -f obj/hle/hle_vita.o                               # its build id define changes every build
   make -f "$SRC/mk/Makefile.vita" vpk HLE_DEFS="$HLE_DEFS -DHLE_BUILD_ID=\\\"$BUILD_ID\\\"" PACK_LDFLAGS="$PACK_VITA_LDFLAGS" \
-       VITA_TITLE="${PACK_TITLE:-PS2RC} $(date +%m%d-%H%M)" > make.log 2>&1
+       VITA_TITLE="${BUILD_ID%%_*} ${PACK_TITLE:-PS2RC}" > make.log 2>&1
   mk_status=$?
   grep -E "error|warning: implicit|undefined reference|vita-elf-create:|Aborted" make.log | head -40
   [ $mk_status -eq 0 ] || { echo "FAILED: make vpk (exit $mk_status), see $B/make.log"; exit 1; }
