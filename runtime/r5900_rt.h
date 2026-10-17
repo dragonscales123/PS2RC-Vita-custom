@@ -712,7 +712,7 @@ extern uint8_t *rt_vu0_mem;
 /* VU1 for translated VU1 micro programs (micro_gen --vu 1): its 16 KB data memory, the VIF1 TOP / ITOP the program
    reads with XTOP / XITOP, and XGKICK (the GIF packet at a quadword of the data memory; c = the VU1 context) */
 extern uint8_t *rt_vu1_mem;
-extern uint32_t rt_vu1_top, rt_vu1_itop;
+extern uint32_t rt_vu1_top, rt_vu1_itop, rt_vu0_itop;
 extern void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw);
 /* lane i (0 = x .. 3 = w) of VF[n] (VF00 constant), or the I/Q register */
 VU0_INLINE uint32_t vu0_lane(const R5900Ctx *c, int n, int i)

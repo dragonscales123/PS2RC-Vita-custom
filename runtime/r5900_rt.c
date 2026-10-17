@@ -4,7 +4,7 @@
 
 uint8_t *rt_vu0_mem;                    /* VU0 data memory (4 KB), set by the embedding */
 uint8_t *rt_vu1_mem;                    /* VU1 data memory (16 KB), set by the embedding */
-uint32_t rt_vu1_top, rt_vu1_itop;
+uint32_t rt_vu1_top, rt_vu1_itop, rt_vu0_itop;
 
 int rc_overlay_current;
 uint32_t rc_overlay_lo, rc_overlay_hi;

@@ -28,7 +28,8 @@ How (all decided at translation time, nothing interpreted at run time):
   (as its MAC becomes visible), FSSET writes the sticky bits at issue; FSAND / FSOR / FSEQ read sticky Z/S and the
   visible MAC's Z / S (bits 0, 1); any other status bit (U, O, I, D and their sticky bits) is refused.
   VU1 (vu=1): data memory = the 16 KB at rt_vu1_mem (quadword & 0x3FF), XGKICK = rt_vu1_xgkick(c, quadword),
-  XTOP / XITOP = rt_vu1_top / rt_vu1_itop (set by the embedding's VIF1); the register file is c->vu0 of the context
+  XTOP / XITOP = rt_vu1_top / rt_vu1_itop (set by the embedding's VIF1; on VU0, XITOP = rt_vu0_itop, set by the
+  embedding's VIF0); the register file is c->vu0 of the context
   the caller passes (the VU1 registers, a context of their own).
   MAX / MINI: the runtime's vu0_max / vu0_mini on the raw lanes (raw-bit results). R register: RINIT / RXOR / RGET /
   RNEXT on c->vu0.vi[20] (the runtime's vu0_rinit / vu0_rxor / vu0_rnext). A branch right after an integer op that
@@ -49,7 +50,7 @@ How (all decided at translation time, nothing interpreted at run time):
   cycle of each VF lane the function writes give the stalls, 4-entry histories (issue cycle, value) give the
   visible MAC / clip, single pending slots give Q / P - the same model, decided while running, with linear code.
   Not supported (refused with a message, never guessed): a branch in a delay slot, D/T bits,
-  programs whose expansion does not converge; XGKICK / XTOP on VU0.
+  programs whose expansion does not converge; XGKICK / XTOP on VU0 (VU0 has neither).
 The output is code translated from the microcode it was generated from: generate it on the user's machine.
 """
 import io
@@ -207,7 +208,7 @@ class Expander:
         u, lo = m.up, m.lo
         lname = lo.name if lo is not None else "LOI"
         if (lname.startswith("E") and lname not in EFU_LAT) or \
-                (self.vu == 0 and lname in ("XTOP", "XITOP", "XGKICK")):
+                (self.vu == 0 and lname in ("XTOP", "XGKICK")):
             raise Unsupported("0x%03x: %s not supported%s" % (m.index, lname, " on VU0" if lname[0] == "X" else ""))
         if lname in ("FSAND", "FSOR", "FSEQ") and lo.imm & ~STATUS_OK & 0xFFF:
             raise Unsupported("0x%03x: %s 0x%x reads status bits that are not modelled (U/O/I/D)" % (
@@ -1030,7 +1031,8 @@ class Emit:
             elif nm == "XGKICK":                              # VU1: the GIF packet at VI[is] (synchronous here)
                 w("        rt_vu1_xgkick(c, %s & 0x3FFu);\n" % vi(lo.is_))
             elif nm in ("XTOP", "XITOP") and lo.it:
-                w("        vi%d = %s & 0x3FFu;\n" % (lo.it, "rt_vu1_top" if nm == "XTOP" else "rt_vu1_itop"))
+                w("        vi%d = %s & 0x3FFu;\n" % (lo.it, "rt_vu1_top" if nm == "XTOP" else
+                                            "rt_vu1_itop" if self.vu == 1 else "rt_vu0_itop"))
             elif nm == "FSSET":
                 w("        stky = 0x%xu;\n" % (lo.imm & 0xFC0))
             elif nm in ("FSAND", "FSOR", "FSEQ"):
