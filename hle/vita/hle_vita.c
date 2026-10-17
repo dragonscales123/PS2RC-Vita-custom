@@ -200,7 +200,7 @@ static void present(int game)
 }
 
 /* once per real second (from the vblank hook): the status block, and every 10 s a timeline line in the log */
-static int milestone_line = 9;
+static int milestone_line __attribute__((unused)) = 9;
 static void status_update(int final)
 {
     static uint64_t last_us, win_us, win_vt, win_fr;
@@ -264,7 +264,7 @@ void __assert_func(const char *file, int line, const char *func, const char *exp
 }
 void hle_plat_milestone(const char *line)
 {
-    if (milestone_line < 18) fb_text(milestone_line++, YELLOW, line);
+    (void)line;                                            /* the milestones are in run.log; not on the screen (the user's choice) */
 }
 void hle_plat_result_line(const char *line)
 {
