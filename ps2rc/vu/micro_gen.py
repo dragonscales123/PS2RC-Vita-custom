@@ -53,6 +53,7 @@ How (all decided at translation time, nothing interpreted at run time):
 The output is code translated from the microcode it was generated from: generate it on the user's machine.
 """
 import io
+import os
 from dataclasses import dataclass, field
 
 from .micro_gen_isa import decode_program, text, XYZW
@@ -63,6 +64,7 @@ EFU_LAT = {"ESADD": 11, "ERSADD": 18, "ELENG": 18, "ERLENG": 24, "ESUM": 12, "ES
            "ERCPR": 12}                           # P visible this many cycles after issue (VU user's manual)
 MAX_NODES = 60000
 STATIC_NODES = 4000                                  # timing="auto": above this, run-time timing
+SHADOWS = os.environ.get("MG_SHADOWS", "1") != "0"     # locals: an operand clamp once per value (<lane>_c), not per use
 
 
 class Unsupported(Exception):
@@ -436,8 +438,9 @@ def _defs(m):
     return out
 
 
-def _clean_out(m, inset):
-    """must-be-clean set after the instruction: keys ("vf", r, lane) / ("acc", 0, lane) holding program results"""
+def _clean_out(m, inset, raw_out=None):
+    """must-be-clean set after the instruction: keys ("vf", r, lane) / ("acc", 0, lane) holding program results
+    (raw_out: a set that receives the lanes written with bits not computed here)"""
     s = set(inset)
     u, lo = m.up, m.lo
     produced, raw = set(), {}
@@ -464,6 +467,8 @@ def _clean_out(m, inset):
         for i in _lanes(lo.dest):
             raw[("vf", lo.ft, i)] = None                  # integers / memory bits: not known to be clean
     new = set(s)
+    if raw_out is not None:
+        raw_out |= set(raw)
     for k, src in raw.items():                    # raw copies: clean iff the source lane is clean (VF00 is)
         if src is not None and (src[1] == 0 or src in s):
             new.add(k)
@@ -522,6 +527,45 @@ def dataflow(nodes, root):
     return order, cin, win
 
 
+def _shadow_writes(m, cin):
+    """the lanes an instruction leaves not clean from a raw write: each gets its clamped copy after it"""
+    raw = set()
+    out = _clean_out(m, cin, raw)
+    return sorted(k for k in raw if k not in out and not (k[0] == "vf" and k[1] == 0))
+
+
+def shadow_flow(nodes, order, root, cin, entry):
+    """per node: the lanes whose clamped copy (<lane>_c = CLF(<lane>)) is current at its start (must). A copy is
+    made at the entry (`entry`) and after each raw write that leaves a lane not clean; any other write ends it."""
+    preds = {v: [] for v in order}
+    for v in order:
+        for _, t in nodes[v].succ:
+            if t is not None and t in preds:
+                preds[t].append(v)
+
+    def out_of(v, sin):
+        m = nodes[v].m
+        o = set(sin) - _defs(m)
+        o |= set(_shadow_writes(m, cin[v]))
+        return o
+    sh = {v: None for v in order}
+    sh[root] = set(entry)
+    changed = True
+    while changed:
+        changed = False
+        for v in order:
+            c = set(entry) if v == root else None
+            for p in preds[v]:
+                if sh[p] is None:
+                    continue
+                o = out_of(p, sh[p])
+                c = set(o) if c is None else c & o
+            if c is not None and c != sh[v]:
+                sh[v] = c
+                changed = True
+    return {v: (sh[v] or set()) for v in order}
+
+
 # ---------------------------------------------------------------------------------------------- C emission
 def _v(r, i):
     return "vf%d%s" % (r, XYZW[i])
@@ -546,7 +590,11 @@ class Emit:
             v = _v(r, i)
         else:
             v = "acc" + XYZW[i]
-        return v if key in clean else "CLF(%s)" % v
+        if key in clean:
+            return v
+        if key in getattr(self, "shadow", ()):
+            return v + "_c"
+        return "CLF(%s)" % v
 
     def entry_fn(self, entry):
         global MAX_NODES
@@ -570,6 +618,7 @@ class Emit:
             root = ex.expand(entry)
         nodes = ex.nodes
         order, cin, win = dataflow(nodes, root)
+        self.shadows = self.mode == "locals" and SHADOWS
         uses = set()
         for v in order:
             n = nodes[v]
@@ -648,6 +697,11 @@ class Emit:
             for k in vil:
                 w("    u32 vi%d = c->vu0.vi[%d] & 0xFFFFu;\n" % (k[1], k[1]))
             w("    u32 ireg = c->vu0.vi[21];\n")
+            if self.shadows:                           # operand clamps once per value, not per use
+                for k in vfl:
+                    w("    float %s_c = CLF(%s);\n" % (_v(k[1], k[2]), _v(k[1], k[2])))
+                for k in accl:
+                    w("    float acc%s_c = CLF(acc%s);\n" % (XYZW[k[2]], XYZW[k[2]]))
         else:                                          # the register file stays in memory (names = its fields)
             for k in vfl:
                 undef.append(_v(k[1], k[2]))
@@ -701,11 +755,18 @@ class Emit:
         # body: nodes in reverse post-order, fall-through where possible; labels only where something jumps
         body = []
         targets = set()
+        shin = shadow_flow(nodes, order, root, cin, set(vfl) | set(accl)) if self.shadows else {}
         for k, v in enumerate(order):
             n = nodes[v]
             b = io.StringIO()
             b.write("/* %s */\n" % text(n.m))
+            self.shadow = shin.get(v, ())
             self.node(n, cin[v], b.write)
+            self.shadow = ()
+            if self.shadows:
+                for key in _shadow_writes(n.m, cin[v]):
+                    nm_ = _v(key[1], key[2]) if key[0] == "vf" else "acc" + XYZW[key[2]]
+                    b.write("    %s_c = CLF(%s);\n" % (nm_, nm_))
             nxt = order[k + 1] if k + 1 < len(order) else None
             succ = n.succ
             if len(succ) == 1:
