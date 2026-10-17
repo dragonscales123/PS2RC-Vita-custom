@@ -11,6 +11,7 @@
 #include <vitashark.h>
 #include "hle.h"
 #include "hle_vita_gxm.h"
+#include "hle_prof.h"
 
 #define DISP_W 960
 #define DISP_H 544
@@ -285,6 +286,7 @@ static void quad(QuadV *q, const SceGxmTexture *t, const SceGxmFragmentProgram *
 void hle_gxm_present(const SceGxmTexture *game, float x0, float y0, float x1, float y1, const float uv[4],
                      const SceGxmTexture *overlay)
 {
+    PZ_SCOPE(present);
     static const float all[4] = {0, 0, 1, 1};
     if (!hle_gxm_ctx || !blit_vp) return;
     hle_gxm_close_scene();

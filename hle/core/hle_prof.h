@@ -48,6 +48,7 @@
     X(disc,    "io.disc",     0, 1)        /* disc file reads incl. opens (hle_disc_read_fd -> sceIo) */ \
     X(log,     "io.log",      0, 1)        /* session.log writes (PSP: open/append/close per commit) */ \
     X(pace,    "idle.pace",   0, 1)        /* waiting for the real clock (virtual time ahead): CPU idle */ \
+    X(present, "gxm.present", 0, 1)        /* Vita: the screen's scene + display queue (blocks while the GPU is behind) */ \
     X(ge_draw, "ge.draw",     0, 1)        /* PSP GE back-end of the pack: 2D draws / clear / camera -> lists */ \
     X(ge_flip, "ge.flip",     0, 1)        /* PSP GE back-end: list finish + sceGuSync + display flip (GE wait) */ \
     X(vu0,     "hle.vu0",     PZF_SAMPLE, 16)   /* VCALLMS -> VU0 micro program #0 HLE (rt_vu0_callms_hle) */ \
