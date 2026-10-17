@@ -6,6 +6,7 @@
 #include <psp2/display.h>
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/processmgr.h>
 #include <stdlib.h>
 #include <string.h>
 #include <vitashark.h>
@@ -289,8 +290,15 @@ void hle_gxm_present(const SceGxmTexture *game, float x0, float y0, float x1, fl
     PZ_SCOPE(present);
     static const float all[4] = {0, 0, 1, 1};
     if (!hle_gxm_ctx || !blit_vp) return;
+    /* the time in each part that can block (us, logged every 300 presents) */
+    static uint64_t pt[4], pn;
+    SceInt64 t0 = sceKernelGetProcessTimeWide();
     hle_gxm_close_scene();
+    SceInt64 t1 = sceKernelGetProcessTimeWide();
     int e = sceGxmBeginScene(hle_gxm_ctx, 0, disp_rt, NULL, NULL, disp_sync[disp_back], &disp_surf[disp_back], &disp_ds);
+    SceInt64 t2 = sceKernelGetProcessTimeWide();
+    pt[0] += (uint64_t)(t1 - t0);
+    pt[1] += (uint64_t)(t2 - t1);
     if (e < 0) {
         static int warned;
         if (warned++ < 4) LOG("GXM: sceGxmBeginScene (screen): %08x\n", (unsigned)e);
@@ -311,10 +319,21 @@ void hle_gxm_present(const SceGxmTexture *game, float x0, float y0, float x1, fl
         quad(q + 4, &g, blit_fp, x0, y0, x1, y1, uv);
     }
     if (overlay) quad(q + 8, overlay, blit_fp_alpha, 0, 0, DISP_W, DISP_H, all);
+    SceInt64 t3 = sceKernelGetProcessTimeWide();
     sceGxmEndScene(hle_gxm_ctx, NULL, NULL);
     sceGxmPadHeartbeat(&disp_surf[disp_back], disp_sync[disp_back]);
     DispData d = {disp_mem[disp_back]};
+    SceInt64 t4 = sceKernelGetProcessTimeWide();
     sceGxmDisplayQueueAddEntry(disp_sync[disp_front], disp_sync[disp_back], &d);
+    SceInt64 t5 = sceKernelGetProcessTimeWide();
+    pt[2] += (uint64_t)(t4 - t3);
+    pt[3] += (uint64_t)(t5 - t4);
+    if (++pn % 300 == 0) {
+        LOG("GXM present: %llu presents; per present (us): the game scene's end %llu, screen scene begin %llu, end %llu, "
+            "display queue %llu\n", (unsigned long long)pn, (unsigned long long)(pt[0] / 300),
+            (unsigned long long)(pt[1] / 300), (unsigned long long)(pt[2] / 300), (unsigned long long)(pt[3] / 300));
+        pt[0] = pt[1] = pt[2] = pt[3] = 0;
+    }
     disp_front = disp_back;
     disp_back = (disp_back + 1) % DISP_N;
 }
