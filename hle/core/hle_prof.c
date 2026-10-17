@@ -32,6 +32,11 @@ static inline uint64_t pz_now(void)            /* 32-bit us extended to 64 bits 
     return pz_hi | t;
 }
 #define PZ_CLOCK_NAME "sceKernelGetSystemTimeLow"
+#elif defined(HLE_VITA)
+#include <psp2/kernel/processmgr.h>
+#define PZ_TPS 1000000ull                      /* sceKernelGetProcessTimeWide: microseconds (clock_gettime costs ~870 ns) */
+static inline uint64_t pz_now(void) { return (uint64_t)sceKernelGetProcessTimeWide(); }
+#define PZ_CLOCK_NAME "sceKernelGetProcessTimeWide"
 #else
 #include <time.h>
 #define PZ_TPS 1000000000ull                   /* host: nanoseconds */
