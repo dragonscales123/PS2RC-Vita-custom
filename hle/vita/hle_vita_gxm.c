@@ -318,7 +318,12 @@ void hle_gxm_present(const SceGxmTexture *game, float x0, float y0, float x1, fl
         sceGxmTextureSetMagFilter(&g, SCE_GXM_TEXTURE_FILTER_LINEAR);
         quad(q + 4, &g, blit_fp, x0, y0, x1, y1, uv);
     }
-    if (overlay) quad(q + 8, overlay, blit_fp_alpha, 0, 0, DISP_W, DISP_H, all);
+    if (overlay) {                                 /* the text's rows only (a full-screen blend costs the GPU) */
+        extern int hle_vita_overlay_h;
+        int oh = hle_vita_overlay_h > 0 && hle_vita_overlay_h < DISP_H ? hle_vita_overlay_h : DISP_H;
+        float ouv[4] = {0, 0, 1, (float)oh / DISP_H};
+        quad(q + 8, overlay, blit_fp_alpha, 0, 0, DISP_W, (float)oh, ouv);
+    }
     SceInt64 t3 = sceKernelGetProcessTimeWide();
     sceGxmEndScene(hle_gxm_ctx, NULL, NULL);
     sceGxmPadHeartbeat(&disp_surf[disp_back], disp_sync[disp_back]);

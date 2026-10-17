@@ -81,10 +81,12 @@ static void fb_fill(int y0, int h, uint32_t abgr)
     for (int y = y0; y < y0 + h && y < FB_H; y++)
         for (int x = 0; x < FB_W; x++) fb[y * FB_W + x] = abgr;
 }
+int hle_vita_overlay_h;                                       /* the rows the text reaches (the overlay drawn) */
 static void fb_text(int line, uint32_t abgr, const char *s)
 {
     if (!fb || line < 0 || line > 18) return;
     int y0 = 16 + line * 28;
+    if (y0 + 28 > hle_vita_overlay_h) hle_vita_overlay_h = y0 + 28;
     fb_fill(y0, 28, 0xA0000000u);                             /* a translucent band under the text */
     fb_dirty = 1;
     for (int col = 0; *s && col < 59; s++, col++) {
