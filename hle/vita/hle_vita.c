@@ -42,7 +42,7 @@ unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 
 static FILE *logf_;
 static uint64_t t0_us;
-static int paced, live_pad = 1, psp_layout = 1, clock_mhz = 444;
+static int paced, live_pad = 1, psp_layout = 1, clock_mhz = 444, gpu_mhz = 222, xbar_mhz = 166;
 
 /* ------------------------------------------------------------------ time */
 static uint64_t now_us(void) { return sceKernelGetProcessTimeWide() - t0_us; }
@@ -494,6 +494,8 @@ static void read_args(void)
         else if (!strcmp(a, "--no-live-pad")) live_pad = 0;
         else if (!strcmp(a, "--full-layout")) psp_layout = 0;
         else if (!strcmp(a, "--clock") && v) clock_mhz = atoi(argv[++i]);
+        else if (!strcmp(a, "--gpuclock") && v) gpu_mhz = atoi(argv[++i]);    /* 0: leave the GPU clocks as they are */
+        else if (!strcmp(a, "--xbarclock") && v) xbar_mhz = atoi(argv[++i]);
         else if (!strcmp(a, "--prof")) hle_pz_opt_on = 1;
         else if (!strcmp(a, "--prof-summary") && v) hle_pz_opt_summary_s = atoi(argv[++i]);
         else if (hle_pack_host_arg && hle_pack_host_arg(argc, argv, &i)) ;
@@ -561,8 +563,12 @@ static int app_main(void)
     read_args();
     scePowerSetArmClockFrequency(clock_mhz);
     scePowerSetBusClockFrequency(222);
+    if (gpu_mhz > 0) scePowerSetGpuClockFrequency(gpu_mhz);          /* the GPU and its crossbar (as the system left */
+    if (xbar_mhz > 0) scePowerSetGpuXbarClockFrequency(xbar_mhz);    /* them with --gpuclock 0 / --xbarclock 0) */
     LOG("PS2RC Vita build %d (%s), pack %s, data %s, ARM clock %d MHz (asked %d)\n", HLE_BUILD_NUM, HLE_BUILD_ID, HLE_PACK_NAME,
         VITA_DATA_DIR, scePowerGetArmClockFrequency(), clock_mhz);
+    LOG("VITA: bus %d MHz, GPU %d MHz (asked %d), GPU crossbar %d MHz (asked %d)\n", scePowerGetBusClockFrequency(),
+        scePowerGetGpuClockFrequency(), gpu_mhz, scePowerGetGpuXbarClockFrequency(), xbar_mhz);
     LOG("VITA: coroutine stacks carved from the thread stack: %u KB%s\n",
         carve_lo ? (unsigned)((carve_hi - carve_lo) >> 10) : 0u, carve_lo ? "" : " (NONE: system calls will crash)");
     gpu_init();
