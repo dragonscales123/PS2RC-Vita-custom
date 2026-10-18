@@ -231,13 +231,16 @@ static void status_update(int final)
             real > 0 ? 100.0 * game / real : 0.0, heap_kb);
         next_log = (int)real + 10;
     }
-    if (logf_) fflush(logf_);                                 /* a crash loses at most a second of log */
+    hle_plat_log_flush();                                     /* a crash loses at most a second of log */
     sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);   /* no dimming or auto-sleep during a run */
 }
 
 /* ------------------------------------------------------------------ logging */
-void hle_plat_log_write(const char *s, size_t n) { if (logf_) fwrite(s, 1, n, logf_); }
-void hle_plat_log_flush(void) { if (logf_) fflush(logf_); }
+static volatile int log_busy;
+static void log_lock(void) { while (__atomic_test_and_set(&log_busy, __ATOMIC_ACQUIRE)) __asm__ volatile("yield"); }
+static void log_unlock(void) { __atomic_clear(&log_busy, __ATOMIC_RELEASE); }
+void hle_plat_log_write(const char *s, size_t n) { log_lock(); if (logf_) fwrite(s, 1, n, logf_); log_unlock(); }
+void hle_plat_log_flush(void) { log_lock(); if (logf_) fflush(logf_); log_unlock(); }
 
 /* newlib's assert (it aborts, and the crash screen hides everything): no printf here, the heap may be gone */
 void __assert_func(const char *file, int line, const char *func, const char *expr)
@@ -403,11 +406,17 @@ const char *hle_plat_disc_root(void) { return ""; }
 const char *hle_plat_fn_name(void *pc) { (void)pc; return NULL; }
 void hle_plat_backtrace(void) { LOG("vita: no host backtrace\n"); }
 void hle_plat_note_mmio(void *ra, uint32_t a) { (void)ra; (void)a; }
+/* a pack that draws on a thread of its own queues the present there (1) and calls present_game from that thread */
+extern int hle_pack_present_async(void (*fn)(void)) __attribute__((weak));
+extern void hle_pack_gfx_quiesce(void) __attribute__((weak));
+static void present_game(void) { present(1); }
 void hle_plat_frame(void)
 {
     static unsigned n;
     status_update(0);
-    if (++n & 1) present(1);                                  /* the game picture every second vblank */
+    if (++n & 1) {                                            /* the game picture every second vblank */
+        if (!(hle_pack_present_async && hle_pack_present_async(present_game))) present(1);
+    }
 }
 
 static void hole_check(void)
@@ -421,6 +430,7 @@ static void hole_check(void)
 
 void hle_plat_exit(int code)
 {
+    if (hle_pack_gfx_quiesce) hle_pack_gfx_quiesce();       /* the pack's graphics thread done (the GPU is ours) */
     status_update(1);
     hole_check();
     LOG("VITA: exit code %d after %.1f s\n", code, hle_host_seconds());
@@ -523,7 +533,7 @@ int main(void)
     /* the emulator runs in its own thread, with the coroutine stacks inside that thread's stack (see above) */
     SceUID th = -1;
     for (unsigned mb = APP_STACK_BYTES >> 20; th < 0 && mb >= 8; mb -= 4)
-        th = sceKernelCreateThread("ps2rc", app_thread, 0x10000100, mb << 20, 0, 0, NULL);
+        th = sceKernelCreateThread("ps2rc", app_thread, 0x10000100, mb << 20, 0, SCE_KERNEL_CPU_MASK_USER_0, NULL);
     if (th < 0) return app_main();                            /* no big stack: the old way (crashes on syscalls) */
     sceKernelStartThread(th, 0, NULL);
     sceKernelWaitThreadEnd(th, NULL, NULL);
