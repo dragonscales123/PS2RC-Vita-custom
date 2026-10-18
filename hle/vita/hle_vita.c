@@ -510,6 +510,15 @@ static void read_args(void)
     char *argv[64];
     int argc = 0;
     for (char *p = strtok(buf, " \t\r\n"); p && argc < 64; p = strtok(NULL, " \t\r\n")) argv[argc++] = p;
+    {   /* the options in the log (a --pad script by its length) */
+        char line[512];
+        int o = snprintf(line, sizeof line, "args.txt:");
+        for (int i = 0; i < argc && o < (int)sizeof line - 40; i++) {
+            if (i > 0 && !strcmp(argv[i - 1], "--pad")) o += snprintf(line + o, sizeof line - o, " (%u chars)", (unsigned)strlen(argv[i]));
+            else o += snprintf(line + o, sizeof line - o, " %s", argv[i]);
+        }
+        LOG("%s\n", line);
+    }
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--max-seconds") && v) hle_max_seconds = atoi(argv[++i]);
