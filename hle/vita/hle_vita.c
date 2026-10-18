@@ -119,12 +119,24 @@ static void fb_textf(int line, uint32_t abgr, const char *fmt, ...)
 #define RED 0xFF4040FFu
 /* The screen (sceGxm, hle_vita_gxm.c): the game picture (a texture of the pack's GPU back-end, or the pack's GS output
    as RGB) scaled to the screen height, under the status text (fb: a 960x544 RGBA overlay, transparent where empty).
-   Until the GPU is up, fb is plain memory; then it is the overlay texture's memory itself (no copies; the GPU may see a
-   line being written, which the next present corrects). */
+   fb is plain memory, drawn on the emulator's thread; with the GPU up, text_publish copies its rows into whichever of
+   two overlay textures the screen does not use and switches to it (a pack may present from a thread of its own, at
+   any moment: it never sees a line half drawn). */
 extern int hle_pack_display(const uint8_t **rgb, int *w, int *h) __attribute__((weak));   /* the GS picture, RGB */
 extern int hle_pack_display_tex(uintptr_t *tex, float uv[4]) __attribute__((weak));       /* ... or a SceGxmTexture */
 static int gpu_ok;
-static SceGxmTexture tex_text, tex_game;
+static SceGxmTexture tex_text[2], tex_game;
+static uint32_t *text_mem[2];
+static volatile int text_cur;                                 /* the overlay texture the screen uses */
+static void text_publish(void)
+{
+    if (!gpu_ok || !fb_dirty) return;
+    int n = text_cur ^ 1, rows = hle_vita_overlay_h > 0 && hle_vita_overlay_h < FB_H ? hle_vita_overlay_h : FB_H;
+    memcpy(text_mem[n], fb, (size_t)rows * FB_W * 4);
+    __sync_synchronize();
+    text_cur = n;
+    fb_dirty = 0;
+}
 static uint32_t *game_px;                                     /* 640 x 512 RGBA: the software picture */
 #define GAME_W 640
 #define GAME_H 512
@@ -161,13 +173,17 @@ static void gpu_init(void)
     tried = 1;
     if (!hle_gxm_init()) { direct_screen(); return; }
     SceUID uid;
-    uint32_t *t = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, FB_W * FB_H * 4, &uid);
+    for (int k = 0; k < 2; k++)
+        text_mem[k] = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, FB_W * FB_H * 4, &uid);
     game_px = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, GAME_W * GAME_H * 4, &uid);
-    if (!t || !game_px) { LOG("VITA: no memory for the screen's textures\n"); return; }
-    if (fb) { memcpy(t, fb, FB_W * FB_H * 4); free(fb); }
-    else memset(t, 0, FB_W * FB_H * 4);
-    fb = t;
-    sceGxmTextureInitLinear(&tex_text, fb, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, FB_W, FB_H, 0);
+    if (!text_mem[0] || !text_mem[1] || !game_px) { LOG("VITA: no memory for the screen's textures\n"); return; }
+    if (!fb) { fb = memalign(16, FB_W * FB_H * 4); if (fb) memset(fb, 0, FB_W * FB_H * 4); }
+    if (!fb) { LOG("VITA: no memory for the status text\n"); return; }
+    for (int k = 0; k < 2; k++) {
+        memcpy(text_mem[k], fb, FB_W * FB_H * 4);
+        sceGxmTextureInitLinear(&tex_text[k], text_mem[k], SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, FB_W, FB_H, 0);
+    }
+    fb_dirty = 0;
     sceGxmTextureInitLinear(&tex_game, game_px, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, GAME_W, GAME_H, 0);
     gpu_ok = 1;
 }
@@ -194,11 +210,11 @@ static void present(int game)
         }
     }
     float w = FB_H * 4.0f / 3.0f, x0 = (FB_W - w) / 2;          /* 4:3 at the screen height */
-    if (gw < 0) hle_gxm_present((const SceGxmTexture *)gpu_tex, x0, 0, x0 + w, FB_H, gpu_uv, &tex_text);
+    if (gw < 0) hle_gxm_present((const SceGxmTexture *)gpu_tex, x0, 0, x0 + w, FB_H, gpu_uv, &tex_text[text_cur]);
     else if (gw > 0) {
         float uv[4] = {0, 0, (float)gw / GAME_W, (float)gh / GAME_H};
-        hle_gxm_present(&tex_game, x0, 0, x0 + w, FB_H, uv, &tex_text);
-    } else hle_gxm_present(NULL, 0, 0, 0, 0, NULL, &tex_text);
+        hle_gxm_present(&tex_game, x0, 0, x0 + w, FB_H, uv, &tex_text[text_cur]);
+    } else hle_gxm_present(NULL, 0, 0, 0, 0, NULL, &tex_text[text_cur]);
 }
 
 /* once per real second (from the vblank hook): the status block, and every 10 s a timeline line in the log */
@@ -231,6 +247,7 @@ static void status_update(int final)
             real > 0 ? 100.0 * game / real : 0.0, heap_kb);
         next_log = (int)real + 10;
     }
+    text_publish();
     hle_plat_log_flush();                                     /* a crash loses at most a second of log */
     sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);   /* no dimming or auto-sleep during a run */
 }
@@ -442,6 +459,7 @@ void hle_plat_exit(int code)
     gpu_init();
     for (;;) {
         SceCtrlData d;
+        text_publish();
         present(0);
         if (sceCtrlPeekBufferPositive(0, &d, 1) > 0 && (d.buttons & SCE_CTRL_START)) break;
         sceKernelDelayThread(50000);
