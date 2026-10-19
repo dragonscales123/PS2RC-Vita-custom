@@ -711,6 +711,12 @@ static void ds2_exchange(IopRt *rt, unsigned port, const uint8_t *cmd, unsigned 
         if (c1 == 0x43 && a3 == 1) s->config = 1;
     } else if (s->config) {
         r[1] = 0xF3;
+        static unsigned n_cfg_log;                    /* what the game asks of the pad: mode, lock, pressure, motors */
+        if (c1 != 0x42 && c1 != 0x43 && n_cfg_log < 48) {
+            n_cfg_log++;
+            iop_rt_log(rt, 1, "DS2 port %u: config command %02x, bytes %02x %02x %02x %02x %02x %02x\n", port, c1, a3,
+                       n > 4 ? cmd[4] : 0, n > 5 ? cmd[5] : 0, n > 6 ? cmd[6] : 0, n > 7 ? cmd[7] : 0, n > 8 ? cmd[8] : 0);
+        }
         static const uint8_t t46a[6] = {0, 0, 1, 2, 0, 10}, t46b[6] = {0, 0, 1, 1, 1, 20}, t47[6] = {0, 0, 2, 0, 1, 0};
         static const uint8_t t4ca[6] = {0, 0, 0, 4, 0, 0}, t4cb[6] = {0, 0, 0, 7, 0, 0};
         k = 6;

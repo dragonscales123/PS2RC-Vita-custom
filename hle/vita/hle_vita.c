@@ -1,15 +1,18 @@
 /* hle_vita.c - Vita platform layer (ARMv7, VitaSDK) of the HLE runtime + the entry point of the Vita build.
  *
  * The host harness's choices (hle/host/hle_host.c) on the Vita: newlib files and logs, sceIo positioned reads for the
- * disc, guest threads as coroutines (vita/hle_ctx_vita.S), a scripted pad merged with the real one, the PSP memory
- * layout. Everything the run needs is in the data directory VITA_DATA_DIR (ux0:data/ps2rc/<pack>/, made from the
- * user's own disc on their PC):
+ * disc, guest threads as coroutines (vita/hle_ctx_vita.S), the scripted pad or the Vita's own controls
+ * (hle_vita_pad.c), the PSP memory layout. Everything the run needs is in the data directory VITA_DATA_DIR
+ * (ux0:data/ps2rc/<pack>/, made from the user's own disc on their PC):
  *     disc/            the extracted boot files + DISC.ISO (the user's disc image)   discmap.txt, iso_meta.bin
  *     memcard/         slot 1 (optional)        args.txt   host-harness options (optional, one line)
  * Outputs there: run.log (the core's log) and results.txt (the timing summary). The screen shows a status block:
  * real time, game (virtual) time, their ratio over the last 10 s and the whole run, vblanks per second.
- * Options in args.txt: --max-seconds N, --max-frames N, --verbose N, --pad T0-T1:MASK,..., --paced, --no-idle-skip,
- * --mainloop-limit N, --no-live-pad (the Vita's buttons are not read), --clock MHZ (CPU, default 444).
+ * Options in args.txt: --max-seconds N, --max-frames N, --verbose N, --pad T0-T1:MASK[@XX,YY],..., --paced,
+ * --no-idle-skip, --mainloop-limit N, --clock MHZ (CPU, default 444); the input (hle_vita_pad.c): --input
+ * script|live|mix (default: script with --pad, else live), --no-live-pad (= --input script), --pad-map SRC=PS2,...,
+ * --deadzone N, --stick-mode wide|analog. Without a --pad script the Vita's controls play and there is no run time
+ * limit unless --max-seconds is given (600 s otherwise).
  */
 #include <psp2/ctrl.h>
 #include <psp2/display.h>
@@ -27,6 +30,7 @@
 #include "hle_prof.h"
 #include "hle_memcard.h"
 #include "hle_vita_gxm.h"
+#include "hle_vita_pad.h"
 
 #ifndef HLE_BUILD_ID
 #define HLE_BUILD_ID "DEV"                                    /* mk/build.sh vita sets it */
@@ -42,7 +46,7 @@ unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 
 static FILE *logf_;
 static uint64_t t0_us;
-static int paced, live_pad = 1, psp_layout = 1, clock_mhz = 444, gpu_mhz = 222, xbar_mhz = 166;
+static int paced, max_seconds_set, psp_layout = 1, clock_mhz = 444, gpu_mhz = 222, xbar_mhz = 166;
 
 /* ------------------------------------------------------------------ time */
 static uint64_t now_us(void) { return sceKernelGetProcessTimeWide() - t0_us; }
@@ -312,47 +316,7 @@ int hle_plat_write_file(const char *name, const void *data, size_t n)
     return fclose(f) == 0 && w == n ? 0 : -1;
 }
 
-/* ------------------------------------------------------------------ input: the scripted presses (as the host's
-   --pad, by virtual time) OR the Vita's own buttons (DualShock 2 bits, active high) */
-#define MAX_PAD_EV 256
-static struct { double t0, t1; uint16_t m; } pad_ev[MAX_PAD_EV];
-static int n_pad_ev;
-static void pad_script(const char *s)
-{
-    while (*s && n_pad_ev < MAX_PAD_EV) {
-        double a, b;
-        unsigned m;
-        int n = 0;
-        if (sscanf(s, "%lf-%lf:%x%n", &a, &b, &m, &n) != 3) break;
-        pad_ev[n_pad_ev].t0 = a;
-        pad_ev[n_pad_ev].t1 = b;
-        pad_ev[n_pad_ev++].m = (uint16_t)m;
-        s += n;
-        if (*s == ',') s++;
-    }
-}
-uint16_t hle_plat_pad_read(uint8_t sticks[4])
-{
-    double t = (double)hle_vtime / EE_HZ;
-    uint16_t m = 0;
-    for (int i = 0; i < n_pad_ev; i++)
-        if (t >= pad_ev[i].t0 && t < pad_ev[i].t1) m |= pad_ev[i].m;
-    if (live_pad) {
-        SceCtrlData d;
-        if (sceCtrlPeekBufferPositive(0, &d, 1) > 0) {
-            static const struct { uint32_t v; uint16_t p; } map[] = {
-                {SCE_CTRL_SELECT, 0x0001}, {SCE_CTRL_START, 0x0008}, {SCE_CTRL_UP, 0x0010}, {SCE_CTRL_RIGHT, 0x0020},
-                {SCE_CTRL_DOWN, 0x0040}, {SCE_CTRL_LEFT, 0x0080}, {SCE_CTRL_LTRIGGER, 0x0400},
-                {SCE_CTRL_RTRIGGER, 0x0800}, {SCE_CTRL_TRIANGLE, 0x1000}, {SCE_CTRL_CIRCLE, 0x2000},
-                {SCE_CTRL_CROSS, 0x4000}, {SCE_CTRL_SQUARE, 0x8000},
-            };
-            for (unsigned k = 0; k < sizeof map / sizeof map[0]; k++)
-                if (d.buttons & map[k].v) m |= map[k].p;
-            sticks[0] = d.rx; sticks[1] = d.ry; sticks[2] = d.lx; sticks[3] = d.ly;
-        }
-    }
-    return m;
-}
+/* ------------------------------------------------------------------ input: hle_vita_pad.c (hle_plat_pad_read) */
 
 /* ------------------------------------------------------------------ stacks / coroutines */
 /* The kernel kills a thread whose sp is outside its own stack when it makes a system call (sceIoWrite from a
@@ -521,14 +485,13 @@ static void read_args(void)
     }
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        if (!strcmp(a, "--max-seconds") && v) hle_max_seconds = atoi(argv[++i]);
+        if (!strcmp(a, "--max-seconds") && v) { hle_max_seconds = atoi(argv[++i]); max_seconds_set = 1; }
         else if (!strcmp(a, "--max-frames") && v) hle_max_frames = strtoull(argv[++i], 0, 10);
         else if (!strcmp(a, "--mainloop-limit") && v) hle_opt_mainloop_limit = strtoull(argv[++i], 0, 10);
         else if (!strcmp(a, "--verbose") && v) hle_verbose = atoi(argv[++i]);
-        else if (!strcmp(a, "--pad") && v) pad_script(argv[++i]);
+        else if (hle_vita_pad_arg(argc, argv, &i)) ;              /* --pad, --input, --pad-map, ... */
         else if (!strcmp(a, "--paced")) paced = 1;
         else if (!strcmp(a, "--no-idle-skip")) hle_opt_idle_skip = 0;
-        else if (!strcmp(a, "--no-live-pad")) live_pad = 0;
         else if (!strcmp(a, "--full-layout")) psp_layout = 0;
         else if (!strcmp(a, "--clock") && v) clock_mhz = atoi(argv[++i]);
         else if (!strcmp(a, "--gpuclock") && v) gpu_mhz = atoi(argv[++i]);    /* 0: leave the GPU clocks as they are */
@@ -598,6 +561,8 @@ static int app_main(void)
     hle_max_seconds = 600;
     hle_mc_host_dir = VITA_DATA_DIR "/memcard";
     read_args();
+    /* live input (the default without --pad): a game to play, so no run time limit unless --max-seconds asks one */
+    if (hle_vita_pad_setup() && !max_seconds_set) hle_max_seconds = 1 << 30;
     scePowerSetArmClockFrequency(clock_mhz);
     scePowerSetBusClockFrequency(222);
     if (gpu_mhz > 0) scePowerSetGpuClockFrequency(gpu_mhz);          /* the GPU and its crossbar (as the system left */
@@ -640,7 +605,8 @@ static int app_main(void)
         fb_textf(3, RED, "OR %s/DISC/DISC.ISO", VITA_DATA_DIR);
         hle_plat_exit(4);
     }
-    fb_textf(1, GREY, "ARM %d MHZ   RUN LIMIT %d S", scePowerGetArmClockFrequency(), hle_max_seconds);
+    if (hle_max_seconds >= (1 << 30)) fb_textf(1, GREY, "ARM %d MHZ   NO RUN LIMIT", scePowerGetArmClockFrequency());
+    else fb_textf(1, GREY, "ARM %d MHZ   RUN LIMIT %d S", scePowerGetArmClockFrequency(), hle_max_seconds);
     LOG("disc map ready (%.1f s)\n", hle_host_seconds());
     hle_set_vcallms_mode(hle_opt_vcallms);
     hle_pz_init();
