@@ -133,6 +133,7 @@ extern int hle_pack_display_tex(uintptr_t *tex, float uv[4]) __attribute__((weak
 static int gpu_ok;
 static SceGxmTexture tex_text[2], tex_game;
 static uint32_t *text_mem[2];
+static int aspect_wide;                                       /* --aspect 16:9: the picture stretched to the full width */
 static volatile int text_cur;                                 /* the overlay texture the screen uses */
 static void text_publish(void)
 {
@@ -215,7 +216,8 @@ static void present(int game)
             gw = w, gh = h;
         }
     }
-    float w = FB_H * 4.0f / 3.0f, x0 = (FB_W - w) / 2;          /* 4:3 at the screen height */
+    float w = aspect_wide ? FB_W : FB_H * 4.0f / 3.0f, x0 = (FB_W - w) / 2;   /* 4:3 at the screen height, or
+                                                                                 the whole screen (--aspect 16:9) */
     if (gw < 0) hle_gxm_present((const SceGxmTexture *)gpu_tex, x0, 0, x0 + w, FB_H, gpu_uv, &tex_text[text_cur]);
     else if (gw > 0) {
         float uv[4] = {0, 0, (float)gw / GAME_W, (float)gh / GAME_H};
@@ -495,6 +497,7 @@ static void read_args(void)
         else if (!strcmp(a, "--verbose") && v) hle_verbose = atoi(argv[++i]);
         else if (hle_vita_pad_arg(argc, argv, &i)) ;              /* --pad, --input, --pad-map, ... */
         else if (!strcmp(a, "--paced")) paced = 1;
+        else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */
         else if (!strcmp(a, "--no-idle-skip")) hle_opt_idle_skip = 0;
         else if (!strcmp(a, "--full-layout")) psp_layout = 0;
         else if (!strcmp(a, "--clock") && v) clock_mhz = atoi(argv[++i]);
