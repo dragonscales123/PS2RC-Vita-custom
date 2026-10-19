@@ -174,10 +174,55 @@ static void pokes_apply(double t)
         }
 }
 
+/* --replay-input FILE: a device session's input (the Vita's --record-input), read for read: the n-th pad read returns
+   what the n-th read on the device returned. The device's vtime at a change is checked against the host's: the first
+   difference is logged (the replay has left the device's path from there on) */
+typedef struct { uint32_t read; uint64_t vt; uint16_t m; uint8_t st[4]; } RepEv;
+static RepEv *rep;
+static size_t n_rep, rep_i;
+static uint32_t rep_reads;
+static void replay_load(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) { LOG("--replay-input: cannot open %s\n", path); return; }
+    char line[160];
+    size_t cap = 0;
+    while (fgets(line, sizeof line, f)) {
+        unsigned r, m, a, b, c, d;
+        unsigned long long vt;
+        if (line[0] == '#' || sscanf(line, "%u %llu %x %x %x %x %x", &r, &vt, &m, &a, &b, &c, &d) != 7) continue;
+        if (n_rep == cap) { cap = cap ? cap * 2 : 4096; rep = realloc(rep, cap * sizeof *rep); }
+        rep[n_rep++] = (RepEv){r, vt, (uint16_t)m, {(uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d}};
+    }
+    fclose(f);
+    LOG("--replay-input: %zu changes from %s (to read %u)\n", n_rep, path, n_rep ? rep[n_rep - 1].read : 0);
+}
+static uint16_t replay_read(uint8_t sticks[4])
+{
+    static uint16_t m;
+    static uint8_t st[4] = {0x80, 0x80, 0x80, 0x80};
+    static int warned;
+    rep_reads++;
+    while (rep_i < n_rep && rep[rep_i].read <= rep_reads) {
+        if (rep[rep_i].read == rep_reads && rep[rep_i].vt != hle_vtime && !warned) {
+            warned = 1;
+            LOG("--replay-input: OUT OF STEP at read %u: device vtime %llu, host %llu (frame %llu)\n", rep_reads,
+                (unsigned long long)rep[rep_i].vt, (unsigned long long)hle_vtime, (unsigned long long)hle_frame);
+        }
+        m = rep[rep_i].m;
+        memcpy(st, rep[rep_i].st, 4);
+        rep_i++;
+    }
+    if (rep_i == n_rep && n_rep && !warned) { warned = 2; LOG("--replay-input: the recording ends at read %u (frame %llu)\n", rep_reads, (unsigned long long)hle_frame); }
+    memcpy(sticks, st, 4);
+    return m;
+}
+
 uint16_t hle_plat_pad_read(uint8_t sticks[4])
 {
     double t = (double)hle_vtime / EE_HZ;
     if (n_pokes) pokes_apply(t);
+    if (rep) return replay_read(sticks);
     uint16_t m = 0;
     for (int i = 0; i < n_pad_ev; i++)
         if (t >= pad_ev[i].t0 && t < pad_ev[i].t1) {
@@ -608,6 +653,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--pad") && i + 1 < argc) pad_script(argv[++i]);
         else if (!strcmp(argv[i], "--memcard") && i + 1 < argc) hle_mc_host_dir = argv[++i];
         else if (!strcmp(argv[i], "--poke") && i + 1 < argc) poke_script(argv[++i]);
+        else if (!strcmp(argv[i], "--replay-input") && i + 1 < argc) replay_load(argv[++i]);
         else if (!strcmp(argv[i], "--prof")) hle_pz_opt_on = 1;
         else if (!strcmp(argv[i], "--prof-summary") && i + 1 < argc) hle_pz_opt_summary_s = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--prof-summary-ms") && i + 1 < argc) hle_pz_opt_summary_ms = atoi(argv[++i]);

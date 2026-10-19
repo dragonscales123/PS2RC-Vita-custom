@@ -261,6 +261,7 @@ static void status_update(int final)
     }
     text_publish();
     hle_plat_log_flush();                                     /* a crash loses at most a second of log */
+    { extern void hle_vita_input_flush(void); hle_vita_input_flush(); }   /* --record-input likewise */
     sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);   /* no dimming or auto-sleep during a run */
 }
 

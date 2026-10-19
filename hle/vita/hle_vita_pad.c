@@ -19,6 +19,9 @@
  * --pad-map SRC=PS2,... changes any of it: SRC = CROSS CIRCLE SQUARE TRIANGLE UP DOWN LEFT RIGHT START SELECT L R
  * FTL FBL FTR FBR RTL RTR RBL RBR; PS2 = a button name above (L1 R1 L2 R2 L3 R3 ...), a hex mask, or NONE; several
  * PS2 buttons with '+' (e.g. FTL=L1+R1).
+ * --record-input FILE: every change of what the game reads (buttons, sticks) as a text line "read vtime buttons
+ * rx ry lx ly" (read = the pad read's number, vtime in EE cycles) into FILE in the data folder; the host replays it with
+ * --replay-input FILE, read for read (a host repro of a device session).
  * --deadzone N (stick dead zone, 0-100 of 128, default 24), --stick-mode wide|analog (sceCtrl sampling mode, default
  * wide = SCE_CTRL_MODE_ANALOG_WIDE).
  * Pressure-sensitive buttons: the IOP runtime's DualShock 2 model reports 0xFF for a pressed button in pressure mode
@@ -263,12 +266,40 @@ static uint16_t live_read(uint8_t sticks[4])
     return m;
 }
 
+#ifndef VITA_DATA_DIR
+#define VITA_DATA_DIR "ux0:data/ps2rc/" HLE_PACK_NAME
+#endif
+static FILE *rec_f;                                           /* --record-input */
+static char rec_name[200];
+void hle_vita_input_flush(void) { if (rec_f) fflush(rec_f); }   /* once a second (hle_vita.c) and at the end */
+static void rec_put(uint16_t m, const uint8_t st[4])
+{
+    static uint16_t lm;
+    static uint8_t ls[4];
+    static int any, failed;
+    if (!rec_name[0] || failed) return;
+    if (!rec_f) {
+        char path[300];
+        snprintf(path, sizeof path, VITA_DATA_DIR "/%s", rec_name);
+        if (!(rec_f = fopen(path, "w"))) { failed = 1; LOG("pad: --record-input: cannot create %s\n", path); return; }
+        LOG("pad: recording the input to %s\n", path);
+        fprintf(rec_f, "# ps2rc input recording: read vtime buttons rx ry lx ly (hex), a line per change\n");
+    }
+    if (any && m == lm && !memcmp(st, ls, 4)) return;
+    any = 1; lm = m; memcpy(ls, st, 4);
+    fprintf(rec_f, "%u %llu %04x %02x %02x %02x %02x\n", hle_vita_pad_reads, (unsigned long long)hle_vtime, m, st[0],
+            st[1], st[2], st[3]);
+}
+
 uint16_t hle_plat_pad_read(uint8_t sticks[4])
 {
     hle_vita_pad_reads++;
     double t = (double)hle_vtime / EE_HZ;
-    if (in_mode == IN_SCRIPT || (in_mode == IN_MIX && t < script_end)) return script_read(t, sticks);
-    return live_read(sticks);
+    uint16_t m;
+    if (in_mode == IN_SCRIPT || (in_mode == IN_MIX && t < script_end)) m = script_read(t, sticks);
+    else m = live_read(sticks);
+    rec_put(m, sticks);
+    return m;
 }
 
 /* ------------------------------------------------------------------ options */
@@ -287,6 +318,7 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
     else if (!strcmp(a, "--deadzone")) { dead = atoi(v); if (dead < 0) dead = 0; if (dead > 100) dead = 100; }
     else if (!strcmp(a, "--stick-mode")) wide = strcmp(v, "analog") != 0;
     else if (!strcmp(a, "--overlay")) hle_vita_overlay_on = atoi(v) != 0;
+    else if (!strcmp(a, "--record-input")) snprintf(rec_name, sizeof rec_name, "%s", v);
     else return 0;
     (*i)++;
     return 1;
