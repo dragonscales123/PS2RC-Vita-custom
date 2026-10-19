@@ -6,6 +6,7 @@
  * (ux0:data/ps2rc/<pack>/, made from the user's own disc on their PC):
  *     disc/            the extracted boot files + DISC.ISO (the user's disc image)   discmap.txt, iso_meta.bin
  *     memcard/         slot 1 (optional)        args.txt   host-harness options (optional, one line)
+ *                      (--memcard <folder>: another folder in the data folder as slot 1)
  * Outputs there: run.log (the core's log) and results.txt (the timing summary). The screen shows a status block:
  * real time, game (virtual) time, their ratio over the last 10 s and the whole run, vblanks per second.
  * Options in args.txt: --max-seconds N, --max-frames N, --verbose N, --pad T0-T1:MASK[@XX,YY],..., --paced,
@@ -503,6 +504,13 @@ static void read_args(void)
         else if (hle_vita_pad_arg(argc, argv, &i)) ;              /* --pad, --input, --pad-map, ... */
         else if (!strcmp(a, "--paced")) paced = 1;
         else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */
+        else if (!strcmp(a, "--memcard") && v) {             /* another card folder in the data folder (benchmark runs
+                                                                 on an empty card, the player's saves untouched) */
+            static char mc[256];
+            snprintf(mc, sizeof mc, VITA_DATA_DIR "/%s", argv[++i]);
+            sceIoMkdir(mc, 0777);
+            hle_mc_host_dir = mc;
+        }
         else if (!strcmp(a, "--no-idle-skip")) hle_opt_idle_skip = 0;
         else if (!strcmp(a, "--full-layout")) psp_layout = 0;
         else if (!strcmp(a, "--clock") && v) clock_mhz = atoi(argv[++i]);
