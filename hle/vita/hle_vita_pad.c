@@ -241,12 +241,26 @@ static uint16_t live_read(uint8_t sticks[4])
     static uint8_t st[4] = {0x80, 0x80, 0x80, 0x80};
     if (frame != hle_frame) {
         frame = hle_frame;
+        /* the controller's buffer (its last 64 samples, one per real 1/60 s): every button pressed in a sample since
+           the previous game frame counts, so a tap shorter than a game frame (~140 ms at 12 % speed) is not lost;
+           the sticks from the newest sample */
+        static SceCtrlData buf[64];
+        static uint64_t last_ts;
         SceCtrlData d;
         memset(&d, 0, sizeof d);
         m = 0;
-        if (sceCtrlPeekBufferPositive(0, &d, 1) > 0) {
+        int n = sceCtrlPeekBufferPositive(0, buf, 64);
+        if (n > 0) {
+            uint64_t newest = 0;
+            unsigned held = 0;
+            for (int j = 0; j < n; j++) {
+                if (buf[j].timeStamp > last_ts) held |= buf[j].buttons;
+                if (buf[j].timeStamp >= newest) { newest = buf[j].timeStamp; d = buf[j]; }
+            }
+            held |= d.buttons;                                /* (the newest sample at least) */
+            last_ts = newest;
             for (int k = 0; k < S_FTL; k++)
-                if (d.buttons & src_vita[k]) m |= src_map[k];
+                if (held & src_vita[k]) m |= src_map[k];
             stick(d.rx, d.ry, &st[0], &st[1]);
             stick(d.lx, d.ly, &st[2], &st[3]);
         }
