@@ -376,6 +376,7 @@ void hle_plat_note_mmio(void *ra, uint32_t a)
 
 /* check-mode header (ps2rc/pipeline/patch_rt_header.py --mode check): a plain (masked) accessor saw an address that is
    neither RAM, a RAM mirror nor the scratchpad - on the PSP that access would alias into low RAM */
+static const char *pc_name(void *pc, char *buf, size_t n);
 static struct { void *ra; uint32_t a; uint64_t count; } alias_tab[1024];
 static int alias_n;
 __attribute__((noinline)) void hle_alias_check(uint32_t a)
@@ -392,7 +393,9 @@ __attribute__((noinline)) void hle_alias_check(uint32_t a)
         alias_n++;
         if (alias_n <= 20) {
             const char *s = hle_plat_fn_name(ra);
-            LOG("ALIAS: plain accessor in %s reached %08x (would alias into low RAM on the PSP)\n", s ? s : "?", a);
+            char nb[64];
+            if (!s) s = pc_name(ra, nb, sizeof nb);
+            LOG("ALIAS: plain accessor in %s reached %08x (would alias into low RAM on the PSP)\n", s, a);
         }
     }
 }
