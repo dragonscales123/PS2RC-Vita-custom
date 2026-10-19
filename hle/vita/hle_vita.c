@@ -39,9 +39,10 @@
 #define VITA_DATA_DIR "ux0:data/ps2rc/" HLE_PACK_NAME
 #endif
 
-/* the run uses ~48 MB of heap (FF12: 32 MB guest RAM + GS / SPU / IOP memory, stacks, log buffer); the rest of the
-   game partition is left to GPU memory blocks (hle_vita_gxm.c, a pack's GPU back-end) */
-int _newlib_heap_size_user = 96 * 1024 * 1024;
+/* guest RAM (32 MB), GS / SPU / IOP memory, stacks, the log buffer and a pack's caches: a GPU-heavy pack ran at ~90 MB
+   (96 MB failed there, fragmented); the rest of the game partition is left to GPU memory blocks (hle_vita_gxm.c, a
+   pack's GPU back-end) */
+int _newlib_heap_size_user = 112 * 1024 * 1024;
 unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 
 static FILE *logf_;
