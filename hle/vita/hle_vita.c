@@ -86,6 +86,7 @@ static void fb_fill(int y0, int h, uint32_t abgr)
     for (int y = y0; y < y0 + h && y < FB_H; y++)
         for (int x = 0; x < FB_W; x++) fb[y * FB_W + x] = abgr;
 }
+int hle_vita_overlay_on = 1;                                  /* the status text drawn (a tap on the picture toggles) */
 int hle_vita_overlay_h;                                       /* the rows the text reaches (the overlay drawn) */
 static void fb_text(int line, uint32_t abgr, const char *s)
 {
@@ -275,6 +276,7 @@ void __assert_func(const char *file, int line, const char *func, const char *exp
         for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) fputs(parts[i], logf_);
         fflush(logf_);
     }
+    hle_vita_overlay_on = 1;
     fb_text(6, RED, "ASSERT FAILED (SEE RUN.LOG):");
     fb_text(7, RED, expr);
     fb_text(8, RED, func ? func : "?");
@@ -419,6 +421,7 @@ void hle_plat_exit(int code)
     hle_plat_log_flush();
     if (logf_) fclose(logf_);
     logf_ = NULL;
+    hle_vita_overlay_on = 1;                                  /* the end screen whatever the toggle */
     fb_textf(7, code == 0 ? GREEN : RED, "FINISHED (CODE %d). RESULTS IN UX0:DATA/PS2RC", code);
     fb_text(8, WHITE, "PRESS START TO QUIT");
     gpu_init();

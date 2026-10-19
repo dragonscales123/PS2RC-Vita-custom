@@ -15,6 +15,7 @@
  *   left / right stick -> left / right stick (radial dead zone, rescaled to the full range)
  *   front touch, the black bars beside the 4:3 picture: left upper L2, left lower L3, right upper R2, right lower R3
  *   rear touch quadrants (RTL RTR RBL RBR): nothing by default (hands rest there), --pad-map RTL=L2,... enables them
+ *   a tap on the picture itself (front panel, between the bars) shows / hides the status text; --overlay 0 starts hidden
  * --pad-map SRC=PS2,... changes any of it: SRC = CROSS CIRCLE SQUARE TRIANGLE UP DOWN LEFT RIGHT START SELECT L R
  * FTL FBL FTR FBR RTL RTR RBL RBR; PS2 = a button name above (L1 R1 L2 R2 L3 R3 ...), a hex mask, or NONE; several
  * PS2 buttons with '+' (e.g. FTL=L1+R1).
@@ -182,10 +183,11 @@ static void touch_init(void)
     for (int k = S_RTL; k <= S_RBR; k++)
         if (src_map[k]) touch_rear = 1;
     int front = src_map[S_FTL] | src_map[S_FBL] | src_map[S_FTR] | src_map[S_FBR];
-    if (front) sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
+    (void)front;                                              /* the front panel always: a tap on the picture */
+    sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
     if (touch_rear) sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
-    if (!front) panel[0].w = 0;                               /* not read */
 }
+extern int hle_vita_overlay_on;                               /* the status text shown (hle_vita.c) */
 /* the touch zones held now: bit k = source S_FTL + k */
 static unsigned touch_zones(void)
 {
@@ -194,6 +196,16 @@ static unsigned touch_zones(void)
         if (p == 0 ? panel[0].w <= 0 : !touch_rear) continue;
         SceTouchData td;
         if (sceTouchPeek((SceUInt32)p, &td, 1) < 0) continue;
+        if (p == 0) {                                         /* a new touch on the picture: the status text on / off */
+            static int was;
+            int on = 0;
+            for (unsigned r = 0; r < td.reportNum && r < SCE_TOUCH_MAX_REPORT; r++) {
+                float x = (td.report[r].x - panel[0].x0) / panel[0].w;
+                if (x >= 0.122f && x <= 0.878f) on = 1;
+            }
+            if (on && !was) hle_vita_overlay_on = !hle_vita_overlay_on;
+            was = on;
+        }
         for (unsigned r = 0; r < td.reportNum && r < SCE_TOUCH_MAX_REPORT; r++) {
             float x = (td.report[r].x - panel[p].x0) / panel[p].w, y = (td.report[r].y - panel[p].y0) / panel[p].h;
             int lower = y >= 0.5f;
@@ -265,6 +277,7 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
     } else if (!strcmp(a, "--pad-map")) pad_map(v);
     else if (!strcmp(a, "--deadzone")) { dead = atoi(v); if (dead < 0) dead = 0; if (dead > 100) dead = 100; }
     else if (!strcmp(a, "--stick-mode")) wide = strcmp(v, "analog") != 0;
+    else if (!strcmp(a, "--overlay")) hle_vita_overlay_on = atoi(v) != 0;
     else return 0;
     (*i)++;
     return 1;
