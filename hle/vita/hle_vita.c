@@ -250,9 +250,12 @@ static void status_update(int final)
         fb_textf(6, !strncmp(rn, "GPU STARTING", 12) ? GREY : strncmp(rn, "GPU", 3) ? RED : GREEN, "RENDERER: %s", rn);
     }
     if (real >= next_log || final) {
-        LOG("VITA: real %.1f s, game %.3f s, frame %llu, speed last %.0f s %.1f%%, whole run %.1f%%, heap %u KB\n", real,
-            game, (unsigned long long)hle_frame, wr, wr > 0 ? 100.0 * wg / wr : 0.0,
-            real > 0 ? 100.0 * game / real : 0.0, heap_kb);
+        extern unsigned hle_vita_pad_reads;                   /* where the game is: a hang shows as one loop, no reads */
+        static unsigned reads0;
+        LOG("VITA: real %.1f s, game %.3f s, frame %llu, speed last %.0f s %.1f%%, whole run %.1f%%, heap %u KB; "
+            "loop %08x, pad reads %u\n", real, game, (unsigned long long)hle_frame, wr, wr > 0 ? 100.0 * wg / wr : 0.0,
+            real > 0 ? 100.0 * game / real : 0.0, heap_kb, (unsigned)hle_where, hle_vita_pad_reads - reads0);
+        reads0 = hle_vita_pad_reads;
         next_log = (int)real + 10;
     }
     text_publish();
@@ -399,6 +402,8 @@ static void present_game(void) { present(1); }
 void hle_plat_frame(void)
 {
     static unsigned n;
+    extern void hle_vita_overlay_poll(void);
+    hle_vita_overlay_poll();
     status_update(0);
     if (++n & 1) {                                            /* the game picture every second vblank */
         if (!(hle_pack_present_async && hle_pack_present_async(present_game))) present(1);

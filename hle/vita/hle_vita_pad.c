@@ -196,16 +196,6 @@ static unsigned touch_zones(void)
         if (p == 0 ? panel[0].w <= 0 : !touch_rear) continue;
         SceTouchData td;
         if (sceTouchPeek((SceUInt32)p, &td, 1) < 0) continue;
-        if (p == 0) {                                         /* a new touch on the picture: the status text on / off */
-            static int was;
-            int on = 0;
-            for (unsigned r = 0; r < td.reportNum && r < SCE_TOUCH_MAX_REPORT; r++) {
-                float x = (td.report[r].x - panel[0].x0) / panel[0].w;
-                if (x >= 0.122f && x <= 0.878f) on = 1;
-            }
-            if (on && !was) hle_vita_overlay_on = !hle_vita_overlay_on;
-            was = on;
-        }
         for (unsigned r = 0; r < td.reportNum && r < SCE_TOUCH_MAX_REPORT; r++) {
             float x = (td.report[r].x - panel[p].x0) / panel[p].w, y = (td.report[r].y - panel[p].y0) / panel[p].h;
             int lower = y >= 0.5f;
@@ -222,7 +212,25 @@ static unsigned touch_zones(void)
     return z;
 }
 
+/* every vblank (hle_vita.c), also while the game does not read the pad: a new touch on the picture (front panel,
+   between the bars) shows / hides the status text */
+void hle_vita_overlay_poll(void)
+{
+    static int was;
+    if (!live_on || panel[0].w <= 0) return;
+    SceTouchData td;
+    if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &td, 1) < 0) return;
+    int on = 0;
+    for (unsigned r = 0; r < td.reportNum && r < SCE_TOUCH_MAX_REPORT; r++) {
+        float x = (td.report[r].x - panel[0].x0) / panel[0].w;
+        if (x >= 0.122f && x <= 0.878f) on = 1;
+    }
+    if (on && !was) hle_vita_overlay_on = !hle_vita_overlay_on;
+    was = on;
+}
+
 /* ------------------------------------------------------------------ the read */
+unsigned hle_vita_pad_reads;                                  /* the game's pad reads (the 10 s log line) */
 static uint16_t live_read(uint8_t sticks[4])
 {
     static uint64_t frame = ~0ull;                            /* one sample per game frame (several reads per frame) */
@@ -244,7 +252,7 @@ static uint16_t live_read(uint8_t sticks[4])
             if (z >> k & 1) m |= src_map[S_FTL + k];
         static uint16_t last;
         static unsigned logged;
-        if (m != last && m && logged < 40) {
+        if (m != last && m && logged < 400) {
             logged++;
             LOG("pad (live): buttons %04x sticks R %02x,%02x L %02x,%02x (frame %llu)\n", m, st[0], st[1], st[2],
                 st[3], (unsigned long long)hle_frame);
@@ -257,6 +265,7 @@ static uint16_t live_read(uint8_t sticks[4])
 
 uint16_t hle_plat_pad_read(uint8_t sticks[4])
 {
+    hle_vita_pad_reads++;
     double t = (double)hle_vtime / EE_HZ;
     if (in_mode == IN_SCRIPT || (in_mode == IN_MIX && t < script_end)) return script_read(t, sticks);
     return live_read(sticks);
