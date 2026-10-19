@@ -235,7 +235,14 @@ static void status_update(int final)
     double wr = (us - win_us) / 1e6, wg = (double)(hle_vtime - win_vt) / EE_HZ;
     uint64_t wf = hle_frame - win_fr;
     if (wr >= 10.0) { win_us = us; win_vt = hle_vtime; win_fr = hle_frame; }
-    fb_textf(2, WHITE, "REAL %.0f S   GAME %.1f S   FRAME %llu", real, game, (unsigned long long)hle_frame);
+    static double first_frame_real = -1;                      /* real time at the game's first frame (boot before it) */
+    if (first_frame_real < 0 && hle_frame > 0) first_frame_real = real;
+    if (first_frame_real < 0)
+        fb_textf(2, WHITE, "REAL %.0f S   GAME %.1f S   FRAME %llu   (NO GAME FRAME YET)", real, game,
+                 (unsigned long long)hle_frame);
+    else
+        fb_textf(2, WHITE, "REAL %.0f S   GAME %.1f S   FRAME %llu   (FIRST FRAME AT %.0f S)", real, game,
+                 (unsigned long long)hle_frame, first_frame_real);
     fb_textf(3, GREEN, "SPEED %.1f%% (WHOLE RUN %.1f%%)", wr > 0 ? 100.0 * wg / wr : 0.0, real > 0 ? 100.0 * game / real : 0.0);
     fb_textf(4, GREY, "VBLANKS PER REAL S %.1f (60 = FULL SPEED)", wr > 0 ? wf / wr : 0.0);
     struct mallinfo mi = mallinfo();
@@ -244,7 +251,7 @@ static void status_update(int final)
     extern const char *hle_pack_renderer(void) __attribute__((weak));   /* which renderer draws: no silent fallback */
     if (hle_pack_renderer) {
         const char *rn = hle_pack_renderer();
-        fb_textf(6, strncmp(rn, "GPU", 3) ? RED : GREEN, "RENDERER: %s", rn);
+        fb_textf(6, !strncmp(rn, "GPU STARTING", 12) ? GREY : strncmp(rn, "GPU", 3) ? RED : GREEN, "RENDERER: %s", rn);
     }
     if (real >= next_log || final) {
         LOG("VITA: real %.1f s, game %.3f s, frame %llu, speed last %.0f s %.1f%%, whole run %.1f%%, heap %u KB\n", real,
