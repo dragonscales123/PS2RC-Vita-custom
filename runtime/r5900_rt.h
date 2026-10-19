@@ -45,6 +45,7 @@ typedef struct R5900Ctx {
     uint8_t *ram;                /* guest memory window */
     uint32_t ram_mask;           /* window size - 1 (power of two) */
     R5900VU0 vu0;                /* VU0 registers (COP2 macro mode), appended 2026-10-03 */
+    uint32_t vu_backedges;       /* a translated VU micro program call's backward jumps (micro_gen's runaway guard) */
 } R5900Ctx;
 
 /* ------------------------------------------------------------------ memory (little-endian guest == host)

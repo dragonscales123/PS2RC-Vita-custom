@@ -218,3 +218,88 @@ def test_generated_c_matches_the_reference(tmp_path, seed, mode, mem, loop):
             ["mem%03x" % (4 * i) for i in range(1024)]
         diff = [(names[i], a[i], b[i] if i < len(b) else None) for i in range(len(a)) if i >= len(b) or a[i] != b[i]]
         pytest.fail("%d of %d states differ; first %s: %s" % (len(bad), len(exp), bad[0], diff[:8]))
+
+
+# ---------------------------------------------------------------------------------------------- runaway guard
+GUARD_DRIVER = r"""
+#include <stdio.h>
+#include <string.h>
+#include "r5900_rt.h"
+int tprog(R5900Ctx *c, uint32_t addr);
+uint8_t *rt_vu0_mem, *rt_vu1_mem;
+uint32_t rt_vu1_top, rt_vu1_itop, rt_vu0_itop;
+void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw) { (void)c; (void)qw; }
+void rt_fatal(R5900Ctx *c, const char *what, uint32_t pc, uint32_t value)
+{
+    (void)c; printf("fatal %s %x %x\n", what, pc, value);
+}
+int main(void)
+{
+    static R5900Ctx c;
+    static uint8_t mem[16384];
+    rt_vu1_mem = mem;
+    for (int k = 0; k < 2; k++) {                     /* twice: the count starts again at each call */
+        memset(&c.vu0, 0, sizeof c.vu0);
+        c.vu0.vi[2] = 50;
+        c.vu_backedges = 12345;
+        int r = tprog(&c, 0);
+        printf("r=%d n=%u vi1=%u tpc=%x\n", r, c.vu_backedges, c.vu0.vi[1] & 0xFFFFu, c.vu0.vi[26]);
+    }
+    return 0;
+}
+"""
+
+
+def _guard_run(tmp_path, prog, mode, limit):
+    code = to_bytes(prog)
+    src, _ = G.translate(code, [0], "tprog", "memory" if mode == "dynamic" else mode, vu=1,
+                         timing="dynamic" if mode == "dynamic" else "static", backedge_limit=limit)
+    d = tmp_path
+    (d / "tprog.c").write_text(src, newline="\n")
+    (d / "driver.c").write_text(GUARD_DRIVER, newline="\n")
+    rt = wsl_path(os.path.join(ROOT, "runtime"))
+    script = ("set -e\ncd %s\ngcc -O2 -std=gnu11 -ffp-contract=off -Wall -Wno-unused-label -I%s -I. -o t driver.c "
+              "tprog.c -lm\ntimeout 20 ./t\n" % (wsl_path(str(d)), rt))
+    (d / "run.sh").write_text(script, newline="\n")
+    p = subprocess.run(config.bash_argv(str(d / "run.sh")), env=dict(os.environ, MSYS_NO_PATHCONV="1"),
+                       capture_output=True)
+    assert p.returncode == 0, (p.stdout + p.stderr).decode(errors="replace")[-3000:]
+    lines = p.stdout.decode().split()
+    return src, [dict(f.split("=") for f in lines[k:k + 4]) for k in range(0, len(lines), 4)]
+
+
+@pytest.mark.wsl
+@pytest.mark.parametrize("mode", ["memory", "locals", "dynamic"])
+def test_runaway_guard_ends_an_endless_loop(tmp_path, mode):
+    # 0: vi1 += 1, vf1 += vf2   1: B back to 0   2: delay slot   3: E-bit (never reached)
+    prog = [(lo("IADDIU", it=1, is_=1, imm=1), up("ADD", 15, 1, 1, 2)),
+            (lo("B", imm=0 - 2), up("NOP")),
+            (LOWER_NOP, up("NOP")),
+            (LOWER_NOP, up("NOP", e=True)), (LOWER_NOP, up("NOP"))]
+    src, runs = _guard_run(tmp_path, prog, mode, 1000)
+    assert "MG_BACK(" in src and "runaway_:" in src
+    for r in runs:                                   # ended by the guard, the count = the limit + 1, the registers kept
+        assert r["r"] == "2" and r["n"] == "1001" and r["tpc"] in ("0", "1")    # TPC: in the loop
+        assert 1000 < int(r["vi1"]) < 5000 and r == runs[0]    # (one counted jump may close several iterations)
+
+
+@pytest.mark.wsl
+@pytest.mark.parametrize("mode", ["memory", "locals", "dynamic"])
+def test_runaway_guard_lets_a_finite_loop_end(tmp_path, mode):
+    # 0: vi1 += 1   1: IBNE vi1, vi2 (= 50) back to 0   2: delay slot   3: E-bit
+    prog = [(lo("IADDIU", it=1, is_=1, imm=1), up("NOP")),
+            (lo("IBNE", it=2, is_=1, imm=0 - 2), up("NOP")),
+            (LOWER_NOP, up("NOP")),
+            (LOWER_NOP, up("NOP", e=True)), (LOWER_NOP, up("NOP"))]
+    _, runs = _guard_run(tmp_path, prog, mode, 1000)
+    for r in runs:
+        assert r["r"] == "0" and r["vi1"] == "50" and 0 < int(r["n"]) < 50 and r["tpc"] == "5"
+    _, runs = _guard_run(tmp_path, prog, mode, 10)    # a limit below the loop's count ends it early
+    assert all(r["r"] == "2" and r["n"] == "11" and int(r["vi1"]) < 50 for r in runs)
+
+
+def test_runaway_guard_off_keeps_the_old_output():
+    prog = [(lo("IADDIU", it=1, is_=1, imm=1), up("NOP")), (lo("B", imm=0 - 2), up("NOP")), (LOWER_NOP, up("NOP")),
+            (LOWER_NOP, up("NOP", e=True)), (LOWER_NOP, up("NOP"))]
+    src, _ = G.translate(to_bytes(prog), [0], "tprog", vu=1, backedge_limit=0)
+    assert "MG_BACK" not in src and "vu_backedges" not in src and "hop < 65536" in src

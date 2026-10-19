@@ -18,8 +18,9 @@ How (all decided at translation time, nothing interpreted at run time):
      clamps only the others (caller's registers, raw copies).
   3. Output: one C function per entry with every VF/ACC/VI lane in a local (loaded at the start, stored at each exit
      only where the paths to that exit may have written it), the flag / Q producers as locals; a dispatcher
-     `int SYM(R5900Ctx *c, uint32_t addr)` (byte address of the entry, as VCALLMS passes it; returns 1 for an
-     unknown address) and `int SYM_is_code(const void *code, uint32_t nbytes)` (FNV-1a check of an uploaded copy).
+     `int SYM(R5900Ctx *c, uint32_t addr)` (byte address of the entry, as VCALLMS passes it; returns 0 when the program
+     ended, 1 for an unknown address, 2 when the runaway guard ended it) and
+     `int SYM_is_code(const void *code, uint32_t nbytes)` (FNV-1a check of an uploaded copy).
   VU data memory: LQ/SQ/ILW/ISW and the I/D/R forms on the 4 KB at rt_vu0_mem (quadword index & 0xFF; loads into VF
   take the FMAC pipe as MOVE, the stepped / loaded VI registers the integer pipe). An address with bit 0x400 (VU0's
   window on VU1's registers) is rt_fatal("vu0 data address in the VU1 register window", byte pc, address).
@@ -49,6 +50,11 @@ How (all decided at translation time, nothing interpreted at run time):
   pipeline timed at run time instead (timing="dynamic"): one node per instruction; a cycle counter and the ready
   cycle of each VF lane the function writes give the stalls, 4-entry histories (issue cycle, value) give the
   visible MAC / clip, single pending slots give Q / P - the same model, decided while running, with linear code.
+  Runaway guard (backedge_limit, default BACKEDGE_LIMIT; 0 = off): every retreating jump of the generated code (each
+  cycle of the instance graph has one) and every JR hop of the dispatcher adds 1 to c->vu_backedges (set to 0 when the
+  dispatcher starts); above the limit (MG_BACKEDGE_LIMIT, a -D can change it) the program ends there as at an E-bit
+  (the registers stored, TPC = the jump's target, flags / Q / P as at the entry) and the dispatcher returns 2, so a
+  program that would loop forever on unexpected data cannot hang its caller. c->vu_backedges after a call = its count.
   Not supported (refused with a message, never guessed): a branch in a delay slot, D/T bits,
   programs whose expansion does not converge; XGKICK / XTOP on VU0 (VU0 has neither).
 The output is code translated from the microcode it was generated from: generate it on the user's machine.
@@ -65,6 +71,7 @@ EFU_LAT = {"ESADD": 11, "ERSADD": 18, "ELENG": 18, "ERLENG": 24, "ESUM": 12, "ES
            "ERCPR": 12}                           # P visible this many cycles after issue (VU user's manual)
 MAX_NODES = 60000
 STATIC_NODES = 4000                                  # timing="auto": above this, run-time timing
+BACKEDGE_LIMIT = 1 << 16                             # runaway guard: backward jumps per program call (0 = no guard)
 SHADOWS = os.environ.get("MG_SHADOWS", "1") != "0"     # locals: an operand clamp once per value (<lane>_c), not per use
 
 
@@ -573,9 +580,10 @@ def _v(r, i):
 
 
 class Emit:
-    def __init__(self, prog, sym, code, mode="memory", vu=0, timing="static"):
+    def __init__(self, prog, sym, code, mode="memory", vu=0, timing="static", backedge_limit=None):
         if mode not in ("memory", "locals"):
             raise ValueError("mode is 'memory' or 'locals'")
+        self.backedge_limit = BACKEDGE_LIMIT if backedge_limit is None else int(backedge_limit)
         self.p = prog
         self.sym = sym
         self.code = code
@@ -757,6 +765,16 @@ class Emit:
         body = []
         targets = set()
         shin = shadow_flow(nodes, order, root, cin, set(vfl) | set(accl)) if self.shadows else {}
+        pos = {v: k for k, v in enumerate(order)}
+        n_back = 0
+
+        def go(t, k):
+            """a jump to node t from the k-th node; a retreating one (every cycle has one) is counted (runaway guard)"""
+            nonlocal n_back
+            if self.backedge_limit and pos[t] <= k:
+                n_back += 1
+                return "{ MG_BACK(0x%xu); goto N%d; }" % (nodes[t].m.index, t)
+            return "goto N%d;" % t
         for k, v in enumerate(order):
             n = nodes[v]
             b = io.StringIO()
@@ -775,22 +793,31 @@ class Emit:
                 if t is None:
                     self.exit(n, win[v] | _defs(n.m), b.write)
                 elif t != nxt:
-                    b.write("    goto N%d;\n" % t)
+                    b.write("    %s\n" % go(t, k))
                     targets.add(t)
             else:
                 (k1, t1), (k2, t2) = succ
                 if t1 is None or t2 is None:
                     raise Unsupported("0x%03x: conditional branch at the end of the program" % n.m.index)
-                b.write("    if (br_) goto N%d;\n" % t1)
+                b.write("    if (br_) %s\n" % go(t1, k))
                 targets.add(t1)
                 if t2 != nxt:
-                    b.write("    goto N%d;\n" % t2)
+                    b.write("    %s\n" % go(t2, k))
                     targets.add(t2)
             body.append((v, b.getvalue()))
         for v, s in body:
             if v in targets:
                 w("N%d:;" % v)
             w(s)
+        if n_back:                                     # runaway: the program ends here, as at an E-bit exit
+            w("runaway_:\n")
+            written = set()
+            for v in order:
+                written |= _defs(nodes[v].m)
+            self.store_regs(written, w)
+            if self.dyn:
+                w("    c->vu0.vi[18] = clipr;\n")
+            w("    return -2;\n")
         w("}\n")
         for name in self.undef:
             w("#undef %s\n" % name)
@@ -1119,6 +1146,22 @@ class Emit:
             self.dyn_post(n, tmp, w)
         w("    }\n")
 
+    def store_regs(self, written, w):
+        """the register file from the locals (locals mode) and the clip flag (static timing) - the runaway exit"""
+        for kind, r, i in sorted(written):
+            if self.mode != "locals" and kind in ("vf", "acc", "vi", "I"):
+                continue                               # already in the register file
+            if kind == "vf" and r:
+                w("    STF(c->vu0.vf[%d].w[%d], %s);\n" % (r, i, _v(r, i)))
+            elif kind == "acc":
+                w("    STF(c->vu0.acc.w[%d], acc%s);\n" % (i, XYZW[i]))
+            elif kind == "vi" and r:
+                w("    c->vu0.vi[%d] = vi%d;\n" % (r, r))
+            elif kind == "I":
+                w("    c->vu0.vi[21] = ireg;\n")
+            elif kind == "clip" and not self.dyn:
+                w("    c->vu0.vi[18] = clip;\n")
+
     def exit(self, n, written, w):
         st = n.exit_st
         if getattr(self, "dyn", False):                   # drain: the pending Q / P, the newest MAC / clip
@@ -1184,6 +1227,8 @@ class Emit:
           % (self.sym, len(self.code), h))
         w("#include <string.h>\n#include \"r5900_rt.h\"\n\n")
         w(PRELUDE.replace("rt_vu0_mem", "rt_vu0_mem" if self.vu == 0 else "rt_vu1_mem"))
+        if self.backedge_limit:
+            w(GUARD % self.backedge_limit)
         fns = []
         stats = []
         self.dyn_targets = set()
@@ -1200,12 +1245,20 @@ class Emit:
             w(src)
             todo += sorted(self.dyn_targets - done)
         w("int %s(R5900Ctx *c, uint32_t addr)\n{\n    int pc = (int)(addr >> 3), r;\n" % self.sym)
-        w("    for (int hop = 0; hop < 65536; hop++) {\n        switch (pc) {\n")
+        if self.backedge_limit:                           # the hops count as back-edges (a loop through JR)
+            w("    c->vu_backedges = 0;\n    for (int hop = 0; ; hop++) {\n        switch (pc) {\n")
+        else:
+            w("    for (int hop = 0; hop < 65536; hop++) {\n        switch (pc) {\n")
         for e, name in sorted(fns):
             w("        case 0x%x: r = %s(c); break;\n" % (e, name))
         w("        default:\n            if (!hop) return 1;\n")
         w("            rt_fatal(c, \"vu jr target\", 0, (uint32_t)pc);\n            return 0;\n        }\n")
-        w("        if (r < 0) return 0;\n        pc = r;\n    }\n    return 0;\n}\n\n")
+        if self.backedge_limit:
+            w("        if (r == -2) return 2;\n        if (r < 0) return 0;\n        pc = r;\n")
+            w("        if (++c->vu_backedges > MG_BACKEDGE_LIMIT) { c->vu0.vi[26] = (uint32_t)pc; return 2; }\n"
+              "    }\n}\n\n")
+        else:
+            w("        if (r < 0) return 0;\n        pc = r;\n    }\n    return 0;\n}\n\n")
         w("int %s_is_code(const void *code, uint32_t nbytes)\n{\n" % self.sym)
         w("    const unsigned char *p = (const unsigned char *)code;\n    uint64_t h = 0xCBF29CE484222325ull;\n")
         w("    if (nbytes != %du) return 0;\n" % len(self.code))
@@ -1282,14 +1335,24 @@ MG_INLINE u32 macl(u32 r, int lane)
 
 """
 
+GUARD = r"""/* runaway guard: a program call that takes more than MG_BACKEDGE_LIMIT backward jumps (and JR hops) ends there as at
+   an E-bit (TPC = the jump's target) and the dispatcher returns 2; c->vu_backedges = the count of the call */
+#ifndef MG_BACKEDGE_LIMIT
+#define MG_BACKEDGE_LIMIT %du
+#endif
+#define MG_BACK(tpc) do { if (__builtin_expect(++c->vu_backedges > MG_BACKEDGE_LIMIT, 0)) { c->vu0.vi[26] = (tpc); \
+        goto runaway_; } } while (0)
 
-def translate(code, entries, sym, mode="memory", vu=0, timing="static"):
+"""
+
+
+def translate(code, entries, sym, mode="memory", vu=0, timing="static", backedge_limit=None):
     """microcode bytes, entry instruction indices, C name -> (C source, [(entry, instances)]).
     mode "memory": the VU0 register file stays in R5900Ctx (each lane read / written there, like the EE runtime's
     macro mode - cheap on the Allegrex's D-cache); "locals": every lane in a C local (loaded at the start, stored at
     the exits) - fewer memory operations, more live values."""
     prog = decode_program(code)
-    return Emit(prog, sym, code, mode, vu, timing).file(entries)
+    return Emit(prog, sym, code, mode, vu, timing, backedge_limit).file(entries)
 
 
 # ---------------------------------------------------------------------------------------------- VIF0 chain
@@ -1404,6 +1467,8 @@ def main(argv=None):
     ap.add_argument("--mode", default="memory", choices=("memory", "locals"))
     ap.add_argument("--listing")
     ap.add_argument("--save-code")
+    ap.add_argument("--backedge-limit", type=int, default=BACKEDGE_LIMIT,
+                    help="runaway guard: backward jumps per call before the program is ended (0: no guard)")
     a = ap.parse_args(argv)
     if a.elf:
         if not a.chain:
@@ -1426,7 +1491,7 @@ def main(argv=None):
             for m in decode_program(code):
                 f.write(text(m) + "\n")
     try:
-        c_src, stats = translate(code, entries, a.sym, a.mode, a.vu)
+        c_src, stats = translate(code, entries, a.sym, a.mode, a.vu, backedge_limit=a.backedge_limit)
     except Unsupported as ex:
         print("cannot translate: %s" % ex)
         return 1
