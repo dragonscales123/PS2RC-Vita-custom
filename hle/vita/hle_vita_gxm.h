@@ -27,6 +27,7 @@ void hle_gxm_mem_free(SceUID uid);
 
 /* a Cg program compiled now (fragment: 1); a copy the caller keeps. NULL: the log has the compiler's messages */
 SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what);
+void hle_gxm_shader_stats(void);                  /* the shader cache's line in the log */
 /* a program registered with the patcher (NULL on failure) */
 SceGxmShaderPatcherId hle_gxm_register(const SceGxmProgram *p);
 

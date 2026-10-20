@@ -7,6 +7,9 @@
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <vitashark.h>
@@ -83,7 +86,76 @@ static void shark_log(const char *msg, shark_log_level level, int line)
         "warning" : "info", line, msg);
 }
 
-SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
+/* The compiled programs are kept on the memory card (VITA_DATA_DIR/shaders/<hash of the source>.gxp): a shader
+   compiled once, in any session, loads from there afterwards (no compile pause, and the compiler is not needed for
+   it). A file that is not a whole program (its own size field, sceGxmProgramCheck) is compiled again. */
+#ifndef VITA_DATA_DIR
+#define VITA_DATA_DIR "ux0:data/ps2rc/" HLE_PACK_NAME
+#endif
+#define SHC_DIR VITA_DATA_DIR "/shaders"
+#define SHC_TAG "shc1"                              /* (in the hash: a new tag disowns the old files) */
+static unsigned shc_loaded, shc_saved, shc_bad, shc_compiled, shc_failed, shark_restarts;
+static int shc_dir_made;
+static uint64_t shc_hash(const char *src, int fragment)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const char *t = SHC_TAG; *t; t++) h = (h ^ (uint8_t)*t) * 0x100000001b3ull;
+    h = (h ^ (uint8_t)(fragment ? 'f' : 'v')) * 0x100000001b3ull;
+    for (const char *t = src; *t; t++) h = (h ^ (uint8_t)*t) * 0x100000001b3ull;
+    return h;
+}
+static void shc_path(char *path, size_t n, uint64_t h)
+{
+    snprintf(path, n, SHC_DIR "/%016llx.gxp", (unsigned long long)h);
+}
+static SceGxmProgram *shc_load(uint64_t h)
+{
+    char path[256];
+    shc_path(path, sizeof path, h);
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    SceGxmProgram *p = NULL;
+    long n = (fseek(f, 0, SEEK_END) == 0) ? ftell(f) : -1;
+    if (n >= 32 && n <= (1 << 20) && fseek(f, 0, SEEK_SET) == 0 && (p = malloc((size_t)n)) &&
+        fread(p, 1, (size_t)n, f) == (size_t)n && sceGxmProgramGetSize(p) == (uint32_t)n && sceGxmProgramCheck(p) >= 0) {
+        fclose(f);
+        shc_loaded++;
+        return p;
+    }
+    fclose(f);
+    free(p);
+    if (shc_bad++ < 4) LOG("GXM: shader cache file %s is not a whole program: compiled again\n", path);
+    return NULL;
+}
+static void shc_save(uint64_t h, const SceGxmProgram *p, uint32_t size)
+{
+    if (!shc_dir_made) { sceIoMkdir(SHC_DIR, 0777); shc_dir_made = 1; }
+    char path[256], tmp[260];
+    shc_path(path, sizeof path, h);
+    snprintf(tmp, sizeof tmp, "%s~", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    size_t w = fwrite(p, 1, size, f);
+    if (fclose(f) == 0 && w == size) {
+        sceIoRemove(path);
+        if (sceIoRename(tmp, path) >= 0) { shc_saved++; return; }
+    }
+    sceIoRemove(tmp);
+}
+/* After a failed compile the compiler fails every later one at once ("fatal internal error" in a few ms, even for
+   programs it compiled before: device logs 10-20), so it is restarted after each failure (and the program tried once
+   more on the fresh one). */
+static int shark_restart(void)
+{
+    if (shark_restarts >= 64) return 0;
+    shark_restarts++;
+    shark_end();
+    int e = shark_init(NULL);
+    if (e < 0) { LOG("GXM: the shader compiler did not restart (%d)\n", e); return 0; }
+    shark_install_log_cb(shark_log);
+    return 1;
+}
+static SceGxmProgram *compile_now(const char *src, int fragment, uint32_t *out_size)
 {
     uint32_t size = (uint32_t)strlen(src);           /* in: the source length; out: the program size */
     SceGxmProgram *p = shark_compile_shader_extended(src, &size, fragment ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER,
@@ -91,9 +163,33 @@ SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
     SceGxmProgram *copy = p && size ? malloc(size) : NULL;
     if (copy) memcpy(copy, p, size);
     shark_clear_output();
-    if (!copy) LOG("GXM: the %s shader (%s) did not compile\n", what, fragment ? "fragment" : "vertex");
+    *out_size = size;
+    return copy;
+}
+
+SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
+{
+    uint64_t h = shc_hash(src, fragment);
+    SceGxmProgram *copy = shc_load(h);
+    if (copy) return copy;
+    uint32_t size = 0;
+    copy = compile_now(src, fragment, &size);
+    if (!copy && shark_restart()) {
+        LOG("GXM: the %s shader (%s) did not compile: the compiler restarted (%u), compiling it again\n", what,
+            fragment ? "fragment" : "vertex", shark_restarts);
+        copy = compile_now(src, fragment, &size);
+        if (!copy) shark_restart();                  /* (the next program on a fresh compiler too) */
+    }
+    if (copy) { shc_compiled++; shc_save(h, copy, size); }
+    else { shc_failed++; LOG("GXM: the %s shader (%s) did not compile\n", what, fragment ? "fragment" : "vertex"); }
     hle_plat_log_flush();
     return copy;
+}
+
+void hle_gxm_shader_stats(void)
+{
+    LOG("GXM shader cache: loaded %u, compiled %u (saved %u), failed %u, bad files %u; compiler restarts %u\n", shc_loaded,
+        shc_compiled, shc_saved, shc_failed, shc_bad, shark_restarts);
 }
 
 SceGxmShaderPatcherId hle_gxm_register(const SceGxmProgram *p)

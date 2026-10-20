@@ -261,6 +261,8 @@ static void status_update(int final)
             real > 0 ? 100.0 * game / real : 0.0, heap_kb, (unsigned)hle_where, hle_vita_pad_reads - reads0);
         reads0 = hle_vita_pad_reads;
         next_log = (int)real + 10;
+        static unsigned nlog;
+        if (final || ++nlog % 6 == 0) hle_gxm_shader_stats();   /* (once a minute) */
     }
     hle_vita_netlog_poll();                                   /* --netlog: the sender's news */
     text_publish();
