@@ -116,15 +116,19 @@ static SceGxmProgram *shc_load(uint64_t h)
     if (!f) return NULL;
     SceGxmProgram *p = NULL;
     long n = (fseek(f, 0, SEEK_END) == 0) ? ftell(f) : -1;
-    if (n >= 32 && n <= (1 << 20) && fseek(f, 0, SEEK_SET) == 0 && (p = malloc((size_t)n)) &&
-        fread(p, 1, (size_t)n, f) == (size_t)n && sceGxmProgramGetSize(p) == (uint32_t)n && sceGxmProgramCheck(p) >= 0) {
-        fclose(f);
-        shc_loaded++;
-        return p;
-    }
+    size_t got = 0;
+    uint32_t psz = 0;
+    int chk = 0;
+    if (n >= 32 && n <= (1 << 20) && fseek(f, 0, SEEK_SET) == 0 && (p = malloc((size_t)n)))
+        got = fread(p, 1, (size_t)n, f);
     fclose(f);
+    if (p && got == (size_t)n) {                     /* (the compiler's output can be longer than the program) */
+        psz = sceGxmProgramGetSize(p);
+        if (psz >= 32 && psz <= (uint32_t)n && (chk = sceGxmProgramCheck(p)) >= 0) { shc_loaded++; return p; }
+    }
     free(p);
-    if (shc_bad++ < 4) LOG("GXM: shader cache file %s is not a whole program: compiled again\n", path);
+    if (shc_bad++ < 4) LOG("GXM: shader cache file %s is not a whole program (file %ld bytes, read %u, program size %u, "
+                           "check %08x): compiled again\n", path, n, (unsigned)got, (unsigned)psz, (unsigned)chk);
     return NULL;
 }
 static void shc_save(uint64_t h, const SceGxmProgram *p, uint32_t size)
@@ -180,7 +184,11 @@ SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
         copy = compile_now(src, fragment, &size);
         if (!copy) shark_restart();                  /* (the next program on a fresh compiler too) */
     }
-    if (copy) { shc_compiled++; shc_save(h, copy, size); }
+    if (copy) {
+        shc_compiled++;
+        uint32_t psz = sceGxmProgramGetSize(copy);
+        shc_save(h, copy, psz >= 32 && psz <= size ? psz : size);
+    }
     else { shc_failed++; LOG("GXM: the %s shader (%s) did not compile\n", what, fragment ? "fragment" : "vertex"); }
     hle_plat_log_flush();
     return copy;
