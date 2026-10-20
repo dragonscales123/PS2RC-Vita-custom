@@ -314,6 +314,7 @@ typedef struct { uint32_t read; uint64_t vt; uint16_t m; uint8_t st[4]; } RepEv;
 static RepEv *rep;
 static size_t n_rep, rep_i;
 static char rep_name[200];
+static int rep_timed;                                         /* --replay-timed (below) */
 static void replay_load(void)
 {
     char path[300];
@@ -341,7 +342,6 @@ static void replay_load(void)
 /* --replay-timed FILE: the same recording applied by game time instead of read for read (as a --pad script: each
    change at the vtime it was made, whatever the read count; a run that drifts a few frames keeps the same inputs at
    the same game time - for a benchmark that compares builds) */
-static int rep_timed;
 static uint16_t replay_timed_read(uint8_t sticks[4])
 {
     static uint16_t m;
