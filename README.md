@@ -5,8 +5,8 @@
 <p align="center"><b>Join the community on Discord: <a href="https://discord.gg/wV8x46ZTDu">discord.gg/wV8x46ZTDu</a></b></p>
 
 > **Read [LICENSE](LICENSE) before you use the code.** This is free, source-available
-> software. You may use it for free and fork it to contribute back; publishing your own
-> builds or releases of this game's port is not allowed (see [Forks](#forks-and-other-games)).
+> software. You may use it, fork it, change it and share your work for free, as long as you
+> credit the original (see [Forks](#forks)).
 > **No game data is included here**, and none may ever be added: you bring a disc you legally own.
 
 PS2RC is a **converter**: it turns a PlayStation 2 game disc that you own into a game folder for the
@@ -38,9 +38,11 @@ player's own disc and never leaves it.
 
 - A disc image made from **a disc you legally own** (for the supported disc: the PAL disc named above, version
   2.01, as an ISO made with a PC drive).
-- A **PSP-2000 or PSP-3000** (64 MB of RAM) with custom firmware (ARK): the runtime uses the large user memory
-  partition, a small kernel-mode helper module and the Media Engine. Other models: Unknown. About 4 GB free on
-  the memory stick.
+- A **PSP-2000 or PSP-3000** (64 MB of RAM) with custom firmware (ARK) and ARK's extra memory on ("Use Extra
+  Memory"): the runtime uses the large user memory partition, a small kernel-mode helper module and the Media
+  Engine. The PSP Go also has 64 MB (untested). **The PSP-1000 is not supported**: it has 32 MB (24 MB for games)
+  and the converted game needs about 50 MB (translated code ~13 MB + the PS2's RAM ~28 MB + buffers); it shows a
+  "not supported" screen and returns to the menu. About 4 GB free on the memory stick.
 - A **64-bit Windows 10 (1809 or newer) or Windows 11** PC for the ready-made converter. From source the
   converter also runs on Linux and macOS with the pspdev toolchain.
 
@@ -61,7 +63,8 @@ file. Everything the converter makes stays on your PC: never share the folder it
 
 The PSP has no L2, R2, L3, R3 and no right stick. **SELECT is a modifier**: hold it and press a second
 button. SELECT itself still reaches the game as SELECT (the game changes the camera view when SELECT is
-pressed), so the view may change once when you press SELECT; press it again to get the view back.
+pressed), so the view may change once when you press SELECT; press it again to get the view back, or set
+`select_to_game=tap` (see below).
 
 | PSP | PS2 |
 |---|---|
@@ -80,6 +83,23 @@ pressed), so the view may change once when you press SELECT; press it again to g
 Port functions: **L + R + SELECT** shows or hides the frames-per-second counter (`show_fps` in the settings
 file sets it at start). HOME -> Exit returns to the PSP menu. Avoid L + R + Down + START: custom firmware uses it
 for its own menu.
+
+### Change the controls
+
+The table above is the built-in layout. Every PS2 button the PSP lacks can be moved to other buttons in
+`ps2rc.cfg` (section CONTROLS; the converter's settings page shows the same choices as lists). A combination is
+two or three buttons joined with `+`: `select start l r up down left right triangle circle cross square`.
+Examples:
+
+- `select_to_game=tap` - SELECT reaches the game only when pressed and released alone, so combinations no longer
+  change the camera view.
+- `map_l2=l+r` and `map_r2=r+square` - L2 on L and R together, R2 on R and Square.
+- `map_rstick=r+analog` - hold R and use the analog stick to move the right stick (camera, hydraulics).
+
+Other keys: `modifier` (`select`, `l`, `r` or `none`: the button the built-in combinations use), `map_l3`,
+`map_r3`, `map_l1`, `map_r1`, `map_select`, `map_start`. A value the game does not understand, two keys on the
+same buttons, L + R + SELECT, HOME or L + R + Down + START: that key keeps its built-in value. `session.log` shows
+the layout in effect in the line `controls: ...` and the reason for every value that was not used.
 
 ### What the game's button prompts mean on the PSP
 
@@ -238,18 +258,10 @@ skills and field notes for an AI coding agent), is
 [universal-ps2-recompiler](https://github.com/SandstoneDev/universal-ps2-recompiler). For general PSP
 development see [psp-developer](https://github.com/SandstoneDev/psp-developer).
 
-## Forks and other games
+## Forks
 
-The game this repository converts is **reserved** (the pack's `RESERVED.md` in `games/`; LICENSE, section
-2(e)). In short (the [LICENSE](LICENSE) has the exact terms):
-
-- you may fork this repository on GitHub **only to contribute back** (pull requests);
-- you may **not** publish your own releases or builds of a port of this game, or a modified game pack for it,
-  anywhere;
-- to port **other** games, use [universal-ps2-recompiler](https://github.com/SandstoneDev/universal-ps2-recompiler):
-  free, under the same licence.
-
-For work on other games, under the licence:
+You may fork this repository, change it and publish your fork and its releases under the licence. In short (the
+[LICENSE](LICENSE) has the exact terms):
 
 - everything you distribute must be **free**: no selling, renting, paywalls or
   subscriptions. Voluntary donations are fine as long as they gate nothing (no
@@ -262,17 +274,18 @@ For work on other games, under the licence:
   Community: https://discord.gg/wV8x46ZTDu
   ```
 
+- the start-up credit screen (the splash with the QR code) is a build option (`--no-splash` for the converter,
+  `SPLASH=0` for `mk/build.sh`): your fork may keep, change or remove it, as long as its README keeps the credit
+  above with the link to the original repository, https://github.com/SandstoneDev/PS2RC;
 - the PS2RC code in your fork stays under the PS2RC License; keep `LICENSE` and
   `NOTICE.md` with your source;
 - **never distribute game data**: no game files, no disc images, and nothing
   translated or built from a game (generated C, EBOOTs of a commercial game). Every
-  user builds from their own disc;
-- a game that SandstoneDev has declared reserved (a `RESERVED.md` notice in a
-  SandstoneDev repository, or on the community server) may not be ported in a
-  distributed fork.
+  user builds from their own disc.
 
-If you break the terms, your permission ends; SandstoneDev may restore it in writing. The start-up credit screen
-is a build option; you may keep, change or remove it.
+To port **other** games, [universal-ps2-recompiler](https://github.com/SandstoneDev/universal-ps2-recompiler) is the
+agent kit for it, free, under the same licence. If you break the terms, your permission ends; SandstoneDev may restore
+it in writing.
 
 ## Community
 
@@ -282,10 +295,57 @@ Contributions: read [CONTRIBUTING.md](CONTRIBUTING.md). Security problems: see
 [SECURITY.md](SECURITY.md). Other contact: GitHub issues, the Discord, or
 sandstonedevpsp@gmail.com.
 
+
 **Takedown policy.** Rightsholders can reach the maintainer through GitHub issues,
 the Discord or sandstonedevpsp@gmail.com. On a takedown or removal notice the named
 material is removed promptly and not published again (no re-uploads or mirrors);
 GitHub's DMCA process applies as usual. Details: [TAKEDOWN.md](TAKEDOWN.md).
+
+## Credits
+
+PS2RC is written by SandstoneDev. Thanks to the people and projects whose public work it uses or learned from. Each
+keeps its own licence; the licence texts and what exactly was used are in [NOTICE.md](NOTICE.md).
+
+People:
+
+- **DenielX** ([github.com/DenielX](https://github.com/DenielX/), YouTube
+  [@sp-pteam-indev6976](https://www.youtube.com/@sp-pteam-indev6976)) - for advice during development.
+- **mcidclan** ([github.com/mcidclan](https://github.com/mcidclan)) - PSP Media Engine research: the runtime's Media
+  Engine start-up follows the boot pattern of his
+  [me-feed-graphics-engine](https://github.com/mcidclan/me-feed-graphics-engine) (MIT), and his Media Engine samples
+  (memory map, spinlock, soft interrupts, DMA) and clock research shaped the Media Engine and overclock work.
+- **aap**: MIT-licensed code adapted in the game pack for the PS2 texture layout (texel order, transfer sizes,
+  palette order); its licence text is in the game pack's `NOTICE.md`.
+- The posters of the ps2dev forum thread
+  ["scePowerSetClockFrequency"](https://forums.ps2dev.org/viewtopic.php?t=7937) (2007): how the PSP's PLL, CPU and bus
+  clocks relate, and why memory-bound code gains less from a higher CPU clock.
+
+Used by PS2RC or shipped next to the converter as separate programs:
+
+- [pspdev](https://github.com/pspdev): the PSP toolchain (GCC, binutils, newlib) and PSPSDK;
+- [ARK custom firmware](https://github.com/PSP-Arkfive/ARK-5) ([ARK-4](https://github.com/PSP-Archive/ARK-4)): the
+  KUBridge / SystemControl calls and the overclock and extra-memory interfaces it offers to homebrew;
+- [FFmpeg](https://ffmpeg.org) (with libx264): intro movies, the animated menu icon and the menu music input;
+- [atracdenc](https://github.com/dcherednik/atracdenc): the menu music (ATRAC3 / ATRAC3plus);
+- [Qt for Python (PySide6)](https://www.pyside.org) and [Qt](https://www.qt.io): the converter window;
+- [Python](https://www.python.org), [pyelftools](https://github.com/eliben/pyelftools) and
+  [Pillow](https://python-pillow.org): the converter;
+- [DejaVu fonts](https://dejavu-fonts.github.io/): the text of the start-up screen.
+
+Studied as references (no code taken):
+
+- [PCSX2](https://pcsx2.net/): the reference emulator for bit-exact tests (through its PINE interface);
+- [PPSSPP](https://www.ppsspp.org/) and [pspautotests](https://github.com/hrydgard/pspautotests): the test emulator,
+  its source and hardware notes (GE, VFPU, movies);
+- [ps2sdk](https://github.com/ps2dev/ps2sdk): EE syscall numbers and the memory-card library's behaviour;
+- [Play!](https://github.com/jpd002/Play-): the semantics of the EE kernel's syscalls;
+- [PS2Recomp](https://github.com/ran-j/PS2Recomp) and [N64Recomp](https://github.com/N64Recomp/N64Recomp): static
+  recompiler designs, and the library signature-scan method PS2RC re-implements;
+- [ps2tek](https://psi-rockin.github.io/ps2tek/): PS2 hardware registers;
+- [psx-spx](https://problemkaputt.de/psx-spx.htm): the PlayStation sound hardware;
+- [uOFW](https://github.com/uofw/uofw), [vfpu-docs](https://github.com/pspdev/vfpu-docs),
+  [PSPTEK](http://daifukkat.su/docs/psptek/): PSP firmware interfaces, the VFPU and the hardware maps.
+
 
 ## Not affiliated
 
