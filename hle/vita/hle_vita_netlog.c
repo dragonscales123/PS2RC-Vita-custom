@@ -378,9 +378,10 @@ void hle_vita_netlog_start(const char *build_id)
     if (!host[0]) return;
     snprintf(build, sizeof build, "%s", build_id);
     for (char *c = build; *c; c++) if (*c == ' ') *c = '_';
-    if (sceNetInetPton(SCE_NET_AF_INET, host, &addr) != 1) { LOG("netlog: %s is not an IPv4 address; off\n", host); return; }
     int r = sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
     if (r < 0) { LOG("netlog: the net module did not load (%08x); off\n", (unsigned)r); return; }
+    /* (SceNet's functions, sceNetInetPton too, only after its module is loaded: before, the call crashed the run) */
+    if (sceNetInetPton(SCE_NET_AF_INET, host, &addr) != 1) { LOG("netlog: %s is not an IPv4 address; off\n", host); return; }
     void *pool = memalign(64, NETLOG_POOL);
     ring = malloc(RING_BYTES);
     out = malloc(OUT_BYTES);
