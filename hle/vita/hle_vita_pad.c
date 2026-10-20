@@ -335,8 +335,30 @@ static void replay_load(void)
         rep[n_rep++] = (RepEv){r, vt, (uint16_t)m, {(uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d}};
     }
     fclose(f);
-    LOG("pad: --replay-input: %u changes from %s (to read %u)\n", (unsigned)n_rep, path,
-        n_rep ? rep[n_rep - 1].read : 0);
+    LOG("pad: --replay-%s: %u changes from %s (to read %u, vtime %.3f s)\n", rep_timed ? "timed" : "input",
+        (unsigned)n_rep, path, n_rep ? rep[n_rep - 1].read : 0, n_rep ? (double)rep[n_rep - 1].vt / EE_HZ : 0.0);
+}
+/* --replay-timed FILE: the same recording applied by game time instead of read for read (as a --pad script: each
+   change at the vtime it was made, whatever the read count; a run that drifts a few frames keeps the same inputs at
+   the same game time - for a benchmark that compares builds) */
+static int rep_timed;
+static uint16_t replay_timed_read(uint8_t sticks[4])
+{
+    static uint16_t m;
+    static uint8_t st[4] = {0x80, 0x80, 0x80, 0x80};
+    static int ended;
+    while (rep_i < n_rep && rep[rep_i].vt <= hle_vtime) {
+        m = rep[rep_i].m;
+        memcpy(st, rep[rep_i].st, 4);
+        rep_i++;
+    }
+    if (rep_i == n_rep && !ended) {
+        ended = 1;
+        LOG("pad: --replay-timed: the recording ends at vtime %.3f s (frame %llu, read %u; recorded: read %u)\n",
+            (double)hle_vtime / EE_HZ, (unsigned long long)hle_frame, hle_vita_pad_reads, rep[n_rep - 1].read);
+    }
+    memcpy(sticks, st, 4);
+    return m;
 }
 static uint16_t replay_read(uint8_t sticks[4])
 {
@@ -368,7 +390,7 @@ uint16_t hle_plat_pad_read(uint8_t sticks[4])
     hle_vita_pad_reads++;
     double t = (double)hle_vtime / EE_HZ;
     uint16_t m;
-    if (rep) m = replay_read(sticks);
+    if (rep) m = rep_timed ? replay_timed_read(sticks) : replay_read(sticks);
     else if (in_mode == IN_SCRIPT || (in_mode == IN_MIX && t < script_end)) m = script_read(t, sticks);
     else m = live_read(sticks);
     rec_put(m, sticks);
@@ -393,6 +415,7 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
     else if (!strcmp(a, "--overlay")) hle_vita_overlay_on = atoi(v) != 0;
     else if (!strcmp(a, "--record-input")) snprintf(rec_name, sizeof rec_name, "%s", v);
     else if (!strcmp(a, "--replay-input")) snprintf(rep_name, sizeof rep_name, "%s", v);
+    else if (!strcmp(a, "--replay-timed")) { snprintf(rep_name, sizeof rep_name, "%s", v); rep_timed = 1; }
     else return 0;
     (*i)++;
     return 1;
