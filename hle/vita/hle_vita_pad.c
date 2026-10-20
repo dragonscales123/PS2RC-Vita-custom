@@ -306,12 +306,70 @@ static void rec_put(uint16_t m, const uint8_t st[4])
             st[1], st[2], st[3]);
 }
 
+/* --replay-input FILE (in the data folder): a --record-input recording played back read for read, as the host's
+   --replay-input does: the n-th pad read returns what the n-th read of the recorded session returned (the Vita's
+   controls off). The recording's vtime at a change is checked against this run's: the first difference is logged
+   (the run has left the recorded path from there on: a benchmark replay is then no longer the same run) */
+typedef struct { uint32_t read; uint64_t vt; uint16_t m; uint8_t st[4]; } RepEv;
+static RepEv *rep;
+static size_t n_rep, rep_i;
+static char rep_name[200];
+static void replay_load(void)
+{
+    char path[300];
+    snprintf(path, sizeof path, VITA_DATA_DIR "/%s", rep_name);
+    FILE *f = fopen(path, "r");
+    if (!f) { LOG("pad: --replay-input: cannot open %s\n", path); return; }
+    char line[160];
+    size_t cap = 0;
+    while (fgets(line, sizeof line, f)) {
+        unsigned r, m, a, b, c, d;
+        unsigned long long vt;
+        if (line[0] == '#' || sscanf(line, "%u %llu %x %x %x %x %x", &r, &vt, &m, &a, &b, &c, &d) != 7) continue;
+        if (n_rep == cap) {
+            RepEv *n = realloc(rep, (cap ? cap * 2 : 4096) * sizeof *rep);
+            if (!n) break;
+            rep = n;
+            cap = cap ? cap * 2 : 4096;
+        }
+        rep[n_rep++] = (RepEv){r, vt, (uint16_t)m, {(uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d}};
+    }
+    fclose(f);
+    LOG("pad: --replay-input: %u changes from %s (to read %u)\n", (unsigned)n_rep, path,
+        n_rep ? rep[n_rep - 1].read : 0);
+}
+static uint16_t replay_read(uint8_t sticks[4])
+{
+    static uint16_t m;
+    static uint8_t st[4] = {0x80, 0x80, 0x80, 0x80};
+    static int warned, ended;
+    while (rep_i < n_rep && rep[rep_i].read <= hle_vita_pad_reads) {
+        if (rep[rep_i].read == hle_vita_pad_reads && rep[rep_i].vt != hle_vtime && !warned) {
+            warned = 1;
+            LOG("pad: --replay-input: OUT OF STEP at read %u: recorded vtime %llu, this run %llu (frame %llu)\n",
+                hle_vita_pad_reads, (unsigned long long)rep[rep_i].vt, (unsigned long long)hle_vtime,
+                (unsigned long long)hle_frame);
+        }
+        m = rep[rep_i].m;
+        memcpy(st, rep[rep_i].st, 4);
+        rep_i++;
+    }
+    if (rep_i == n_rep && !ended) {
+        ended = 1;
+        LOG("pad: --replay-input: the recording ends at read %u (frame %llu)%s\n", hle_vita_pad_reads,
+            (unsigned long long)hle_frame, warned ? "" : ", in step all the way");
+    }
+    memcpy(sticks, st, 4);
+    return m;
+}
+
 uint16_t hle_plat_pad_read(uint8_t sticks[4])
 {
     hle_vita_pad_reads++;
     double t = (double)hle_vtime / EE_HZ;
     uint16_t m;
-    if (in_mode == IN_SCRIPT || (in_mode == IN_MIX && t < script_end)) m = script_read(t, sticks);
+    if (rep) m = replay_read(sticks);
+    else if (in_mode == IN_SCRIPT || (in_mode == IN_MIX && t < script_end)) m = script_read(t, sticks);
     else m = live_read(sticks);
     rec_put(m, sticks);
     return m;
@@ -334,6 +392,7 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
     else if (!strcmp(a, "--stick-mode")) wide = strcmp(v, "analog") != 0;
     else if (!strcmp(a, "--overlay")) hle_vita_overlay_on = atoi(v) != 0;
     else if (!strcmp(a, "--record-input")) snprintf(rec_name, sizeof rec_name, "%s", v);
+    else if (!strcmp(a, "--replay-input")) snprintf(rep_name, sizeof rep_name, "%s", v);
     else return 0;
     (*i)++;
     return 1;
@@ -341,6 +400,11 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
 
 int hle_vita_pad_setup(void)
 {
+    if (rep_name[0]) {
+        replay_load();
+        if (rep) in_mode = IN_SCRIPT;                 /* (the Vita's controls off; no --pad presses either) */
+        n_pad_ev = rep ? 0 : n_pad_ev;
+    }
     if (in_mode == IN_DEFAULT) in_mode = n_pad_ev ? IN_SCRIPT : IN_LIVE;
     if (in_mode == IN_LIVE && n_pad_ev) LOG("pad: --input live: the --pad script (%d presses) is ignored\n", n_pad_ev);
     live_on = in_mode != IN_SCRIPT;
