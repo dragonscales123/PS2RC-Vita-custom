@@ -94,7 +94,7 @@ static void shark_log(const char *msg, shark_log_level level, int line)
 #endif
 #define SHC_DIR VITA_DATA_DIR "/shaders"
 #define SHC_TAG "shc1"                              /* (in the hash: a new tag disowns the old files) */
-static unsigned shc_loaded, shc_saved, shc_bad, shc_compiled, shc_failed, shark_restarts;
+static unsigned shc_loaded, shc_saved, shc_bad, shc_compiled, shc_failed;
 static int shc_dir_made;
 static uint64_t shc_hash(const char *src, int fragment)
 {
@@ -147,18 +147,10 @@ static void shc_save(uint64_t h, const SceGxmProgram *p, uint32_t size)
     sceIoRemove(tmp);
 }
 /* After a failed compile the compiler fails every later one at once ("fatal internal error" in a few ms, even for
-   programs it compiled before: device logs 10-20), so it is restarted after each failure (and the program tried once
-   more on the fresh one). */
-static int shark_restart(void)
-{
-    if (shark_restarts >= 64) return 0;
-    shark_restarts++;
-    shark_end();
-    int e = shark_init(NULL);
-    if (e < 0) { LOG("GXM: the shader compiler did not restart (%d)\n", e); return 0; }
-    shark_install_log_cb(shark_log);
-    return 1;
-}
+   programs it compiled before: device log 1019-2258). Restarting it (shark_end / shark_init) crashed inside the
+   reloaded compiler with the game memory partition full (core dump 1020-0758), so it is not restarted: a failure is
+   logged, and the packs keep their sources away from what failed (see the shader cache above: a program compiled once
+   is not compiled again). */
 static SceGxmProgram *compile_now(const char *src, int fragment, uint32_t *out_size)
 {
     uint32_t size = (uint32_t)strlen(src);           /* in: the source length; out: the program size */
@@ -178,12 +170,6 @@ SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
     if (copy) return copy;
     uint32_t size = 0;
     copy = compile_now(src, fragment, &size);
-    if (!copy && shark_restart()) {
-        LOG("GXM: the %s shader (%s) did not compile: the compiler restarted (%u), compiling it again\n", what,
-            fragment ? "fragment" : "vertex", shark_restarts);
-        copy = compile_now(src, fragment, &size);
-        if (!copy) shark_restart();                  /* (the next program on a fresh compiler too) */
-    }
     if (copy) {
         shc_compiled++;
         uint32_t psz = sceGxmProgramGetSize(copy);
@@ -196,8 +182,8 @@ SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
 
 void hle_gxm_shader_stats(void)
 {
-    LOG("GXM shader cache: loaded %u, compiled %u (saved %u), failed %u, bad files %u; compiler restarts %u\n", shc_loaded,
-        shc_compiled, shc_saved, shc_failed, shc_bad, shark_restarts);
+    LOG("GXM shader cache: loaded %u, compiled %u (saved %u), failed %u, bad files %u\n", shc_loaded, shc_compiled,
+        shc_saved, shc_failed, shc_bad);
 }
 
 SceGxmShaderPatcherId hle_gxm_register(const SceGxmProgram *p)
