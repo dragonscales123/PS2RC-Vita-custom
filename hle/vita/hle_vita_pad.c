@@ -286,6 +286,7 @@ static uint16_t live_read(uint8_t sticks[4])
 static FILE *rec_f;                                           /* --record-input */
 static char rec_name[200];
 void hle_vita_input_flush(void) { if (rec_f) fflush(rec_f); }   /* once a second (hle_vita.c) and at the end */
+const char *hle_vita_input_file(void) { return rec_f ? rec_name : NULL; }   /* the recording (--netlog sends it) */
 static void rec_put(uint16_t m, const uint8_t st[4])
 {
     static uint16_t lm;

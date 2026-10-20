@@ -13,7 +13,8 @@
  * --no-idle-skip, --mainloop-limit N, --clock MHZ (CPU, default 444); the input (hle_vita_pad.c): --input
  * script|live|mix (default: script with --pad, else live), --no-live-pad (= --input script), --pad-map SRC=PS2,...,
  * --deadzone N, --stick-mode wide|analog. Without a --pad script the Vita's controls play and there is no run time
- * limit unless --max-seconds is given (600 s otherwise).
+ * limit unless --max-seconds is given (600 s otherwise). --netlog IP:PORT: run.log, a heartbeat and the files the run
+ * writes, live to a PC over Wi-Fi (hle_vita_netlog.c; off without it).
  */
 #include <psp2/ctrl.h>
 #include <psp2/display.h>
@@ -32,6 +33,7 @@
 #include "hle_memcard.h"
 #include "hle_vita_gxm.h"
 #include "hle_vita_pad.h"
+#include "hle_vita_netlog.h"
 
 #ifndef HLE_BUILD_ID
 #define HLE_BUILD_ID "DEV"                                    /* mk/build.sh vita sets it */
@@ -244,6 +246,7 @@ static void status_update(int final)
     fb_textf(4, GREY, "VBLANKS PER REAL S %.1f (60 = FULL SPEED)", wr > 0 ? wf / wr : 0.0);
     struct mallinfo mi = mallinfo();
     unsigned heap_kb = (unsigned)(mi.uordblks >> 10), heap_max_kb = (unsigned)(_newlib_heap_size_user >> 10);
+    hle_vita_heap_kb = heap_kb;                               /* (the --netlog heartbeat) */
     fb_textf(5, heap_kb > heap_max_kb - heap_max_kb / 16 ? RED : GREY, "HEAP %u / %u KB", heap_kb, heap_max_kb);
     extern const char *hle_pack_renderer(void) __attribute__((weak));   /* which renderer draws: no silent fallback */
     if (hle_pack_renderer) {
@@ -259,6 +262,7 @@ static void status_update(int final)
         reads0 = hle_vita_pad_reads;
         next_log = (int)real + 10;
     }
+    hle_vita_netlog_poll();                                   /* --netlog: the sender's news */
     text_publish();
     hle_plat_log_flush();                                     /* a crash loses at most a second of log */
     { extern void hle_vita_input_flush(void); hle_vita_input_flush(); }   /* --record-input likewise */
@@ -269,7 +273,13 @@ static void status_update(int final)
 static volatile int log_busy;
 static void log_lock(void) { while (__atomic_test_and_set(&log_busy, __ATOMIC_ACQUIRE)) __asm__ volatile("yield"); }
 static void log_unlock(void) { __atomic_clear(&log_busy, __ATOMIC_RELEASE); }
-void hle_plat_log_write(const char *s, size_t n) { log_lock(); if (logf_) fwrite(s, 1, n, logf_); log_unlock(); }
+void hle_plat_log_write(const char *s, size_t n)
+{
+    log_lock();
+    if (logf_) fwrite(s, 1, n, logf_);
+    if (hle_vita_netlog_on) hle_vita_netlog_put(s, n);       /* --netlog: a copy for the PC */
+    log_unlock();
+}
 void hle_plat_log_flush(void) { log_lock(); if (logf_) fflush(logf_); log_unlock(); }
 
 /* newlib's assert (it aborts, and the crash screen hides everything): no printf here, the heap may be gone */
@@ -282,6 +292,10 @@ void __assert_func(const char *file, int line, const char *func, const char *exp
     if (logf_) {
         for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) fputs(parts[i], logf_);
         fflush(logf_);
+    }
+    if (hle_vita_netlog_on) {                                 /* --netlog: the PC sees it too (no lock: the end) */
+        for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) hle_vita_netlog_put(parts[i], strlen(parts[i]));
+        hle_vita_netlog_finish(NULL, 3000);
     }
     hle_vita_overlay_on = 1;
     fb_text(6, RED, "ASSERT FAILED (SEE RUN.LOG):");
@@ -323,7 +337,9 @@ int hle_plat_write_file(const char *name, const void *data, size_t n)
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
     size_t w = fwrite(data, 1, n, f);
-    return fclose(f) == 0 && w == n ? 0 : -1;
+    int ok = fclose(f) == 0 && w == n;
+    if (ok && hle_vita_netlog_on) hle_vita_netlog_file(name);   /* --netlog: sent to the PC as well */
+    return ok ? 0 : -1;
 }
 
 /* ------------------------------------------------------------------ input: hle_vita_pad.c (hle_plat_pad_read) */
@@ -430,6 +446,10 @@ void hle_plat_exit(int code)
     hle_plat_log_flush();
     if (logf_) fclose(logf_);
     logf_ = NULL;
+    if (hle_vita_netlog_on) {                                 /* --netlog: the rest of the log and the input file */
+        extern const char *hle_vita_input_file(void);
+        hle_vita_netlog_finish(hle_vita_input_file(), 15000);
+    }
     hle_vita_overlay_on = 1;                                  /* the end screen whatever the toggle */
     fb_textf(7, code == 0 ? GREEN : RED, "FINISHED (CODE %d). RESULTS IN UX0:DATA/PS2RC", code);
     fb_text(8, WHITE, "PRESS START TO QUIT");
@@ -503,6 +523,7 @@ static void read_args(void)
         else if (!strcmp(a, "--mainloop-limit") && v) hle_opt_mainloop_limit = strtoull(argv[++i], 0, 10);
         else if (!strcmp(a, "--verbose") && v) hle_verbose = atoi(argv[++i]);
         else if (hle_vita_pad_arg(argc, argv, &i)) ;              /* --pad, --input, --pad-map, ... */
+        else if (hle_vita_netlog_arg(argc, argv, &i)) ;           /* --netlog IP:PORT */
         else if (!strcmp(a, "--paced")) paced = 1;
         else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */
         else if (!strcmp(a, "--memcard") && v) {             /* another card folder in the data folder (benchmark runs
@@ -590,6 +611,7 @@ static int app_main(void)
     if (xbar_mhz > 0) scePowerSetGpuXbarClockFrequency(xbar_mhz);    /* them with --gpuclock 0 / --xbarclock 0) */
     LOG("PS2RC Vita build %d (%s), pack %s, data %s, ARM clock %d MHz (asked %d)\n", HLE_BUILD_NUM, HLE_BUILD_ID, HLE_PACK_NAME,
         VITA_DATA_DIR, scePowerGetArmClockFrequency(), clock_mhz);
+    hle_vita_netlog_start(HLE_BUILD_ID);                      /* --netlog only */
     LOG("VITA: bus %d MHz, GPU %d MHz (asked %d), GPU crossbar %d MHz (asked %d)\n", scePowerGetBusClockFrequency(),
         scePowerGetGpuClockFrequency(), gpu_mhz, scePowerGetGpuXbarClockFrequency(), xbar_mhz);
     LOG("VITA: coroutine stacks carved from the thread stack: %u KB%s\n",
