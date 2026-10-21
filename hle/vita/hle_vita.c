@@ -93,22 +93,28 @@ static const uint8_t font_rows[][5] = {
     {0,0,0,0,2},{5,1,2,4,5},{0,2,0,2,0},{1,1,2,4,4},{0,0,7,0,0},{1,2,2,2,1},{4,2,2,2,4},{0,2,7,2,0},{0,7,0,7,0},
     {0,0,0,2,4},{0,0,0,0,7},
 };
-#define SC 4                                                  /* pixels per font pixel */
-static void fb_fill(int y0, int h, uint32_t abgr)
+#define SC 3                                                  /* pixels per font pixel */
+#define CW (4 * SC)                                           /* a character's advance */
+#define LH (5 * SC + 4)                                       /* a line's height */
+#define MX 4                                                  /* the margin from the screen's top left corner */
+static void fb_fill(int y0, int h, int w, uint32_t abgr)
 {
     for (int y = y0; y < y0 + h && y < FB_H; y++)
-        for (int x = 0; x < FB_W; x++) fb[y * FB_W + x] = abgr;
+        for (int x = 0; x < FB_W; x++) fb[y * FB_W + x] = x < w ? abgr : 0;
 }
 int hle_vita_overlay_on = 1;                                  /* the status text drawn (a tap on the picture toggles) */
 int hle_vita_overlay_h;                                       /* the rows the text reaches (the overlay drawn) */
+/* a line of text in the top left corner on a translucent band as wide as the text; "" clears the line */
 static void fb_text(int line, uint32_t abgr, const char *s)
 {
-    if (!fb || line < 0 || line > 18) return;
-    int y0 = 16 + line * 28;
-    if (y0 + 28 > hle_vita_overlay_h) hle_vita_overlay_h = y0 + 28;
-    fb_fill(y0, 28, 0xA0000000u);                             /* a translucent band under the text */
+    if (!fb || line < 0 || line > 24) return;
+    int y0 = MX + line * LH, n = (int)strlen(s), maxc = (FB_W - 2 * MX) / CW;
+    if (n > maxc) n = maxc;
+    if (y0 + LH > hle_vita_overlay_h) hle_vita_overlay_h = y0 + LH;
+    fb_fill(y0, LH, n ? 2 * MX + n * CW - SC : 0, 0xA0000000u);
     fb_dirty = 1;
-    for (int col = 0; *s && col < 59; s++, col++) {
+    y0 += 2;
+    for (int col = 0; *s && col < maxc; s++, col++) {
         char ch = (*s >= 'a' && *s <= 'z') ? (char)(*s - 32) : *s;
         const char *p = strchr(font_chars, ch);
         if (!p || !ch) continue;
@@ -118,7 +124,7 @@ static void fb_text(int line, uint32_t abgr, const char *s)
                 if (g[r] & (4 >> b))
                     for (int yy = 0; yy < SC; yy++)
                         for (int xx = 0; xx < SC; xx++)
-                            fb[(y0 + r * SC + yy) * FB_W + 16 + col * 16 + b * SC + xx] = abgr;
+                            fb[(y0 + r * SC + yy) * FB_W + MX + col * CW + b * SC + xx] = abgr;
     }
 }
 static void fb_textf(int line, uint32_t abgr, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
@@ -251,17 +257,25 @@ static void status_update(int final)
     double wr = (us - win_us) / 1e6, wg = (double)(hle_vtime - win_vt) / EE_HZ;
     uint64_t wf = hle_frame - win_fr;
     if (wr >= 10.0) { win_us = us; win_vt = hle_vtime; win_fr = hle_frame; }
-    fb_textf(2, WHITE, "REAL %.0f S   GAME %.1f S   FRAME %llu", real, game, (unsigned long long)hle_frame);
-    fb_textf(3, GREEN, "SPEED %.1f%% (WHOLE RUN %.1f%%)", wr > 0 ? 100.0 * wg / wr : 0.0, real > 0 ? 100.0 * game / real : 0.0);
-    fb_textf(4, GREY, "VBLANKS PER REAL S %.1f (60 = FULL SPEED)", wr > 0 ? wf / wr : 0.0);
+    /* RUN: real s / the run limit; GAME: virtual s; SPEED: the last 10 s / the whole run / vblanks per real s (60 = full
+       speed); HEAP: of the newlib heap. The renderer only when it is not the GPU (a fallback or an error) */
+    if (hle_max_seconds >= (1 << 30))
+        fb_textf(1, WHITE, "RUN: %.0fs  GAME: %.1fs  FRAME: %llu", real, game, (unsigned long long)hle_frame);
+    else
+        fb_textf(1, WHITE, "RUN: %.0fs / %ds  GAME: %.1fs  FRAME: %llu", real, hle_max_seconds, game,
+                 (unsigned long long)hle_frame);
     struct mallinfo mi = mallinfo();
     unsigned heap_kb = (unsigned)(mi.uordblks >> 10), heap_max_kb = (unsigned)(_newlib_heap_size_user >> 10);
     hle_vita_heap_kb = heap_kb;                               /* (the --netlog heartbeat) */
-    fb_textf(5, heap_kb > heap_max_kb - heap_max_kb / 16 ? RED : GREY, "HEAP %u / %u KB", heap_kb, heap_max_kb);
+    fb_textf(2, heap_kb > heap_max_kb - heap_max_kb / 16 ? RED : GREEN, "SPEED: %.1f%% / %.1f%% / %.1f  HEAP: %.1f%%",
+             wr > 0 ? 100.0 * wg / wr : 0.0, real > 0 ? 100.0 * game / real : 0.0, wr > 0 ? wf / wr : 0.0,
+             heap_max_kb ? 100.0 * heap_kb / heap_max_kb : 0.0);
     extern const char *hle_pack_renderer(void) __attribute__((weak));   /* which renderer draws: no silent fallback */
     if (hle_pack_renderer) {
         const char *rn = hle_pack_renderer();
-        fb_textf(6, !strncmp(rn, "GPU STARTING", 12) ? GREY : strncmp(rn, "GPU", 3) ? RED : GREEN, "RENDERER: %s", rn);
+        static int shown;
+        if (!strncmp(rn, "GPU", 3) && strncmp(rn, "GPU STARTING", 12)) { if (shown) fb_text(3, WHITE, ""), shown = 0; }
+        else fb_textf(3, !strncmp(rn, "GPU STARTING", 12) ? GREY : RED, "RENDERER: %s", rn), shown = 1;
     }
     if (real >= next_log || final) {
         extern unsigned hle_vita_pad_reads;                   /* where the game is: a hang shows as one loop, no reads */
@@ -663,8 +677,6 @@ static int app_main(void)
         fb_textf(3, RED, "OR %s/DISC/DISC.ISO", VITA_DATA_DIR);
         hle_plat_exit(4);
     }
-    if (hle_max_seconds >= (1 << 30)) fb_textf(1, GREY, "ARM %d MHZ   NO RUN LIMIT", scePowerGetArmClockFrequency());
-    else fb_textf(1, GREY, "ARM %d MHZ   RUN LIMIT %d S", scePowerGetArmClockFrequency(), hle_max_seconds);
     LOG("disc map ready (%.1f s)\n", hle_host_seconds());
     hle_set_vcallms_mode(hle_opt_vcallms);
     hle_pz_init();
