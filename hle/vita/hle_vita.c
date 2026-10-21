@@ -9,7 +9,7 @@
  *                      (--memcard <folder>: another folder in the data folder as slot 1)
  * Outputs there: run.log (the core's log) and results.txt (the timing summary). The screen shows a status block:
  * real time, game (virtual) time, their ratio over the last 10 s and the whole run, vblanks per second.
- * Options in args.txt: --max-seconds N, --max-frames N, --verbose N, --pad T0-T1:MASK[@XX,YY],..., --paced,
+ * Options in args.txt: --max-seconds N, --max-frames N, --verbose N, --pad T0-T1:MASK[@XX,YY],..., --paced, --pacelag MS,
  * --no-idle-skip, --mainloop-limit N, --clock MHZ (CPU, default 444); the input (hle_vita_pad.c): --input
  * script|live|mix (default: script with --pad, else live), --no-live-pad (= --input script), --pad-map SRC=PS2,...,
  * --deadzone N, --stick-mode wide|analog. Without a --pad script the Vita's controls play and there is no run time
@@ -62,11 +62,21 @@ uint64_t hle_plat_pace_now_us(void)
     return n > 0 ? (uint64_t)n : 0u;
 }
 void hle_plat_pace_adjust(int64_t us) { pace_shift_us += us; }
+/* --paced: never ahead of real time. Lag beyond --pacelag ms (default 50) is forgiven (the pacing clock moved back), so
+   a stretch that runs faster than real time after a slow one is held to 100 % instead of catching up; 0 = the old
+   behaviour (the whole run's lag kept, no cap until virtual time catches up with the real clock) */
+static int pace_lag_ms = 50;
+static uint64_t pace_forgiven_us;
 void hle_plat_pace(uint64_t vtime)
 {
     if (!paced) return;
     uint64_t due = vtime * 1000000ull / EE_HZ, now = hle_plat_pace_now_us();
     if (due > now) sceKernelDelayThread((SceUInt)(due - now));
+    else if (pace_lag_ms > 0 && now - due > (uint64_t)pace_lag_ms * 1000u) {
+        uint64_t f = now - due - (uint64_t)pace_lag_ms * 1000u;
+        pace_shift_us += (int64_t)f;
+        pace_forgiven_us += f;
+    }
 }
 
 /* ------------------------------------------------------------------ status screen: a 960x544 framebuffer, a 3x5 font */
@@ -263,6 +273,8 @@ static void status_update(int final)
         next_log = (int)real + 10;
         static unsigned nlog;
         if (final || ++nlog % 6 == 0) hle_gxm_shader_stats();   /* (once a minute) */
+        if (paced && (final || nlog % 6 == 0)) LOG("VITA: --paced, lag forgiven %.1f s (--pacelag %d ms)\n",
+                                                   pace_forgiven_us / 1e6, pace_lag_ms);
     }
     hle_vita_netlog_poll();                                   /* --netlog: the sender's news */
     text_publish();
@@ -527,6 +539,7 @@ static void read_args(void)
         else if (hle_vita_pad_arg(argc, argv, &i)) ;              /* --pad, --input, --pad-map, ... */
         else if (hle_vita_netlog_arg(argc, argv, &i)) ;           /* --netlog IP:PORT */
         else if (!strcmp(a, "--paced")) paced = 1;
+        else if (!strcmp(a, "--pacelag") && v) pace_lag_ms = atoi(argv[++i]);
         else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */
         else if (!strcmp(a, "--memcard") && v) {             /* another card folder in the data folder (benchmark runs
                                                                  on an empty card, the player's saves untouched) */
