@@ -532,11 +532,18 @@ static void read_args(void)
     size_t n = fread(buf, 1, sizeof buf - 1, f);
     fclose(f);
     buf[n] = 0;
-    char *argv[64];
-    int argc = 0;
-    for (char *p = strtok(buf, " \t\r\n"); p && argc < 64; p = strtok(NULL, " \t\r\n")) argv[argc++] = p;
+    static char *argv[512];
+    int argc = 0, dropped = 0;
+    for (char *p = strtok(buf, " \t\r\n"); p; p = strtok(NULL, " \t\r\n")) {
+        if (argc < 512) argv[argc++] = p;
+        else dropped++;
+    }
+    if (dropped) {                                    /* never silently: an option cut off looks like one not given */
+        LOG("args.txt: %d words past the first 512 ignored\n", dropped);
+        fb_textf(4, RED, "ARGS.TXT: %d WORDS IGNORED (OVER 512)", dropped);
+    }
     {   /* the options in the log (a --pad script by its length) */
-        char line[512];
+        static char line[8192];
         int o = snprintf(line, sizeof line, "args.txt:");
         for (int i = 0; i < argc && o < (int)sizeof line - 40; i++) {
             if (i > 0 && !strcmp(argv[i - 1], "--pad")) o += snprintf(line + o, sizeof line - o, " (%u chars)", (unsigned)strlen(argv[i]));
