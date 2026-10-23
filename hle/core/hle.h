@@ -277,6 +277,9 @@ void hle_pack_vcallms(R5900Ctx *c, uint32_t pc, uint32_t addr) __attribute__((we
 void hle_pack_trace(const char *name, uint32_t addr, R5900Ctx *c, int flags, int leave) __attribute__((weak));
                                          /* TRACE flags other than 1 / 8: the pack's debug views */
 int hle_pack_host_arg(int argc, char **argv, int *i) __attribute__((weak));   /* host harness options of the pack */
+const char *hle_pack_default_args(void) __attribute__((weak));   /* Vita: the pack's default options (one line, read
+                                         before args.txt, which overrides them): a game's platform choices (--paced,
+                                         --aspect) without a generic core default */
 void hle_pack_hitch_report(void) __attribute__((weak));   /* hitch report lines of the pack's timed hooks */
 /* graphics DMA (the pack's renderer boundary): every piece of data the DMAC sends to VIF0 (ch 0), VIF1 (1) or the
    GIF (2), in order - tag = the chain tag when the channel has TTE set (its upper 64 bits are VIF codes), else NULL;

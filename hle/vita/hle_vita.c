@@ -9,7 +9,7 @@
  *                      (--memcard <folder>: another folder in the data folder as slot 1)
  * Outputs there: run.log (the core's log) and results.txt (the timing summary). The screen shows a status block:
  * real time, game (virtual) time, their ratio over the last 10 s and the whole run, vblanks per second.
- * Options in args.txt: --max-seconds N, --max-frames N, --verbose N, --pad T0-T1:MASK[@XX,YY],..., --paced, --pacelag MS,
+ * Options in args.txt: --max-seconds N, --max-frames N, --verbose N, --pad T0-T1:MASK[@XX,YY],..., --paced [1|0], --pacelag MS,
  * --no-idle-skip, --mainloop-limit N, --clock MHZ (CPU, default 444); the input (hle_vita_pad.c): --input
  * script|live|mix (default: script with --pad, else live), --no-live-pad (= --input script), --pad-map SRC=PS2,...,
  * --deadzone N, --stick-mode wide|analog. Without a --pad script the Vita's controls play and there is no run time
@@ -532,20 +532,28 @@ static int load_elf(const char *path, uint32_t *entry)
     return 1;
 }
 
-/* args.txt: one line of options, split on blanks */
+/* args.txt: one line of options, split on blanks; the pack's default options (hle_pack_default_args) before them, so
+   args.txt overrides them */
 static void read_args(void)
 {
-    static char buf[16384];
-    FILE *f = fopen(VITA_DATA_DIR "/args.txt", "r");
-    if (!f) return;
-    size_t n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    buf[n] = 0;
+    static char buf[16384], dbuf[1024];
     static char *argv[512];
     int argc = 0, dropped = 0;
-    for (char *p = strtok(buf, " \t\r\n"); p; p = strtok(NULL, " \t\r\n")) {
-        if (argc < 512) argv[argc++] = p;
-        else dropped++;
+    if (hle_pack_default_args && hle_pack_default_args()) {
+        snprintf(dbuf, sizeof dbuf, "%s", hle_pack_default_args());
+        LOG("pack default options: %s\n", dbuf);
+        for (char *p = strtok(dbuf, " \t\r\n"); p && argc < 512; p = strtok(NULL, " \t\r\n")) argv[argc++] = p;
+    }
+    int nd = argc;                                    /* (args.txt's words from here) */
+    FILE *f = fopen(VITA_DATA_DIR "/args.txt", "r");
+    if (f) {
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        for (char *p = strtok(buf, " \t\r\n"); p; p = strtok(NULL, " \t\r\n")) {
+            if (argc < 512) argv[argc++] = p;
+            else dropped++;
+        }
     }
     if (dropped) {                                    /* never silently: an option cut off looks like one not given */
         LOG("args.txt: %d words past the first 512 ignored\n", dropped);
@@ -554,7 +562,7 @@ static void read_args(void)
     {   /* the options in the log (a --pad script by its length) */
         static char line[8192];
         int o = snprintf(line, sizeof line, "args.txt:");
-        for (int i = 0; i < argc && o < (int)sizeof line - 40; i++) {
+        for (int i = nd; i < argc && o < (int)sizeof line - 40; i++) {
             if (i > 0 && !strcmp(argv[i - 1], "--pad")) o += snprintf(line + o, sizeof line - o, " (%u chars)", (unsigned)strlen(argv[i]));
             else o += snprintf(line + o, sizeof line - o, " %s", argv[i]);
         }
@@ -568,7 +576,8 @@ static void read_args(void)
         else if (!strcmp(a, "--verbose") && v) hle_verbose = atoi(argv[++i]);
         else if (hle_vita_pad_arg(argc, argv, &i)) ;              /* --pad, --input, --pad-map, ... */
         else if (hle_vita_netlog_arg(argc, argv, &i)) ;           /* --netlog IP:PORT */
-        else if (!strcmp(a, "--paced")) paced = 1;
+        else if (!strcmp(a, "--paced"))                   /* --paced, --paced 1: on; --paced 0: off */
+            paced = v && (!strcmp(v, "0") || !strcmp(v, "1")) ? atoi(argv[++i]) : 1;
         else if (!strcmp(a, "--pacelag") && v) pace_lag_ms = atoi(argv[++i]);
         else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */
         else if (!strcmp(a, "--memcard") && v) {             /* another card folder in the data folder (benchmark runs
@@ -588,6 +597,7 @@ static void read_args(void)
         else if (hle_pack_host_arg && hle_pack_host_arg(argc, argv, &i)) ;
         else LOG("args.txt: unknown option %s\n", a);
     }
+    LOG("CONFIG core: verbose=%d paced=%d aspect=%s\n", hle_verbose, paced, aspect_wide ? "16:9" : "4:3");
 }
 
 static int app_main(void);
