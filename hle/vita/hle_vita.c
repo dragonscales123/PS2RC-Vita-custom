@@ -277,6 +277,15 @@ static void status_update(int final)
         if (!strncmp(rn, "GPU", 3) && strncmp(rn, "GPU STARTING", 12)) { if (shown) fb_text(3, WHITE, ""), shown = 0; }
         else fb_textf(3, !strncmp(rn, "GPU STARTING", 12) ? GREY : RED, "RENDERER: %s", rn), shown = 1;
     }
+    extern const char *hle_pack_status(int *active) __attribute__((weak));   /* the pack's note: a profiler's window
+                                                                                  (yellow while it is open) */
+    if (hle_pack_status) {
+        int act = 0;
+        const char *ps = hle_pack_status(&act);
+        static int shown;
+        if (ps && *ps) fb_text(5, act ? YELLOW : GREY, ps), shown = 1;
+        else if (shown) fb_text(5, WHITE, ""), shown = 0;
+    }
     if (real >= next_log || final) {
         extern unsigned hle_vita_pad_reads;                   /* where the game is: a hang shows as one loop, no reads */
         static unsigned reads0;
