@@ -374,6 +374,7 @@ static void sd_set_addr(IopCpu *c)
     uint32_t e = A(0) & 0xFFFF, core = e & 1u, v = (e >> 1) & 31u, id = (e >> 8) & 0xFF, val = A(1);
     rt->sd.addr[core][id & 63u] = val;
     if ((id == 0x20 || id == 0x21) && v < 24) {
+        rt->sd.vaddr[core][v][id - 0x20] = val;
         if (SD_SPU(rt)->set_addr)
             SD_SPU(rt)->set_addr(SD_SPU(rt)->user, core * 24u + v, id - 0x20, val & (SD_SPU(rt)->ram_size - 1u));
     } else if (id == 0x1F) {
@@ -397,6 +398,9 @@ static void sd_get_addr(IopCpu *c)
         RET(nax);
         return;
     }
+    /* SSA / LSAX are voice registers: a streaming sound driver reads its voice's loop start back to pick the ring half
+       to refill (NAX inside [LSAX, LSAX + half)), so another voice's write must not answer for it */
+    if ((id == 0x20 || id == 0x21) && v < 24) { RET(rt->sd.vaddr[core][v][id - 0x20]); return; }
     RET(rt->sd.addr[core][id & 63u]);
 }
 

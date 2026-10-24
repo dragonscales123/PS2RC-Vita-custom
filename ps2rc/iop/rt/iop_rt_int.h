@@ -139,6 +139,7 @@ struct IopRt {
         uint16_t cparam[2][32];
         uint32_t sw[2][32];
         uint32_t addr[2][64];
+        uint32_t vaddr[2][24][2];       /* per voice: SSA, LSAX (sceSdGetAddr reads them back per voice) */
         uint32_t cattr[2][16];
         uint32_t effect[2][5];          /* sceSdSetEffectAttr: mode, depth L / R, delay, feedback */
         /* sceSdBlockTrans in loop mode (AutoDMA): the core reads its ring buffer at 48 kHz, 16-bit stereo; the
