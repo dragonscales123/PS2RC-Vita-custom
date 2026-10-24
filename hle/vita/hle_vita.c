@@ -44,8 +44,13 @@
 
 /* guest RAM (32 MB), GS / SPU / IOP memory, stacks, the log buffer and a pack's caches: a GPU-heavy pack ran at ~90 MB
    (96 MB failed there, fragmented); the rest of the game partition is left to GPU memory blocks (hle_vita_gxm.c, a
-   pack's GPU back-end) */
-int _newlib_heap_size_user = 112 * 1024 * 1024;
+   pack's GPU back-end). 108 MB (was 112): FF12's heap peaks at 94.6 MB in use (device runs 1023-1839 .. 1024-0904),
+   13 MB spare; the 4 MB go to the system's main memory (GPU blocks, thread stacks, sceGxm render targets), which
+   started at 52-54 MB free and has no fallback when a block fails. -DHLE_VITA_HEAP_MB=N to change it */
+#ifndef HLE_VITA_HEAP_MB
+#define HLE_VITA_HEAP_MB 108
+#endif
+int _newlib_heap_size_user = HLE_VITA_HEAP_MB * 1024 * 1024;
 unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 
 static FILE *logf_;
