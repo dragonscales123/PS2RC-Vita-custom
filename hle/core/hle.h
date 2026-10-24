@@ -264,6 +264,10 @@ int hle_rpc_registered(uint32_t rpc_id);          /* 1 = the pack registered a h
 
 /* ------------------------------------------------------------------ code overlays (hle_overlay.c) */
 void hle_overlay_loaded(uint32_t addr);   /* an MWo3 image is now at addr: select the matching translated overlay */
+void hle_overlay_init(void);              /* boot: register the ELF-section overlays (<unit>_ovimg.c), if any */
+extern int hle_overlay_by_content;        /* 1: the window's overlay is identified by its contents (ELF sections) */
+int hle_overlay_resident(void);           /* the overlay now in the window (0 = none known), checked by content */
+const char *hle_overlay_window_note(void); /* why no overlay is resident (for the fatal line), "" if not content mode */
 
 /* ------------------------------------------------------------------ the game pack's interface
    Implemented by the pack's C modules (games/<pack>/); the core has empty defaults (weak definitions) or, for the

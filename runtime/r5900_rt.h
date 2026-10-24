@@ -278,6 +278,20 @@ typedef rc_fn (*rc_lookup_fn)(uint32_t guest_addr);
 extern int rc_overlay_current;
 extern uint32_t rc_overlay_lo, rc_overlay_hi;
 extern rc_lookup_fn rc_overlay_lookup[RC_MAX_OVERLAYS];
+/* code overlays linked into the boot ELF as sections at one window (translate.py [overlays] scheme "elf"): the
+   generated <unit>_ovimg.c lists them with sample words of their code; hle/core/hle_overlay.c registers them at boot
+   and the dispatcher identifies the resident one by those words (quick = the first words checked at every dispatch
+   into the window: they differ from every other overlay's) */
+typedef struct { uint32_t addr, word; } RcOverlaySample;
+typedef struct {
+    int id;
+    const char *name;
+    uint32_t lo, hi;
+    int n_samples, n_quick;
+    const RcOverlaySample *samples;
+    rc_lookup_fn lookup;
+} RcOverlayImage;
+const RcOverlayImage *rc_overlay_image_table(int *n);       /* generated (weak in the HLE: absent = no such overlays) */
 /* EE kernel calls (r5900_rt.c): SYSCALL with the number in v1 (negative: the interrupt-context variant, same slot)
    runs rt_syscall_table[|number|]; an empty slot is rt_fatal("syscall") */
 typedef void (*rt_syscall_fn)(R5900Ctx *c);

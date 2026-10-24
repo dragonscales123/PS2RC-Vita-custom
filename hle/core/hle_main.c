@@ -370,7 +370,8 @@ static struct { uint32_t a; int32_t ov; rc_fn f; } rc_dcache[RC_DCACHE];
 uint64_t hle_stat_dispatch_miss;
 void rc_dispatch(R5900Ctx *c, uint32_t a)
 {
-    int32_t ov = a - rc_overlay_lo < rc_overlay_hi - rc_overlay_lo ? rc_overlay_current : -1;
+    int32_t ov = a - rc_overlay_lo < rc_overlay_hi - rc_overlay_lo
+                 ? (hle_overlay_by_content ? hle_overlay_resident() : rc_overlay_current) : -1;
     unsigned k = ((a >> 2) ^ (a >> 13)) & (RC_DCACHE - 1);
     if (rc_dcache[k].f && rc_dcache[k].a == a && rc_dcache[k].ov == ov) { rc_dcache[k].f(c); return; }
     hle_stat_dispatch_miss++;
@@ -487,6 +488,9 @@ void rt_fatal(R5900Ctx *c, const char *what, uint32_t pc, uint32_t value)
         rc_fn f = nop_alias(ov, value);
         if (f) { f(c); return; }
         if (ov) hle_die(c, "call into the overlay window at %08x but overlay %d has no function there", value, ov);
+        if (what[0] == 'o' && hle_overlay_by_content)
+            hle_die(c, "call to %08x in the overlay window %08x-%08x: %s", value, rc_overlay_lo, rc_overlay_hi,
+                    hle_overlay_window_note());
         hle_die(c, "JALR/indirect jump to unknown guest address %08x", value);
     }
     if (strcmp(what, "vcallms") == 0)
@@ -549,6 +553,7 @@ void hle_boot_init(uint32_t entry)
     hle_syscalls_install();
     hle_iop_init();
     LOG("boot init: render hooks, overlays\n");
+    hle_overlay_init();                                      /* ELF-section overlays of the translation, if any */
     hle_pack_boot_init();                                    /* the game pack's modules and its overlay table */
     LOG("boot init: scheduler (guest thread 1 at %08x)\n", entry);
     hle_sched_init(entry);

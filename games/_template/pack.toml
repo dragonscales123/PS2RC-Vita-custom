@@ -30,6 +30,8 @@ ram_end_psp = 0x01C00000                   # guest RAM present on the PSP (the g
 # scheme = "mwo3"
 # window = [0x00000000, 0x00000000]
 # files = ["ovl1.bin", "ovl2.bin"]
+# scheme = "elf"                           # or: overlays linked into the boot ELF as sections at one shared window,
+# sections = [".ovl_a", ".ovl_b"]          # ids 1..n; the resident one is identified by its code (hle_overlay.c)
 
 [runtime]                                  # values the core HLE reads (the build writes them into hle_pack.h)
 main_loop = ""                             # a TRACE label of hooks.def: its calls are the main-loop iterations

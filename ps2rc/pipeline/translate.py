@@ -9,7 +9,10 @@ Defaults come from the pack's [translate] table (games/_template/pack.toml docum
   functions     a function set computed once by function discovery (a pickle {address: Function}); omitted: the
                 discovery runs now over [memory] code (+ ctor_code) from the entry point
   non_abi       json {"exact_starts": {unit: [hex addresses]}}: functions translated exact (--exempt / exempt = true)
-  overlays      true: the pack's [overlays] files (Metrowerks MWo3) are translated too, one unit set each
+  overlays      true: the pack's code overlays are translated too, one unit set each: [overlays] scheme "mwo3"
+                (default) = the Metrowerks MWo3 files of [overlays] files; scheme "elf" = sections of the boot ELF
+                ([overlays] sections, ids 1..n in list order) linked at one shared window and identified at run time
+                by their contents (<unit>_ovimg.c: sample words per overlay, hle/core/hle_overlay.c)
   vfloc_skip    functions kept off the vfloc lever (one C name per line)
   rlive         true (or --rlive): lever rlive of the variants v5s4y2r / v5s4y3r / v5s4y3rx - a return writes back only
                 the parts of v0 / v1 / f0 / f1 its callers read (ps2rc.analysis.retdemand); the functions whose returns
@@ -118,6 +121,120 @@ def overlay_ctors(ov):
     """Addresses in the MWo3 static constructor table (ov.ctor_start .. ov.ctor_end), in table order."""
     return [struct.unpack_from("<I", ov.raw, ov.ctor_start - ov.load_addr + 4 * k)[0]
             for k in range((ov.ctor_end - ov.ctor_start) // 4)]
+
+
+class ElfOverlay:
+    """A code overlay linked into the boot ELF as a section (scheme "elf"): its bytes are the section's, mapped at the
+    section address (the shared window); no header, no constructor table."""
+    def __init__(self, ov_id, name, addr, data):
+        self.id, self.name, self.load_addr, self.raw = ov_id, name, addr, data
+
+    @property
+    def end(self):
+        return self.load_addr + len(self.raw)
+
+
+def elf_overlays(p, elf_path):
+    """[ElfOverlay] of the pack's [overlays] sections (scheme "elf"), ids 1..n in list order."""
+    from elftools.elf.elffile import ELFFile
+    out = []
+    with open(elf_path, "rb") as f:
+        elf = ELFFile(f)
+        for k, name in enumerate(p.get("overlays.sections", [])):
+            sec = elf.get_section_by_name(name)
+            if sec is None or not sec["sh_size"] or sec["sh_type"] != "SHT_PROGBITS":
+                raise SystemExit("[overlays] section %s: not a PROGBITS section of %s" % (name, elf_path))
+            out.append(ElfOverlay(k + 1, name, sec["sh_addr"], sec.data()))
+    if len(out) >= 16:
+        raise SystemExit("[overlays] sections: at most 15 (RC_MAX_OVERLAYS)")
+    return out
+
+
+def main_jump_targets(img, code, lo, hi):
+    """Targets in [lo, hi) of the J / JAL instructions in the main code ranges (calls into an overlay window)."""
+    out = set()
+    for s in img.segments:
+        for c0, c1 in code:
+            a0, a1 = max(c0, s.vaddr), min(c1, s.vaddr + s.filesz)
+            for a in range(a0 & ~3, a1, 4):
+                w = struct.unpack_from("<I", s.data, a - s.vaddr)[0]
+                if w >> 26 in (2, 3):
+                    t = (a & 0xF0000000) | ((w & 0x3FFFFFF) << 2)
+                    if lo <= t < hi:
+                        out.add(t)
+    return out
+
+
+def elf_overlay_unit(img, eov, code):
+    """(ov, oimg, FunctionSet, []) of an ELF-section overlay: the main program's segments without those over the
+    overlay's range (the other overlays linked at the same window), plus the section; functions discovered over the
+    whole section."""
+    lo, hi = eov.load_addr, eov.end
+    segs = [s for s in img.segments if s.end <= lo or s.vaddr >= hi]
+    oimg = Image(path=img.path, entry=lo, gp=img.gp,
+                 segments=segs + [Segment(vaddr=lo, filesz=hi - lo, memsz=hi - lo, flags=7, data=eov.raw)],
+                 overlay_slots=[])
+    ofs = discover_functions(oimg, [(lo, hi)])
+    calls = main_jump_targets(img, code, lo, hi)
+    miss = sorted(calls - set(ofs.functions))
+    say("%s: %08x-%08x, %d functions; %d of %d main-code call targets in its range are function starts here (the "
+        "others call another overlay of the window)" % (eov.name, lo, hi, len(ofs.functions), len(calls) - len(miss),
+                                                         len(calls)))
+    return eov, oimg, ofs, []
+
+
+OVIMG_SAMPLES = 32      # words compared to identify an ELF-section overlay (the first OVIMG_QUICK at every dispatch)
+OVIMG_QUICK = 4
+
+
+def ovimg_samples(ovs, stubbed):
+    """{overlay id: [(address, word)]}: words of translated code that identify each ELF-section overlay at run time.
+    Code only (an overlay's data in the window may change while it is resident), never 0 (nop); the first OVIMG_QUICK
+    differ from every other overlay's word at the same address (or lie outside it), so the quick check of the resident
+    overlay fails as soon as another known overlay replaces it. Stubbed functions (data the discovery took for code)
+    give no samples, nor functions that do not start with a stack frame (addiu sp, sp, -n: data taken for code)."""
+    mem = {ov.id: ov for _n, ov, _i, _f, _c in ovs}
+
+    def word(ov, a):
+        return struct.unpack_from("<I", ov.raw, a - ov.load_addr)[0] if ov.load_addr <= a < ov.end else None
+
+    out = {}
+    for _n, ov, _oimg, ofs, _c in ovs:
+        real = [f for f in ofs.functions if f not in stubbed.get(ov.id, ()) and ov.load_addr <= f < ov.end - 3
+                and word(ov, f) >> 16 == 0x27BD and word(ov, f) & 0x8000]     # starts with addiu sp, sp, -n
+        addrs = sorted({a for f in real for a in ofs.functions[f].addrs if ov.load_addr <= a < ov.end - 3})
+        addrs = [a for a in addrs if word(ov, a)]
+        others = [o for i, o in mem.items() if i != ov.id]
+        dist = [a for a in addrs if all(word(o, a) != word(ov, a) for o in others)]
+        if len(dist) < OVIMG_QUICK:
+            raise SystemExit("overlay %s: fewer than %d code words differ from the other overlays" % (ov.name, OVIMG_QUICK))
+        quick = [dist[(2 * k + 1) * len(dist) // (2 * OVIMG_QUICK)] for k in range(OVIMG_QUICK)]
+        rest = [a for a in addrs if a not in quick]
+        n = OVIMG_SAMPLES - OVIMG_QUICK
+        more = [rest[k * len(rest) // n] for k in range(n)] if len(rest) >= n else rest
+        out[ov.id] = [(a, word(ov, a)) for a in quick + more]
+    return out
+
+
+def ovimg_unit(unit, ovs, stubbed):
+    """<unit>_ovimg.c: the ELF-section overlays' table for hle/core/hle_overlay.c (id, name, range, sample words,
+    lookup)."""
+    smp = ovimg_samples(ovs, stubbed)
+    lines = ["/* generated by ps2rc/pipeline/translate.py - do not edit: the code overlays linked into the boot ELF as",
+             "   sections ([overlays] scheme \"elf\"), identified at run time by sample words of their code */",
+             '#include "r5900_rt.h"', ""]
+    for _n, ov, _i, _f, _c in ovs:
+        lines.append("rc_fn ov%d_rc_lookup(uint32_t guest_addr);" % ov.id)
+        lines.append("static const RcOverlaySample ov%d_samples[] = {" % ov.id)
+        lines += ["    {0x%08xu, 0x%08xu}," % aw for aw in smp[ov.id]]
+        lines.append("};")
+    lines.append("static const RcOverlayImage images[] = {")
+    for _n, ov, _i, _f, _c in ovs:
+        lines.append("    {%d, \"%s\", 0x%08xu, 0x%08xu, %d, %d, ov%d_samples, ov%d_rc_lookup},"
+                     % (ov.id, ov.name, ov.load_addr, ov.end, len(smp[ov.id]), OVIMG_QUICK, ov.id, ov.id))
+    lines += ["};", "const RcOverlayImage *rc_overlay_image_table(int *n)", "{",
+              "    *n = (int)(sizeof images / sizeof images[0]);", "    return images;", "}", ""]
+    return {"%s_ovimg.c" % unit: "\n".join(lines)}
 
 
 def overlay_unit(img, path):
@@ -564,7 +681,20 @@ def translate(p, variant, out, functions=None, use_exempt=False, overlays=False,
                            "main": ["%08x" % a for a in sorted(ex.get("main", ()))]}
     t = time.time()
     ovs = []                                         # (name, ov, oimg, ofs, constructors outside .text)
-    if overlays:
+    scheme = p.get("overlays.scheme", "mwo3")
+    if overlays and scheme == "elf":
+        for eov in elf_overlays(p, os.path.join(disc, p.get("id.boot_elf"))):
+            _o, oimg, ofs, ctors = elf_overlay_unit(img, eov, code)
+            name = eov.name
+            own_ex = set(ex.get(name, ()))
+            if use_exempt:
+                missing = sorted(a for a in own_ex if a not in ofs.functions)
+                if missing:
+                    raise SystemExit("non-ABI exact starts missing from %s: %s" % (name, missing))
+            ovs.append((name, eov, oimg, ofs, ctors))
+    elif overlays and scheme != "mwo3":
+        raise SystemExit("[overlays] scheme %r: mwo3 or elf" % scheme)
+    elif overlays:
         for name in p.get("overlays.files", []):
             ov, oimg, ofs, ctors = overlay_unit(img, os.path.join(disc, name))
             own_ex = set(ex.get(name, ()))
@@ -633,6 +763,7 @@ def translate(p, variant, out, functions=None, use_exempt=False, overlays=False,
     if overlays:
         external = {a: "fn_%08x" % a for a in funcs}
         stats["overlays"] = {}
+        ostubbed = {}
         for name, ov, oimg, ofs, ctors in ovs:
             own_ex = set(ex.get(name, ()))
             oplan, olive = {}, None
@@ -651,6 +782,7 @@ def translate(p, variant, out, functions=None, use_exempt=False, overlays=False,
                                                               frozenset(own_ex | set(ex.get("main", ())))))
             write(out, weak_ctors(ofiles, ["%sfn_%08x" % (tag + "_", a) for a in ctors]))
             obad = {a for a, _m in ounsup}
+            ostubbed[ov.id] = obad
             stats["overlays"][name] = {"id": ov.id, "functions": len(otodo), "stubbed": len(obad),
                                        "guest_insns": sum(len(f.addrs) for f in ofs.functions.values()),
                                        "stubbed_guest_insns": sum(len(ofs.functions[a].addrs) for a in obad),
@@ -661,6 +793,8 @@ def translate(p, variant, out, functions=None, use_exempt=False, overlays=False,
             say("%s (%s): %d functions (%d static constructors outside .text), %d stubbed"
                 % (name, tag, len(otodo), len(ctors), len(obad)))
             oanal.pop(name, None)
+        if scheme == "elf" and ovs:
+            write(out, ovimg_unit(unit, ovs, ostubbed))
     if rules:
         stats["psp_liveness"] = {"syscall_reads_args": True, "hooks_full_args": len(rules.hooks), "wide_fixpoint": True,
                                  "hooks_no_lowonly_args": rules.lowonly["n"], "driver": "ps2rc/pipeline/translate.py"}
