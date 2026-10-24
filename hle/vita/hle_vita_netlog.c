@@ -17,7 +17,7 @@
  *   <any line of run.log, as written>
  *   HB t=<real s> clk=<hh:mm:ss Vita local> frame=<vblanks> vbl=<vblanks in the last second> speed=<% last second>
  *      whole=<% whole run> vt=<game s> where=<hle_where: last loop back-edge, hex> fstall=<s frame unchanged>
- *      wstall=<s where unchanged> heap=<KB> pads=<pad reads last second> ring=<bytes waiting> drop=<writes dropped>
+ *      wstall=<s where unchanged> heap=<KB> mainfree=<KB: system main memory free, outside the heap> pads=<pad reads last second> ring=<bytes waiting> drop=<writes dropped>
  *      [pack fields]                                            once a second while connected
  *   NETLOG <text>                                               the sender's own notes (e.g. a gap: writes dropped)
  *   FILE <name> <size>\n then exactly <size> raw bytes           a file (name: no blanks, no slashes)
@@ -259,12 +259,12 @@ static void make_hb(uint64_t us)
     uint32_t waiting = __atomic_load_n(&r_head, __ATOMIC_ACQUIRE) - r_tail;
     int o = snprintf(out, OUT_BYTES,
                      "HB t=%u.%u clk=%02u:%02u:%02u frame=%llu vbl=%u.%u speed=%u.%u%% whole=%u.%u%% vt=%llu.%03u "
-                     "where=%08x fstall=%u wstall=%u heap=%uK pads=%u ring=%u drop=%u",
+                     "where=%08x fstall=%u wstall=%u heap=%uK mainfree=%uK pads=%u ring=%u drop=%u",
                      (unsigned)(us / 1000000u), (unsigned)(us / 100000u % 10u), clk.hour, clk.minute, clk.second,
                      (unsigned long long)fr, vbl10 / 10, vbl10 % 10, speed / 10, speed % 10, whole / 10, whole % 10,
                      (unsigned long long)(vt_ms / 1000u), (unsigned)(vt_ms % 1000u), (unsigned)where,
                      (unsigned)(us / 1000000u) - f_since, (unsigned)(us / 1000000u) - w_since, hle_vita_heap_kb,
-                     pads - l_pads, (unsigned)waiting, (unsigned)drops);
+                     hle_vita_free_main_kb(), pads - l_pads, (unsigned)waiting, (unsigned)drops);
     if (o < 0) o = 0;
     if (hle_pack_netlog_hb && o < (int)OUT_BYTES - 512) {
         out[o++] = ' ';

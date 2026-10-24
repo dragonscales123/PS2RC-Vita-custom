@@ -7,6 +7,7 @@
 
 extern int hle_vita_netlog_on;                 /* 1 once the stream is set up (never without --netlog) */
 extern volatile unsigned hle_vita_heap_kb;     /* the heap in use, KB (status_update, once a second) */
+unsigned hle_vita_free_main_kb(void);          /* main memory free outside the heap, KB (hle_vita.c; a system call) */
 
 /* an args.txt option: 1 when argv[*i] was --netlog (*i then points at its value) */
 int hle_vita_netlog_arg(int argc, char **argv, int *i);

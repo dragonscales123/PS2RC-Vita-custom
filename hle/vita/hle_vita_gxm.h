@@ -21,9 +21,20 @@ extern uint32_t hle_gxm_epoch;
 int hle_gxm_init(void);                            /* 0: no GPU (the log says why) */
 
 /* GPU memory: a memory block of that type (SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, ..._USER_MAIN_NC_RW), mapped for
-   the GPU (read + write); NULL when there is none */
+   the GPU (read + write); NULL when there is none. Every failure is logged ("VITA mem: ALLOCATION FAILED", with the
+   name, the size and what is free); _named gives the block its name in that line */
 void *hle_gxm_mem_alloc(unsigned type, size_t size, SceUID *uid);
+void *hle_gxm_mem_alloc_named(unsigned type, size_t size, SceUID *uid, const char *name);
 void hle_gxm_mem_free(SceUID uid);
+
+/* the system's memory outside the newlib heap (main = USER_RW / USER_MAIN_NC blocks, thread stacks, sceGxm's own
+   render-target memory; CDRAM; phycont), hle_vita.c:
+   hle_vita_mem_log: one "VITA mem: <why>: free KB main .., CDRAM .., phycont ..; lowest main ..; newlib heap .." line;
+   hle_vita_mem_fatal: an allocation the caller cannot do without failed: the log line, the netlog flushed, a red
+   screen and the end (any thread; no heap needed). err: the system's error code (0: none) */
+void hle_vita_mem_log(const char *why);
+void hle_vita_mem_fatal(const char *what, size_t bytes, int err) __attribute__((noreturn));
+unsigned hle_vita_free_main_kb(void);             /* now (a system call); also keeps the lowest seen */
 
 /* a Cg program compiled now (fragment: 1); a copy the caller keeps. NULL: the log has the compiler's messages */
 SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what);

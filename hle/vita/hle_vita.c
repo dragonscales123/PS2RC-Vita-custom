@@ -296,6 +296,7 @@ static void status_update(int final)
         next_log = (int)real + 10;
         static unsigned nlog;
         if (final || ++nlog % 6 == 0) hle_gxm_shader_stats();   /* (once a minute) */
+        if (final || nlog % 3 == 0) hle_vita_mem_log("30 s");     /* (every 30 s; the netlog heartbeat: mainfree=) */
         if (paced && (final || nlog % 6 == 0)) LOG("VITA: --paced, lag forgiven %.1f s (--pacelag %d ms)\n",
                                                    pace_forgiven_us / 1e6, pace_lag_ms);
     }
@@ -349,6 +350,60 @@ void __assert_func(const char *file, int line, const char *func, const char *exp
     sceKernelExitProcess(0);
     for (;;) sceKernelDelayThread(1000000);
 }
+
+/* ------------------------------------------------------------------ system memory (outside the newlib heap) */
+static volatile unsigned min_main_kb = ~0u;
+static void free_kb(unsigned *main_kb, unsigned *cdram_kb, unsigned *phy_kb)
+{
+    SceKernelFreeMemorySizeInfo fm;
+    memset(&fm, 0, sizeof fm);
+    fm.size = sizeof fm;
+    sceKernelGetFreeMemorySize(&fm);
+    *main_kb = (unsigned)(fm.size_user >> 10), *cdram_kb = (unsigned)(fm.size_cdram >> 10);
+    *phy_kb = (unsigned)(fm.size_phycont >> 10);
+    if (*main_kb < min_main_kb) min_main_kb = *main_kb;      /* (two threads: a lost update only delays the lowest) */
+}
+unsigned hle_vita_free_main_kb(void)
+{
+    unsigned m, c, p;
+    free_kb(&m, &c, &p);
+    return m;
+}
+void hle_vita_mem_log(const char *why)
+{
+    unsigned m, c, p;
+    free_kb(&m, &c, &p);
+    struct mallinfo mi = mallinfo();
+    LOG("VITA mem: %s: free KB main %u, CDRAM %u, phycont %u; lowest main %u; newlib heap %u KB in use, %u KB free "
+        "inside, of %u KB\n", why, m, c, p, min_main_kb, (unsigned)(mi.uordblks >> 10), (unsigned)(mi.fordblks >> 10),
+        (unsigned)(_newlib_heap_size_user >> 10));
+}
+void hle_vita_mem_fatal(const char *what, size_t bytes, int err)
+{
+    static char line[160];                                    /* (no heap: it may be what ran out) */
+    unsigned m, c, p;
+    free_kb(&m, &c, &p);
+    snprintf(line, sizeof line, "OUT OF MEMORY: %s, %u KB (error %08x); free KB main %u, CDRAM %u, phycont %u",
+             what ? what : "?", (unsigned)(bytes >> 10), (unsigned)err, m, c, p);
+    LOG("VITA mem: FATAL %s\n", line);
+    hle_plat_log_flush();
+    if (hle_vita_netlog_on) hle_vita_netlog_finish(NULL, 3000);
+    hle_vita_overlay_on = 1;
+    fb_text(6, RED, "OUT OF MEMORY (SEE RUN.LOG):");
+    fb_text(7, RED, what ? what : "?");
+    fb_textf(8, RED, "%u KB ASKED, MAIN %u KB FREE", (unsigned)(bytes >> 10), m);
+    fb_text(9, WHITE, "PRESS START TO QUIT");
+    gpu_init();
+    for (;;) {
+        SceCtrlData d;
+        present(0);
+        if (sceCtrlPeekBufferPositive(0, &d, 1) > 0 && (d.buttons & SCE_CTRL_START)) break;
+        sceKernelDelayThread(50000);
+    }
+    sceKernelExitProcess(0);
+    for (;;) sceKernelDelayThread(1000000);
+}
+
 void hle_plat_milestone(const char *line)
 {
     (void)line;                                            /* the milestones are in run.log; not on the screen (the user's choice) */
@@ -679,6 +734,7 @@ static int app_main(void)
         sceKernelGetFreeMemorySize(&fm);
         LOG("VITA: GPU %s; free KB: main %u, CDRAM %u, phycont %u\n", gpu_ok ? "ready" : "NOT STARTED (see above)",
             (unsigned)(fm.size_user >> 10), (unsigned)(fm.size_cdram >> 10), (unsigned)(fm.size_phycont >> 10));
+        hle_vita_mem_log("boot (GPU ready)");
     }
     /* R5900 FPU model: VFP round toward zero (FPSCR.RMode = 3) + flush-to-zero (FZ); NEON always flushes */
     uint32_t fpscr;

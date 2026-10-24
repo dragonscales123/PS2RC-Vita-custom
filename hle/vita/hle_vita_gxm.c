@@ -28,18 +28,33 @@ uint32_t hle_gxm_epoch = 1;
 static void (*scene_closer)(void);
 
 /* ------------------------------------------------------------------ memory */
-void *hle_gxm_mem_alloc(unsigned type, size_t size, SceUID *uid)
+static const char *type_name(unsigned type)
+{
+    return type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW ? "CDRAM" : type == SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW
+           ? "main (uncached)" : type == SCE_KERNEL_MEMBLOCK_TYPE_USER_RW ? "main" : "other";
+}
+void *hle_gxm_mem_alloc_named(unsigned type, size_t size, SceUID *uid, const char *name)
 {
     size = type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW ? ALIGN(size, 256 * 1024) : ALIGN(size, 4096);
-    *uid = sceKernelAllocMemBlock("ps2rc_gpu", type, size, NULL);
-    if (*uid < 0) return NULL;
+    *uid = sceKernelAllocMemBlock(name, type, size, NULL);
+    int e = *uid;
+    const char *step = "sceKernelAllocMemBlock";
     void *mem = NULL;
-    if (sceKernelGetMemBlockBase(*uid, &mem) < 0 || sceGxmMapMemory(mem, size, SCE_GXM_MEMORY_ATTRIB_RW) < 0) {
+    if (e >= 0) {
+        if ((e = sceKernelGetMemBlockBase(*uid, &mem)) < 0 || !mem) step = "sceKernelGetMemBlockBase";
+        else if ((e = sceGxmMapMemory(mem, size, SCE_GXM_MEMORY_ATTRIB_RW)) < 0) step = "sceGxmMapMemory";
+        else return mem;
         sceKernelFreeMemBlock(*uid);
         *uid = -1;
-        return NULL;
     }
-    return mem;
+    LOG("VITA mem: ALLOCATION FAILED: %s, %u KB of %s (%s %08x)\n", name, (unsigned)(size >> 10), type_name(type),
+        step, (unsigned)e);
+    hle_vita_mem_log("after the failure");
+    return NULL;
+}
+void *hle_gxm_mem_alloc(unsigned type, size_t size, SceUID *uid)
+{
+    return hle_gxm_mem_alloc_named(type, size, uid, "ps2rc_gpu");
 }
 
 void hle_gxm_mem_free(SceUID uid)
@@ -55,11 +70,15 @@ static void *usse_alloc(size_t size, int fragment, unsigned *offset)
     SceUID uid;
     size = ALIGN(size, 4096);
     uid = sceKernelAllocMemBlock("ps2rc_usse", SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, size, NULL);
-    if (uid < 0) return NULL;
     void *mem = NULL;
-    sceKernelGetMemBlockBase(uid, &mem);
-    int e = fragment ? sceGxmMapFragmentUsseMemory(mem, size, offset) : sceGxmMapVertexUsseMemory(mem, size, offset);
-    return e < 0 ? NULL : mem;
+    int e = uid;
+    if (e >= 0 && (e = sceKernelGetMemBlockBase(uid, &mem)) >= 0 && mem &&
+        (e = fragment ? sceGxmMapFragmentUsseMemory(mem, size, offset) : sceGxmMapVertexUsseMemory(mem, size, offset)) >= 0)
+        return mem;
+    if (uid >= 0) sceKernelFreeMemBlock(uid);
+    LOG("VITA mem: ALLOCATION FAILED: ps2rc_usse (%s), %u KB of main (uncached) (%08x)\n", fragment ? "fragment" : "vertex",
+        (unsigned)(size >> 10), (unsigned)e);
+    return NULL;
 }
 
 /* ------------------------------------------------------------------ scenes, sync */
