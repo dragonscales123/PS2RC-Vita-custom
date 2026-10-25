@@ -234,6 +234,8 @@ void hle_mmio_init(void);
 uint64_t hle_mem_read(R5900Ctx *c, uint32_t a, int size);         /* any guest address, 1-8 bytes */
 void hle_mem_write(R5900Ctx *c, uint32_t a, int size, uint64_t v);
 void hle_dma_kick(R5900Ctx *c, int ch);   /* a channel's CHCR.STR was set */
+extern uint64_t (*hle_dma_icread)(void);   /* debug (host): instruction counter read around each kick, NULL off */
+extern uint64_t hle_dma_ic, hle_dma_ic_n;  /* its instructions (the counter pair included) and kicks */
 extern uint32_t hle_gs_csr;
 
 /* ------------------------------------------------------------------ disc (hle_disc.c) */

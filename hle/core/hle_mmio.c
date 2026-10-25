@@ -275,7 +275,23 @@ static void dma_finish(int ch)
     hle_dmac_raise(ch);
 }
 
+/* debug (host): a pack's instruction counter read around each kick (FF12_ICOUNT: the DMA model's instructions on the
+   game thread); NULL: off */
+uint64_t (*hle_dma_icread)(void);
+uint64_t hle_dma_ic, hle_dma_ic_n;
+static void dma_kick(R5900Ctx *c, int ch);
 void hle_dma_kick(R5900Ctx *c, int ch)
+{
+    if (__builtin_expect(hle_dma_icread != NULL, 0)) {
+        uint64_t i0 = hle_dma_icread();
+        dma_kick(c, ch);
+        hle_dma_ic += hle_dma_icread() - i0;
+        hle_dma_ic_n++;
+        return;
+    }
+    dma_kick(c, ch);
+}
+static void dma_kick(R5900Ctx *c, int ch)
 {
     PZ_SCOPE_G(dma);
     (void)c;
