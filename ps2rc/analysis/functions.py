@@ -53,9 +53,10 @@ class FunctionSet:
 
 
 class _Code:
-    def __init__(self, img, ranges):
+    def __init__(self, img, ranges, frames=False):
         self.img = img
         self.ranges = ranges
+        self.frames = frames          # a stack-frame prologue is a plausible start even after data (code overlays)
         self._cache = {}
         self._into = None
 
@@ -94,6 +95,8 @@ def _plausible_start(code, a):
         return False
     if code.inside(a - 4) and code.get(a - 4)[1].has_delay_slot:
         return False
+    if code.frames and _frame_start(code, a):
+        return True                     # addiu sp, sp, -n after data (constants placed between functions)
     b = a - 4
     while code.inside(b) and code.word(b) == NOP:
         b -= 4
@@ -102,6 +105,14 @@ def _plausible_start(code, a):
     if _ends_function(code, b) and code.inside(b + 4) and code.word(b + 4) == NOP:
         return True                     # end jump whose delay slot was a nop (skipped as padding)
     return code.inside(b - 4) and _ends_function(code, b - 4)
+
+
+def _frame_start(code, a):
+    """`addiu sp, sp, -n`, not in a delay slot: a stack-frame prologue."""
+    if not code.inside(a):
+        return False
+    w = code.word(a)
+    return bool(w >> 16 == 0x27BD and w & 0x8000) and not (code.inside(a - 4) and code.get(a - 4)[1].has_delay_slot)
 
 
 def _ends_function(code, a):
@@ -162,13 +173,21 @@ def _code_address_seeds(code):
     return seeds
 
 
-def _data_pointer_seeds(img, code, exclude=()):
+def _data_pointer_seeds(img, code, exclude=(), owner=None):
+    """Words of the data that point at a plausible start. With code.frames (code overlays, whose data lies between
+    their functions) also the words inside the code ranges not owned by explored code (`owner`) that point at a
+    stack-frame prologue."""
     seeds = set()
     for seg in img.segments:
         data = seg.data[:seg.filesz]
         n = len(data) // 4
         for k, v in enumerate(struct.unpack("<%dI" % n, data[:n * 4])):
-            if v & 3 or not code.inside(v) or code.inside(seg.vaddr + k * 4) or seg.vaddr + k * 4 in exclude:
+            a = seg.vaddr + k * 4
+            if v & 3 or not code.inside(v) or a in exclude:
+                continue
+            if code.inside(a):
+                if code.frames and owner is not None and a not in owner and _frame_start(code, v):
+                    seeds.add(v)
                 continue
             if _plausible_start(code, v):
                 seeds.add(v)
@@ -530,8 +549,11 @@ def _gap_candidates(code, owner):
             a += 4
 
 
-def discover_functions(img, code_ranges, extra_seeds=()):
-    code = _Code(img, code_ranges)
+def discover_functions(img, code_ranges, extra_seeds=(), frames=False):
+    """frames: code overlays - a stack-frame prologue (addiu sp, sp, -n) is a plausible start even right after data,
+    pointers to prologues in the unexplored words of the code ranges are seeds, and every unowned prologue that
+    explores well-formed is a function (step 3b)."""
+    code = _Code(img, code_ranges, frames)
     strong = set(s for s in extra_seeds if code.inside(s))
     if code.inside(img.entry):
         strong.add(img.entry)
@@ -558,22 +580,34 @@ def discover_functions(img, code_ranges, extra_seeds=()):
             pending = new
 
     run(set(starts))                                   # 1. strong seeds: entry, direct calls (+ tail calls)
-    data_seeds = {a for a in _data_pointer_seeds(img, code, exclude=table_words) | _code_address_seeds(code)
-                  if a not in owner}
+    data_seeds = {a for a in _data_pointer_seeds(img, code, exclude=table_words, owner=owner) |
+                  _code_address_seeds(code) if a not in owner}
     starts.update(data_seeds)
     run(data_seeds)                                    # 2. addresses taken in data/code (vtables, callbacks)
     rejected = set()
+
+    def prologues():
+        """Unowned stack-frame prologues (frames): after the gap pass, which finds the starts scheduled before the
+        prologue (lui v0,hi; addiu sp,sp,-n)."""
+        for lo, hi in code_ranges:
+            for a in range(lo, hi, 4):
+                if a not in owner and _frame_start(code, a):
+                    yield a
+
     while True:                                        # 3. unreferenced but well-formed code in gaps
         new, claimed = set(), set()
-        for g in _gap_candidates(code, owner):
-            if g in starts or g in rejected or g in claimed:
-                continue
-            fn = _explore(code, g, strong, owner, tables, commit=False)
-            if fn.well_formed and not fn.foreign:       # a piece of another function's code is not a function
-                new.add(g)
-                claimed |= fn.addrs
-            else:
-                rejected.add(g)
+        for cands in (_gap_candidates(code, owner),) + ((prologues(),) if frames else ()):
+            for g in cands:                            # 3b. (frames) then unreferenced prologues
+                if g in starts or g in rejected or g in claimed:
+                    continue
+                fn = _explore(code, g, strong, owner, tables, commit=False)
+                if fn.well_formed and not fn.foreign:   # a piece of another function's code is not a function
+                    new.add(g)
+                    claimed |= fn.addrs
+                else:
+                    rejected.add(g)
+            if new:
+                break
         if not new:
             break
         starts.update(new)

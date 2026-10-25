@@ -150,19 +150,35 @@ def elf_overlays(p, elf_path):
     return out
 
 
-def main_jump_targets(img, code, lo, hi):
-    """Targets in [lo, hi) of the J / JAL instructions in the main code ranges (calls into an overlay window)."""
-    out = set()
+def main_window_refs(img, code, lo, hi):
+    """(J / JAL targets, addresses built by lui r,hi + addiu/ori x,r,lo within 32 words) in [lo, hi) of the main code
+    ranges and the main data words in [lo, hi): what the main program may call in an overlay window."""
+    jumps, built = set(), set()
     for s in img.segments:
-        for c0, c1 in code:
-            a0, a1 = max(c0, s.vaddr), min(c1, s.vaddr + s.filesz)
-            for a in range(a0 & ~3, a1, 4):
-                w = struct.unpack_from("<I", s.data, a - s.vaddr)[0]
-                if w >> 26 in (2, 3):
-                    t = (a & 0xF0000000) | ((w & 0x3FFFFFF) << 2)
-                    if lo <= t < hi:
-                        out.add(t)
-    return out
+        if s.vaddr < hi and s.vaddr + s.filesz > lo:
+            continue                                    # an overlay over the window
+        n = s.filesz // 4
+        words = struct.unpack_from("<%dI" % n, s.data, 0)
+        for k, w in enumerate(words):
+            a = s.vaddr + 4 * k
+            if not any(c0 <= a < c1 for c0, c1 in code):
+                if lo <= w < hi and not w & 3:
+                    built.add(w)                        # a data word
+                continue
+            op = w >> 26
+            if op in (2, 3):
+                t = (a & 0xF0000000) | ((w & 0x3FFFFFF) << 2)
+                if lo <= t < hi:
+                    jumps.add(t)
+            elif op == 0xF and (lo - 0x8000) >> 16 <= (w & 0xFFFF) <= (hi + 0x8000) >> 16:
+                r = (w >> 16) & 31
+                for x in words[k + 1:k + 33]:
+                    if x >> 26 in (9, 13) and (x >> 21) & 31 == r:
+                        v = (w & 0xFFFF) << 16
+                        v = (v | (x & 0xFFFF)) if x >> 26 == 13 else (v + (x & 0xFFFF) - ((x & 0x8000) << 1))
+                        if lo <= v < hi and not v & 3:
+                            built.add(v)
+    return jumps, built
 
 
 def elf_overlay_unit(img, eov, code):
@@ -174,12 +190,23 @@ def elf_overlay_unit(img, eov, code):
     oimg = Image(path=img.path, entry=lo, gp=img.gp,
                  segments=segs + [Segment(vaddr=lo, filesz=hi - lo, memsz=hi - lo, flags=7, data=eov.raw)],
                  overlay_slots=[])
-    ofs = discover_functions(oimg, [(lo, hi)])
-    calls = main_jump_targets(img, code, lo, hi)
+    # an overlay's functions are reached through pointers (callback tables built with lui/addiu, the main program's
+    # function-pointer calls) more than by direct calls, and its constants lie between them: seed what the main
+    # program calls or addresses in the window where this overlay has a stack-frame prologue, and let discovery take
+    # every prologue as a start (frames)
+    calls, built = main_window_refs(img, code, lo, hi)
+
+    def frame(a):
+        w = struct.unpack_from("<I", eov.raw, a - lo)[0] if lo <= a < hi - 3 else 0
+        return w >> 16 == 0x27BD and w & 0x8000
+
+    seeds = sorted(a for a in calls | built if frame(a))
+    base = len(discover_functions(oimg, [(lo, hi)]).functions)
+    ofs = discover_functions(oimg, [(lo, hi)], extra_seeds=seeds, frames=True)
     miss = sorted(calls - set(ofs.functions))
-    say("%s: %08x-%08x, %d functions; %d of %d main-code call targets in its range are function starts here (the "
-        "others call another overlay of the window)" % (eov.name, lo, hi, len(ofs.functions), len(calls) - len(miss),
-                                                         len(calls)))
+    say("%s: %08x-%08x, %d functions (%d without prologue seeding; %d prologue seeds from the main program); %d of %d "
+        "main-code call targets in its range are function starts here (the others call another overlay of the "
+        "window)" % (eov.name, lo, hi, len(ofs.functions), base, len(seeds), len(calls) - len(miss), len(calls)))
     return eov, oimg, ofs, []
 
 
