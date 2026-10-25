@@ -173,7 +173,7 @@ int hle_disc_open(const char *guest_path, uint32_t *size_out)
 
 static int64_t hle_disc_read_fd_unlocked(int idx, uint64_t off, void *dst, uint32_t n)
 {
-    PZ_SCOPE(disc);
+    PZ_SCOPE_G(disc);
     if (idx < 0 || idx >= nfiles) return -1;
     DiscFile *f = &files[idx];
     if (open_entry(f) < 0) return -1;

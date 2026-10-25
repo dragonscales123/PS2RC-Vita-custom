@@ -57,6 +57,7 @@ static inline uint64_t pz_now(void)
 #define PZ_DOORS_PER_ITER 64
 
 volatile int hle_pz_on;
+volatile uint16_t hle_pz_game;           /* the innermost PZ_SCOPE_G zone open on the game thread (0: none) */
 int hle_pz_opt_on, hle_pz_opt_hw, hle_pz_opt_summary_s = 10, hle_pz_opt_summary_ms, hle_pz_opt_capture;
 
 typedef struct { uint16_t parent, z; int32_t next; uint64_t calls, incl, self; } PzEdge;

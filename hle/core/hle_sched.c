@@ -573,7 +573,7 @@ void hle_dmac_raise(int ch) { hle_dmac_stat |= 1u << ch; backedge_soon(); }
 
 static void run_interrupts(void)
 {
-    PZ_SCOPE(intr);
+    PZ_SCOPE_G(intr);
     hle_in_intr = 1;
     for (int guard = 0; guard < 16 && pending_work(); guard++) {
         uint32_t pend = hle_intc_stat & hle_intc_mask;
@@ -673,7 +673,7 @@ void hle_backedge_slow(R5900Ctx *c)
     if (!skip) return;
     uint64_t t = next_event_time();
     if (t > hle_vtime) {
-        { PZ_SCOPE(pace); hle_bootpace_pace(t); if (hle_pack_pace) hle_pack_pace(t); hle_plat_pace(t); }   /* never ahead of real time (PAL frame pacing) */
+        { PZ_SCOPE_G(pace); hle_bootpace_pace(t); if (hle_pack_pace) hle_pack_pace(t); hle_plat_pace(t); }   /* never ahead of real time (PAL frame pacing) */
         hle_stat_idle_skipped_cycles += t - hle_vtime;
         hle_vtime = t;
     }
@@ -695,7 +695,7 @@ void hle_idle_advance(void)
 {
     uint64_t t = next_event_time();
     if (t > hle_vtime) {
-        { PZ_SCOPE(pace); hle_bootpace_pace(t); if (hle_pack_pace) hle_pack_pace(t); hle_plat_pace(t); }   /* PSP: real time catches up with the next event */
+        { PZ_SCOPE_G(pace); hle_bootpace_pace(t); if (hle_pack_pace) hle_pack_pace(t); hle_plat_pace(t); }   /* PSP: real time catches up with the next event */
         hle_vtime = t;
     }
     idle_jumps++;

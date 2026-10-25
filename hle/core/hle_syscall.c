@@ -72,7 +72,7 @@ void hle_vsync_flag_update(void)
 
 static void sys_entry(R5900Ctx *c)
 {
-    PZ_SCOPE(syscall);
+    PZ_SCOPE_G(syscall);
     int32_t n = (int32_t)c->r[3].d[0];
     uint32_t a0 = ARG(0), a1 = ARG(1), a2 = ARG(2), a3 = ARG(3);
     hle_stat_syscalls++;

@@ -277,7 +277,7 @@ static void dma_finish(int ch)
 
 void hle_dma_kick(R5900Ctx *c, int ch)
 {
-    PZ_SCOPE(dma);
+    PZ_SCOPE_G(dma);
     (void)c;
     uint32_t b = chan_base[ch];
     uint32_t chcr = R(b), madr = R(b + 0x10), qwc = R(b + 0x20) & 0xFFFF, tadr = R(b + 0x30), sadr = R(b + 0x80);

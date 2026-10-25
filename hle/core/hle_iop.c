@@ -45,7 +45,7 @@ void hle_iop_init(void)
 int hle_rpc_call(R5900Ctx *c, uint32_t rpc_id, uint32_t fno, uint32_t mode, uint32_t send, uint32_t ssize,
                  uint32_t recv, uint32_t rsize)
 {
-    PZ_SCOPE(rpc);
+    PZ_SCOPE_G(rpc);
     for (int i = 0; i < rpc_n; i++)
         if (rpc_srv[i].id == rpc_id) return rpc_srv[i].fn(c, fno, mode, send, ssize, recv, rsize);
     if (hle_iop_rt_call(rpc_id, fno, ssize ? gptr(send, ssize) : NULL, ssize, rsize ? gptr(recv, rsize) : NULL,
