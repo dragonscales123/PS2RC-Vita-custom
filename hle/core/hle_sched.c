@@ -125,7 +125,13 @@ static void switch_to(HleThread *n)
     hle_stat_switches++;
     VVLOG("switch %d -> %d\n", o ? o->id : -1, n->id);
     hle_pz_switch(n->id);
+    /* the game-thread HLE zone (hle_pz_game, for samplers) is per guest thread: this one's zone (normally the
+       syscall / DMA kick it switched from) is kept on its host stack; a new thread starts outside any zone, a resumed
+       one gets its own back when its own switch_to returns */
+    uint16_t zone = hle_pz_game;
+    hle_pz_game = 0;
     hle_plat_ctx_swap(&o->hc, &n->hc);
+    hle_pz_game = zone;
     /* resumed: hle_cur == o again */
 }
 
