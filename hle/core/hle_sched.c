@@ -487,10 +487,10 @@ static void process_due_events(void)
             hle_gs_csr ^= 0x2000;                           /* CSR.FIELD toggles every field */
             hle_intc_raise(2);
             hle_vsync_flag_update();
-            hle_frame_event();
-            hle_iop_rt_vblank();
+            { PZ_SCOPE_G(frameev); hle_frame_event(); }
+            { PZ_SCOPE_G(iopvb); hle_iop_rt_vblank(); }
             hle_pz_boot_tick();
-            if (hle_plat_frame) hle_plat_frame();
+            if (hle_plat_frame) { PZ_SCOPE_G(platfr); hle_plat_frame(); }
             next_vblank_start += frame_cycles();
         } else {
             hle_intc_raise(3);
