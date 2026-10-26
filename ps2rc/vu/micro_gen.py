@@ -1302,8 +1302,8 @@ MG_INLINE u32 ftoi(u32 x, int shift)          /* toward zero, saturating; expone
 {
     if ((x & 0x7F800000u) == 0x7F800000u) x = (x & 0x80000000u) | 0x7F7FFFFFu;
     float f = U(x) * (shift == 0 ? 1.0f : shift == 4 ? 16.0f : shift == 12 ? 4096.0f : 32768.0f);
-    if (f >= 2147483648.0f) return 0x7FFFFFFFu;
-    if (f <= -2147483648.0f) return 0x80000000u;
+    const u32 b = B(f);                       /* |f| >= 2^31 by its bits: no float compare (a VMRS on ARM) */
+    if ((b & 0x7FFFFFFFu) >= 0x4F000000u) return (b >> 31) ? 0x80000000u : 0x7FFFFFFFu;
     return (u32)(int32_t)f;
 }
 MG_INLINE float efu_rcp(float x) { return x != 0.0f ? 1.0f / x : 0.0f; }          /* PCSX2: 0 stays 0 */
