@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "hle_prof.h"
 #include "hle_iop_rt.h"
 
 #ifdef HLE_HAVE_IOP_RT
@@ -303,7 +304,7 @@ void hle_iop_rt_vblank(void)
     if (!rt) return;
     uint64_t before = iop_us;
     sync_time();
-    spu_play();
+    { PZ_SCOPE_G(iopspu); spu_play(); }
     uint64_t dns = (iop_us - before) * 1000ull;
     int nt = iop_rt_timer_count(rt);
     for (int k = 0; k < nt && k < IOP_MAX_TIMERS; k++) {

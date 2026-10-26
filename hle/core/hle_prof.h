@@ -48,6 +48,7 @@
     X(disc,    "io.disc",     0, 1)        /* disc file reads incl. opens (hle_disc_read_fd -> sceIo) */ \
     X(log,     "io.log",      0, 1)        /* session.log writes (PSP: open/append/close per commit) */ \
     X(iopvb,   "hle.iop_vblank", 0, 1)     /* the IOP runtime's vblank step (hle_iop_rt_vblank, from the vblank event) */ \
+    X(iopspu,  "hle.iop_spu", 0, 1)        /* the IOP runtime's SPU2 output (spu_play, in the vblank step) */ \
     X(frameev, "hle.frame_event", 0, 1)    /* the frame event (hle_frame_event, from the vblank event) */ \
     X(platfr,  "plat.frame",  0, 1)        /* the platform's per-vblank hook (hle_plat_frame) */ \
     X(pace,    "idle.pace",   0, 1)        /* waiting for the real clock (virtual time ahead): CPU idle */ \
