@@ -20,6 +20,9 @@
 
 uint32_t hle_gs_csr;
 static uint32_t *eereg;                              /* 0x10000000-0x1000FFFF register file (32-bit view), 64 KB */
+/* VU0 micro memory (0x11000000-0x11000FFF) reached by an EE access or DMA (read or write): a pack caching which
+   micro image is loaded re-checks after any change of this */
+volatile uint32_t hle_vu0_micro_touch;
 static uint8_t *vumem;                               /* 0x11000000-0x1100FFFF, 64 KB */
 static uint64_t *gspriv;                             /* 0x12000000-0x12001FFF, 8 KB */
 static uint64_t timer_base[4];
@@ -91,7 +94,10 @@ static uint8_t *dma_qw(uint32_t addr)
     addr &= 0x1FFFFFF0u;
     if (addr < hle_ram_end) return hle_ram + addr;
     if (addr >= 0x10000000u && addr < 0x10004000u) return hle_spr + (addr & 0x3FF0u);
-    if (addr >= 0x11000000u && addr < 0x11010000u) return vumem + (addr - 0x11000000u);
+    if (addr >= 0x11000000u && addr < 0x11010000u) {
+        if (addr < 0x11001000u) hle_vu0_micro_touch++;
+        return vumem + (addr - 0x11000000u);
+    }
     static unsigned bad;
     if (bad++ < 32) LOG("DMA address %08x is not memory - quadword skipped\n", addr);
     return NULL;
@@ -515,7 +521,10 @@ static uint8_t *plain(uint32_t a, int size)
         return NULL;
     }
     if (a >= 0x70000000u && a + size <= 0x70000000u + HLE_SPR_SIZE) return hle_spr + (a - 0x70000000u);
-    if (a >= 0x11000000u && a + size <= 0x11010000u) return vumem + (a - 0x11000000u);
+    if (a >= 0x11000000u && a + size <= 0x11010000u) {
+        if (a < 0x11001000u) hle_vu0_micro_touch++;
+        return vumem + (a - 0x11000000u);
+    }
     return NULL;
 }
 

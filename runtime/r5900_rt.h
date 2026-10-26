@@ -724,6 +724,7 @@ static inline void mmi_phmadh(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R590
 /* VU0 data memory (4 KB) for translated VU0 micro programs (LQ / SQ / ILW / ISW ...): set by the embedding (the HLE
    core: its VU memory at 0x11004000; test harnesses: their own buffer) */
 extern uint8_t *rt_vu0_mem;
+extern volatile uint32_t hle_vu0_micro_touch;     /* (hle_mmio.c) VU0 micro memory reached by EE / DMA */
 /* VU1 for translated VU1 micro programs (micro_gen --vu 1): its 16 KB data memory, the VIF1 TOP / ITOP the program
    reads with XTOP / XITOP, and XGKICK (the GIF packet at a quadword of the data memory; c = the VU1 context) */
 extern uint8_t *rt_vu1_mem;
