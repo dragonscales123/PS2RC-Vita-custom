@@ -306,7 +306,7 @@ int hle_spu2_run(unsigned n, int16_t *out)
         for (int i = 0; i < 48 && ok; i++) ok = same_state(&got[i], &v[i]);
         checks++;
         if (!ok && bad++ < 10) LOG("SPU2 spufast check: run of %u samples differs (check %llu)\n", n, (unsigned long long)checks);
-        if (checks % 50000 == 0) LOG("SPU2 spufast check: %llu runs, %llu differ\n", (unsigned long long)checks, (unsigned long long)bad);
+        if (checks % 2000 == 0) LOG("SPU2 spufast check: %llu runs, %llu differ\n", (unsigned long long)checks, (unsigned long long)bad);
         return r;
     }
     run_nomix(n);
