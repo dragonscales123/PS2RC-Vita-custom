@@ -73,6 +73,32 @@ static void fetch(Voice *x, int idx)
     }
 }
 
+/* fetch() without the decode, for a run with no mix (hle_spu2_run(n, NULL)): the block's flags, the loop points, ENDX,
+   the IRQ check and the stats as fetch(); buf, the ADPCM history and cur / prev are left as they were (only a mix reads
+   them) */
+static void fetch_nodecode(Voice *x, int idx)
+{
+    uint32_t a = x->nax & (ram_size - 1) & ~15u;
+    const uint8_t *b = ram + a;
+    check_irq(a, 16);
+    int flags = b[1];
+    if ((flags & 4) && !x->lsa_set) x->lsa = a;
+    x->bpos = 0;
+    hle_spu2_stats[1]++;
+    if (flags & 1) {
+        endx[idx / 24] |= 1u << (idx % 24);
+        if (flags & 2) x->nax = x->lsa;
+        else {
+            x->nax = a + 16;
+            x->phase = 3;
+            x->env = 0;
+            x->on = 0;
+        }
+    } else {
+        x->nax = a + 16;
+    }
+}
+
 /* the PS1 / PS2 envelope step for rate r (0..127): returns the step, sets the cycle count */
 static int32_t env_step(int rate, int decrease, int expo, int32_t env, uint32_t *cycles)
 {
@@ -196,7 +222,105 @@ void hle_spu2_dma_done(void *u, uint32_t addr, uint32_t size)
 
 uint32_t hle_spu2_endx(unsigned core) { return endx[core & 1]; }
 
+/* hle_spu2_run(n, NULL) (no mix) voice by voice: the voices do not interact within a run (the IRQ is one flag, ENDX
+   one bit per voice), so each one's n samples in a row leave the same state as the sample-major loop; per sample the
+   position step, the block fetches (fetch_nodecode) and the envelope as envelope() - its step and cycle count taken
+   again only when the phase or the level changed (env_step reads nothing else that changes within a run) */
+static void run_nomix(unsigned n)
+{
+    for (int i = 0; i < 48; i++) {
+        Voice *x = &v[i];
+        if (!x->on) continue;
+        uint32_t pitch = x->pitch > 0x3FFF ? 0x3FFF : x->pitch;
+        int ph = -1, rate = 0, dec = 0, expo = 0;
+        int32_t lev = -1, step = 0;
+        uint32_t cycles = 0;
+        for (unsigned k = 0; k < n && x->on; k++) {
+            x->frac += pitch;
+            while (x->frac >= 0x1000 && x->on) {
+                x->frac -= 0x1000;
+                if (x->bpos >= 28) fetch_nodecode(x, i);
+                x->bpos++;
+            }
+            if (x->phase != ph || x->env != lev) {
+                ph = x->phase;
+                lev = x->env;
+                switch (ph) {
+                case 0: rate = (x->adsr1 >> 8) & 0x7F; dec = 0; expo = x->adsr1 >> 15; break;
+                case 1: rate = ((x->adsr1 >> 4) & 15) * 4; dec = 1; expo = 1; break;
+                case 2: rate = (x->adsr2 >> 6) & 0x7F; dec = (x->adsr2 >> 14) & 1; expo = x->adsr2 >> 15; break;
+                case 3: rate = (x->adsr2 & 31) * 4; dec = 1; expo = (x->adsr2 >> 5) & 1; break;
+                default: rate = -1; break;
+                }
+                if (rate >= 0) step = env_step(rate, dec, expo, x->env, &cycles);
+            }
+            if (rate < 0) continue;
+            if (++x->env_cnt < cycles) continue;
+            x->env_cnt = 0;
+            x->env += step;
+            if (x->env > 0x7FFF) x->env = 0x7FFF;
+            if (x->env < 0) x->env = 0;
+            if (x->phase == 0 && x->env >= 0x7FFF) x->phase = 1;
+            else if (x->phase == 1 && x->env <= (int32_t)(((x->adsr1 & 15) + 1) * 0x800)) x->phase = 2;
+            else if (x->phase == 3 && x->env == 0) { x->phase = 4; x->on = 0; }
+        }
+    }
+}
+
+#include "hle_fast.h"
+#include "hle.h"
+static int run_ref(unsigned n, int16_t *out);
+/* the voice fields a run with no mix must leave as the reference does (not buf, the history, cur / prev) */
+static int same_state(const Voice *a, const Voice *b)
+{
+    return a->on == b->on && a->phase == b->phase && a->env == b->env && a->env_cnt == b->env_cnt &&
+           a->frac == b->frac && a->bpos == b->bpos && a->nax == b->nax && a->lsa == b->lsa && a->lsa_set == b->lsa_set;
+}
 int hle_spu2_run(unsigned n, int16_t *out)
+{
+    static int mode = -1;                          /* x_spufast: 1 (default) the no-mix run voice by voice, 0 off,
+                                                      2 check it against the reference on every run */
+    if (mode < 0) mode = hle_x_opt("spufast", 1);
+    if (out || !mode) return run_ref(n, out);
+    if (mode == 2) {
+        static Voice ref[48];
+        static uint64_t checks, bad;
+        uint32_t e0 = endx[0], e1 = endx[1];
+        int hit = irq_hit, on = irq_on;
+        uint64_t st[4];
+        memcpy(st, hle_spu2_stats, sizeof st);
+        memcpy(ref, v, sizeof v);
+        run_nomix(n);
+        Voice got[48];
+        memcpy(got, v, sizeof v);
+        uint32_t g0 = endx[0], g1 = endx[1];
+        int ghit = irq_hit;
+        uint64_t gst[4];
+        memcpy(gst, hle_spu2_stats, sizeof gst);
+        memcpy(v, ref, sizeof v);
+        endx[0] = e0; endx[1] = e1; irq_hit = hit; irq_on = on;
+        memcpy(hle_spu2_stats, st, sizeof st);
+        int r = run_ref(n, NULL);                  /* the reference's state goes on */
+        /* (the reference also did the run's end: the IRQ flag -> its return value, the samples counter) */
+        int ok = g0 == endx[0] && g1 == endx[1] && (ghit != 0) == (r != 0) && gst[1] == hle_spu2_stats[1];
+        for (int i = 0; i < 48 && ok; i++) ok = same_state(&got[i], &v[i]);
+        checks++;
+        if (!ok && bad++ < 10) LOG("SPU2 spufast check: run of %u samples differs (check %llu)\n", n, (unsigned long long)checks);
+        if (checks % 50000 == 0) LOG("SPU2 spufast check: %llu runs, %llu differ\n", (unsigned long long)checks, (unsigned long long)bad);
+        return r;
+    }
+    run_nomix(n);
+    hle_spu2_stats[0] += n;
+    if (irq_hit) {
+        irq_hit = 0;
+        irq_on = 0;
+        hle_spu2_stats[2]++;
+        return 1;
+    }
+    return 0;
+}
+
+static int run_ref(unsigned n, int16_t *out)
 {
     for (unsigned s = 0; s < n; s++) {
         int32_t l = 0, r = 0;
