@@ -162,6 +162,17 @@ static void spr_copy_from(uint32_t sadr, uint32_t madr, uint32_t qwc)      /* SP
 {
     int mf = mfifo_drain() >= 0;
     if (x_dma_on() && !mf) { x_spr_copy(sadr, madr, qwc, 0); return; }
+    if (x_dma_on()) {                                /* MFIFO: runs up to the ring end, each as a block copy */
+        uint32_t end = R(0xE050) + R(0xE040) + 16;
+        for (uint32_t i = 0; i < qwc;) {
+            uint32_t a = ring(madr + 16 * i), k = qwc - i;
+            if ((end - a) / 16 < k) k = (end - a) / 16;
+            if (!k) k = 1;
+            x_spr_copy(sadr + 16 * i, a, k, 0);
+            i += k;
+        }
+        return;
+    }
     for (uint32_t i = 0; i < qwc; i++) {
         uint8_t *dst = dma_qw(mf ? ring(madr + 16 * i) : madr + 16 * i);
         if (dst) memcpy(dst, hle_spr + ((sadr + 16 * i) & 0x3FF0u), 16);
