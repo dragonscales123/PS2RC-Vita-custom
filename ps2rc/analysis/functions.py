@@ -88,14 +88,16 @@ class _Code:
 
 
 # ---------------------------------------------------------------- seeds
-def _plausible_start(code, a):
+def _plausible_start(code, a, pointer=False):
     """Valid instruction right after a function end: `jr ra/j/jr` + its delay slot, then optional nop padding.
-    A word that is itself a delay slot is never a start."""
+    A word that is itself a delay slot is never a start. pointer: `a` is an address taken in data or code - a
+    stack-frame prologue there is a start whatever precedes it (a no-return function before it ends in a
+    `beq zero,zero` loop, not in a return)."""
     if not code.inside(a) or not code.get(a)[0].valid:
         return False
     if code.inside(a - 4) and code.get(a - 4)[1].has_delay_slot:
         return False
-    if code.frames and _frame_start(code, a):
+    if (code.frames or pointer) and _frame_start(code, a):
         return True                     # addiu sp, sp, -n after data (constants placed between functions)
     b = a - 4
     while code.inside(b) and code.word(b) == NOP:
@@ -151,7 +153,7 @@ def _code_address_seeds(code):
                 j, fl = code.get(b)
                 v = low_half(j, r, hv)
                 if v is not None:
-                    if code.inside(v) and _plausible_start(code, v):
+                    if code.inside(v) and _plausible_start(code, v, pointer=True):
                         seeds.add(v)
                     break
                 if writes(j, r):
@@ -162,7 +164,7 @@ def _code_address_seeds(code):
                     d, _ = code.get(b + 4)                 # the delay slot
                     v = low_half(d, r, hv)
                     if v is not None:
-                        if code.inside(v) and _plausible_start(code, v):
+                        if code.inside(v) and _plausible_start(code, v, pointer=True):
                             seeds.add(v)
                         break
                     if fl.kind == "call" and r in _CALLEE_SAVED and not writes(d, r):
@@ -189,7 +191,7 @@ def _data_pointer_seeds(img, code, exclude=(), owner=None):
                 if code.frames and owner is not None and a not in owner and _frame_start(code, v):
                     seeds.add(v)
                 continue
-            if _plausible_start(code, v):
+            if _plausible_start(code, v, pointer=True):
                 seeds.add(v)
     return seeds
 
