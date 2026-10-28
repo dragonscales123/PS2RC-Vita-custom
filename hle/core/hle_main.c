@@ -194,6 +194,10 @@ static void final_report(const char *why)
         "thread switches %llu, loop back-edges ~%llu, host %.1f s\n", (unsigned long long)hle_stat_syscalls,
         (unsigned long long)hle_stat_hooks, (unsigned long long)hle_stat_mmio, (unsigned long long)hle_stat_intr,
         (unsigned long long)hle_stat_switches, (unsigned long long)hle_stat_backedges, hle_host_seconds());
+    if (hle_stat_sp_batched || hle_stat_sp_single)
+        LOG("safe-point spans (hle_safe_points): %llu at once (%llu safe points), %llu one by one; check mismatches %llu\n",
+            (unsigned long long)hle_stat_sp_batched, (unsigned long long)hle_stat_sp_batched_n,
+            (unsigned long long)hle_stat_sp_single, (unsigned long long)hle_stat_sp_bad);
     hle_plat_log_flush();
 }
 
@@ -252,6 +256,20 @@ static void watch_check(void)
 
 static unsigned limit_tick;
 volatile int hle_exit_requested;
+/* n hle_check_limits calls at once when none of them would act (no exit request, no watch, no frame / main-loop limit
+   reached, no host-time check inside the n): 1 done (progress and the tick counted), 0 nothing done */
+int hle_check_limits_quiet(uint32_t n)           /* (the test alone: 1 if n calls would only count) */
+{
+    return !(hle_exit_requested || hle_watch_n || (hle_max_frames && hle_frame >= hle_max_frames) ||
+             (hle_opt_mainloop_limit && hle_mainloop_iters >= hle_opt_mainloop_limit) || (limit_tick & 1023u) + n >= 1024u);
+}
+int hle_check_limits_n(uint32_t n)
+{
+    if (!hle_check_limits_quiet(n)) return 0;
+    hle_progress += n;
+    limit_tick += n;
+    return 1;
+}
 void hle_check_limits(void)
 {
     hle_progress++;

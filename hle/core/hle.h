@@ -202,6 +202,11 @@ extern uint64_t hle_frame;           /* VBlank-start count */
 extern int hle_vblank_hz;            /* 50 (PAL) */
 void hle_time_charge(uint64_t cycles);   /* account guest work (safe points), may raise due events */
 void hle_safe_point(R5900Ctx *c, uint64_t cost);   /* charge + deliver pending interrupts + preempt if needed */
+void hle_safe_points(R5900Ctx *c, uint64_t cost, uint32_t n);   /* n of them in a row, exact (at once when quiet) */
+int hle_check_limits_n(uint32_t n);     /* n hle_check_limits at once when none would act (1), else 0 */
+int hle_check_limits_quiet(uint32_t n); /* (its test alone) */
+int hle_safe_points_quiet(uint64_t cost, uint32_t n);   /* 1: hle_safe_points(c, cost, n) now would go at once */
+extern uint64_t hle_stat_sp_batched, hle_stat_sp_batched_n, hle_stat_sp_single, hle_stat_sp_bad;
 void hle_idle_advance(void);         /* nothing ready: jump to the next event and process it */
 void hle_vsync_flag_update(void);    /* SetVSyncFlag targets (hle_syscall.c) */
 void hle_frame_event(void);          /* VBlank start bookkeeping: wakes threads blocked in WK_VSYNC */

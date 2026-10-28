@@ -551,8 +551,10 @@ static int pending_work(void)
 {
     if (hle_intc_stat & hle_intc_mask) return 1;
     if ((hle_dmac_stat & 0x3FF) & (hle_dmac_stat >> 16)) return 1;
-#ifndef HLE_PSP
-    {   /* host: the counter must agree with the table (checked at every call; a mismatch is logged once) */
+#ifdef HLE_ALARM_CHECK
+    {   /* debug (-DHLE_ALARM_CHECK): the counter must agree with the table (checked at every call; a mismatch is logged
+           once). Off by default on every platform: it walked the 64-entry table at every safe point (every MMIO
+           register access of the game: ~250 host instructions each) and only checks the counter it reads below */
         int n = 0;
         static int warned;
         for (int i = 0; i < MAX_ALARMS; i++) n += alarms[i].used && alarms[i].pending;
@@ -687,6 +689,53 @@ void hle_backedge_slow(R5900Ctx *c)
     due_events();
     hle_check_limits();
     hle_deliver_interrupts();
+}
+
+/* n safe points of cost cycles each, exactly as n hle_safe_point(c, cost) calls in a row: at once when none of them can
+   act - no event (vblank / alarm) due inside the span (vtime + n cost < next_due), no real-time pacing sync inside it,
+   no boot pacing, nothing deliverable (interrupts not allowed or none pending - nothing can raise one in between:
+   events are the only source), no limit acting (hle_check_limits_n) - else one by one. The span then only adds n cost to
+   the virtual time and counts the limits' progress. HLE_SAFEPTS_CHECK=1 (host): every span that went at once is run
+   one by one instead and the outcome compared (virtual time, interrupt handler calls, the next event time). */
+uint64_t hle_stat_sp_batched, hle_stat_sp_batched_n, hle_stat_sp_single, hle_stat_sp_bad;
+static int sp_check = -1;
+/* 1 if n safe points of cost cycles now would go at once (hle_safe_points): nothing can act at any of them */
+int hle_safe_points_quiet(uint64_t cost, uint32_t n)
+{
+    return next_due && hle_vtime + cost * n < next_due && !hle_bootpace_on &&
+           (hle_rtpace_mode != 2 || hle_rtpace_ctr + n < hle_rtpace_per) && !(interrupts_allowed() && pending_work()) &&
+           hle_check_limits_quiet(n);
+}
+void hle_safe_points(R5900Ctx *c, uint64_t cost, uint32_t n)
+{
+    if (!n) return;
+    const uint64_t span = cost * n;
+    int fast = next_due && hle_vtime + span < next_due && !hle_bootpace_on &&
+               (hle_rtpace_mode != 2 || hle_rtpace_ctr + n < hle_rtpace_per) && !(interrupts_allowed() && pending_work());
+#ifndef HLE_PSP
+    if (sp_check < 0) { const char *e = getenv("HLE_SAFEPTS_CHECK"); sp_check = e && *e == '1'; }
+    if (fast && sp_check) {                         /* (check: the same span one by one, the prediction compared) */
+        uint64_t v0 = hle_vtime, i0 = hle_stat_intr, d0 = next_due;
+        for (uint32_t k = 0; k < n; k++) hle_safe_point(c, cost);
+        if (hle_vtime != v0 + span || hle_stat_intr != i0 || next_due != d0) {
+            if (hle_stat_sp_bad++ < 20)
+                LOG("SAFEPTS CHECK: a span of %u x %llu predicted quiet was not: vtime %llu -> %llu, interrupt calls +%llu, "
+                    "next event %llu -> %llu\n", n, (unsigned long long)cost, (unsigned long long)v0,
+                    (unsigned long long)hle_vtime, (unsigned long long)(hle_stat_intr - i0), (unsigned long long)d0,
+                    (unsigned long long)next_due);
+        }
+        hle_stat_sp_batched++; hle_stat_sp_batched_n += n;
+        return;
+    }
+#endif
+    if (fast && hle_check_limits_n(n)) {
+        hle_vtime += span;
+        if (hle_rtpace_mode == 2) hle_rtpace_ctr += n;
+        hle_stat_sp_batched++; hle_stat_sp_batched_n += n;
+        return;
+    }
+    hle_stat_sp_single++;
+    for (uint32_t k = 0; k < n; k++) hle_safe_point(c, cost);
 }
 
 void hle_safe_point(R5900Ctx *c, uint64_t cost)
