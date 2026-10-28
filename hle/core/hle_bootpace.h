@@ -32,4 +32,19 @@ extern int hle_bootpace_on;                   /* hle_time_charge calls hle_bootp
 void hle_bootpace_charge(uint64_t cycles);    /* hle_time_charge, after virtual time advanced */
 void hle_bootpace_pace(uint64_t vtime);       /* hle_sched.c idle points, before hle_plat_pace(vtime) */
 
+/* --rtclock (core, host and Vita; default 0 = as before): virtual time follows the real clock in the whole run, not
+ * only the boot. While the guest works, every hle_rtpace_per time charges (hle_sched.c hle_time_charge), virtual time
+ * jumps forward to the real clock (the platform's pacing clock, hle_plat_pace_now_us); the VBlanks, alarms and timers
+ * due meanwhile fire, so a slow frame is seen by the game as a frame that took more VBlanks - the PS2's behaviour when
+ * it drops frames (a game that steps its logic by the VBlanks elapsed then keeps real-time speed; one that does not
+ * runs in slow motion as before, but its VBlank-driven timers and the sound model run at real time). Lag above
+ * --rtclockmax ms (default 250: a hitch, a movie, a load, the HOME menu) is forgiven (the clock moves back): the game
+ * pauses instead of jumping. With --paced (never ahead) it is a two-sided lock. Not with a pack's own
+ * hle_pack_rt_sync (that one is used instead). */
+extern int hle_rtclock_on;                    /* --rtclock 1 (the platform sets hle_rtpace_mode = 2 with it) */
+extern int hle_rtclock_max_ms;                /* --rtclockmax MS */
+void hle_rtclock_sync(void);                  /* hle_time_charge (hle_rtpace_mode 2, no pack sync) */
+void hle_rtclock_start(void);                 /* the platform, after its options: logs, sets hle_rtpace_mode */
+void hle_rtclock_report(void);                /* end of run */
+
 #endif

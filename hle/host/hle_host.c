@@ -17,6 +17,8 @@
  *                                          [memory] code) is not loaded (pattern-filled, checked at exit): the PSP
  *                  [--ram-end HEX]         other RAM end
  *                  [--paced]               idle waits for real time like the PSP
+ *                  [--rtclock 1]           virtual time follows the real clock (hle_bootpace.h; with --paced)
+ *                  [--rtclockmax MS]       ... largest catch-up, more lag is forgiven (default 250)
  *                  [--pad T0-T1:MASK,...]  scripted button presses by virtual time (PS2 bits, active high)
  *                  [--memcard DIR]         a PS2 memory card in slot 1 = the directory tree DIR (hle/core/hle_memcard.c;
  *                                          without it: no card)
@@ -63,6 +65,7 @@
 #include "hle.h"
 #include "hle_prof.h"
 #include "hle_memcard.h"                                     /* --memcard */
+#include "hle_bootpace.h"                                    /* --rtclock */
 
 static FILE *logf_;
 static double t_start;
@@ -689,6 +692,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--ram-end") && i + 1 < argc) hle_ram_end = (uint32_t)strtoul(argv[++i], 0, 16);
         else if (!strcmp(argv[i], "--paced")) paced = 1;
         else if (!strcmp(argv[i], "--paced-main")) paced = 2;
+        else if (!strcmp(argv[i], "--rtclock") && i + 1 < argc) hle_rtclock_on = atoi(argv[++i]);   /* hle_bootpace.h */
+        else if (!strcmp(argv[i], "--rtclockmax") && i + 1 < argc) hle_rtclock_max_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--no-idle-skip")) hle_opt_idle_skip = 0;
         else if (!strcmp(argv[i], "--pad") && i + 1 < argc) pad_script(argv[++i]);
         else if (!strcmp(argv[i], "--memcard") && i + 1 < argc) hle_mc_host_dir = argv[++i];
@@ -721,6 +726,7 @@ int main(int argc, char **argv)
     logf_ = logpath ? fopen(logpath, "w") : stdout;
     if (!logf_) { perror(logpath); return 4; }
     setvbuf(logf_, NULL, _IOFBF, 1 << 20);
+    hle_rtclock_start();                                    /* --rtclock (needs --paced: the real clock) */
     install_signals();
     signal(SIGTERM, on_term);
     /* R5900 FPU model: round toward zero, flush denormals to zero (as tests/poc2/host) */

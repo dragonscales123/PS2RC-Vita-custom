@@ -9,7 +9,7 @@
  *                      (--memcard <folder>: another folder in the data folder as slot 1)
  * Outputs there: run.log (the core's log) and results.txt (the timing summary). The screen shows a status block:
  * real time, game (virtual) time, their ratio over the last 10 s and the whole run, vblanks per second.
- * Options in args.txt: --max-seconds N, --max-frames N, --verbose N, --pad T0-T1:MASK[@XX,YY],..., --paced [1|0], --pacelag MS,
+ * Options in args.txt: --max-seconds N, --max-frames N, --verbose N, --pad T0-T1:MASK[@XX,YY],..., --paced [1|0], --pacelag MS, --rtclock 0|1, --rtclockmax MS,
  * --no-idle-skip, --mainloop-limit N, --clock MHZ (CPU, default 444); the input (hle_vita_pad.c): --input
  * script|live|mix (default: script with --pad, else live), --no-live-pad (= --input script), --pad-map SRC=PS2,...,
  * --deadzone N, --stick-mode wide|analog. Without a --pad script the Vita's controls play and there is no run time
@@ -31,6 +31,7 @@
 #include "hle.h"
 #include "hle_prof.h"
 #include "hle_memcard.h"
+#include "hle_bootpace.h"                      /* --rtclock */
 #include "hle_vita_gxm.h"
 #include "hle_vita_pad.h"
 #include "hle_vita_netlog.h"
@@ -70,7 +71,7 @@ void hle_plat_pace_adjust(int64_t us) { pace_shift_us += us; }
 /* --paced: never ahead of real time. Lag beyond --pacelag ms (default 50) is forgiven (the pacing clock moved back), so
    a stretch that runs faster than real time after a slow one is held to 100 % instead of catching up; 0 = the old
    behaviour (the whole run's lag kept, no cap until virtual time catches up with the real clock) */
-static int pace_lag_ms = 50;
+static int pace_lag_ms = 50, pacelag_set;
 static uint64_t pace_forgiven_us;
 void hle_plat_pace(uint64_t vtime)
 {
@@ -638,7 +639,9 @@ static void read_args(void)
         else if (hle_vita_netlog_arg(argc, argv, &i)) ;           /* --netlog IP:PORT */
         else if (!strcmp(a, "--paced"))                   /* --paced, --paced 1: on; --paced 0: off */
             paced = v && (!strcmp(v, "0") || !strcmp(v, "1")) ? atoi(argv[++i]) : 1;
-        else if (!strcmp(a, "--pacelag") && v) pace_lag_ms = atoi(argv[++i]);
+        else if (!strcmp(a, "--pacelag") && v) pace_lag_ms = atoi(argv[++i]), pacelag_set = 1;
+        else if (!strcmp(a, "--rtclock") && v) hle_rtclock_on = atoi(argv[++i]);          /* hle_bootpace.h */
+        else if (!strcmp(a, "--rtclockmax") && v) hle_rtclock_max_ms = atoi(argv[++i]);
         else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */
         else if (!strcmp(a, "--memcard") && v) {             /* another card folder in the data folder (benchmark runs
                                                                  on an empty card, the player's saves untouched) */
@@ -657,7 +660,11 @@ static void read_args(void)
         else if (hle_pack_host_arg && hle_pack_host_arg(argc, argv, &i)) ;
         else LOG("args.txt: unknown option %s\n", a);
     }
-    LOG("CONFIG core: verbose=%d paced=%d aspect=%s\n", hle_verbose, paced, aspect_wide ? "16:9" : "4:3");
+    /* --rtclock: the idle points forgive no lag the catch-up still takes (--pacelag at least --rtclockmax) */
+    if (hle_rtclock_on && !pacelag_set && pace_lag_ms < hle_rtclock_max_ms) pace_lag_ms = hle_rtclock_max_ms;
+    LOG("CONFIG core: verbose=%d paced=%d aspect=%s rtclock=%d rtclockmax=%d pacelag=%d\n", hle_verbose, paced,
+        aspect_wide ? "16:9" : "4:3", hle_rtclock_on, hle_rtclock_max_ms, pace_lag_ms);
+    hle_rtclock_start();
 }
 
 static int app_main(void);

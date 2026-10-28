@@ -10,6 +10,7 @@
 #include "hle.h"
 #include "hle_prof.h"                          /* build 22: profiler (iteration boundary, final tables, VU0 zone) */
 #include "hle_hitch.h"                         /* frame-time spikes */
+#include "hle_bootpace.h"                      /* --rtclock report */
 
 int hle_verbose;
 uint8_t *hle_ram;
@@ -181,6 +182,7 @@ static void final_report(const char *why)
     if (hle_stat_vcallms_hle) LOG("VCALLMS run by the VU0 micro HLE: %llu\n", (unsigned long long)hle_stat_vcallms_hle);
     LOG("main-loop iterations (0x%X calls): %llu\n", (unsigned)HLE_PACK_MAIN_LOOP_ADDR, (unsigned long long)hle_mainloop_iters);
     hle_mainloop_timing_report();
+    hle_rtclock_report();                  /* --rtclock */
     LOG("wait-loop fast-forward (idle_skip=%d): %llu jumps, %.3f s of virtual time skipped\n", hle_opt_idle_skip,
         (unsigned long long)hle_stat_idle_skips, (double)hle_stat_idle_skipped_cycles / EE_HZ);
     {

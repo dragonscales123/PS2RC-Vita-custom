@@ -115,6 +115,48 @@ static void rt_sync(void)                               /* mode 2: virtual time 
     st_jumps++;
 }
 
+/* --rtclock (hle_bootpace.h): the whole run's real-time clock */
+int hle_rtclock_on, hle_rtclock_max_ms = 250;
+static uint64_t rc_forgiven_us, rc_forgive_n, rc_jumps, rc_jump_cyc, rc_syncs;
+void hle_rtclock_start(void)
+{
+    if (!hle_rtclock_on) return;
+    if (hle_rtclock_max_ms < 0) hle_rtclock_max_ms = 0;
+    hle_rtpace_mode = 2;
+    LOG("config: --rtclock 1 --rtclockmax %d: virtual time follows the real clock (checks every %u time charges)\n",
+        hle_rtclock_max_ms, (unsigned)hle_rtpace_per);
+}
+void hle_rtclock_sync(void)
+{
+    rc_syncs++;
+    uint64_t now = hle_plat_pace_now_us(), v = cyc_to_us(hle_vtime);
+    if (now <= v) return;
+    uint64_t lag = now - v, max = (uint64_t)hle_rtclock_max_ms * 1000u;
+    if (lag > max) {
+        hle_plat_pace_adjust((int64_t)(lag - max));
+        rc_forgiven_us += lag - max;
+        rc_forgive_n++;
+        lag = max;
+    }
+    uint64_t c = us_to_cyc(lag);
+    /* at most half a VBlank per check: several VBlanks due at once would raise the VBlank interrupt several times
+       before it is delivered (the INTC bit coalesces them: the game would count one); the rest of the lag is taken
+       by the next checks (~50 per game frame) */
+    uint64_t step = EE_HZ / (uint64_t)(hle_vblank_hz > 0 ? hle_vblank_hz : 60) / 2;
+    if (c > step) c = step;
+    hle_vtime += c;                                     /* the caller (hle_time_charge) processes the due events */
+    rc_jump_cyc += c;
+    rc_jumps++;
+}
+void hle_rtclock_report(void)
+{
+    if (!hle_rtclock_on) return;
+    LOG("rtclock: real %.1f s, virtual %.3f s; catch-up %.2f s of virtual time in %llu jumps (%llu checks), lag forgiven "
+        "%.2f s (%llu times, --rtclockmax %d ms)\n", hle_host_seconds(), (double)hle_vtime / EE_HZ,
+        (double)rc_jump_cyc / EE_HZ, (unsigned long long)rc_jumps, (unsigned long long)rc_syncs,
+        (double)rc_forgiven_us / 1e6, (unsigned long long)rc_forgive_n, hle_rtclock_max_ms);
+}
+
 void hle_bootpace_charge(uint64_t cycles)
 {
     static int read;

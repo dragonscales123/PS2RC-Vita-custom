@@ -527,7 +527,10 @@ uint32_t hle_rtpace_ctr, hle_rtpace_per = 64;
 void hle_time_charge(uint64_t cycles)
 {
     hle_vtime += cycles;
-    if (hle_rtpace_mode == 2 && ++hle_rtpace_ctr >= hle_rtpace_per) { hle_rtpace_ctr = 0; hle_pack_rt_sync(); }
+    if (hle_rtpace_mode == 2 && ++hle_rtpace_ctr >= hle_rtpace_per) {
+        hle_rtpace_ctr = 0;
+        if (hle_pack_rt_sync) hle_pack_rt_sync(); else hle_rtclock_sync();   /* (a pack's own, else --rtclock) */
+    }
     if (hle_bootpace_on) hle_bootpace_charge(cycles);         /* x_bootpace (boot only) */
     if (hle_vtime >= next_due) due_events();
 }
