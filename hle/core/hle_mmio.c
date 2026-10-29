@@ -133,13 +133,13 @@ static void x_spr_copy(uint32_t sadr, uint32_t madr, uint32_t qwc, int to_spr)
         uint8_t *spr = hle_spr + s;
         if (n > 1 && (ram + 16u * n <= spr || spr + 16u * n <= ram)) {
             if (to_spr) memcpy(spr, ram, 16u * n);
-            else memcpy(ram, spr, 16u * n);
+            else { memcpy(ram, spr, 16u * n); hle_ram_wrote(ram, 16u * n); }
         } else {
             n = 1;
             uint8_t *q = dma_qw(madr);
             if (q) {
                 if (to_spr) memcpy(spr, q, 16);
-                else memcpy(q, spr, 16);
+                else { memcpy(q, spr, 16); hle_ram_wrote(q, 16); }
             }
         }
         sadr += 16u * n;
@@ -175,7 +175,7 @@ static void spr_copy_from(uint32_t sadr, uint32_t madr, uint32_t qwc)      /* SP
     }
     for (uint32_t i = 0; i < qwc; i++) {
         uint8_t *dst = dma_qw(mf ? ring(madr + 16 * i) : madr + 16 * i);
-        if (dst) memcpy(dst, hle_spr + ((sadr + 16 * i) & 0x3FF0u), 16);
+        if (dst) { memcpy(dst, hle_spr + ((sadr + 16 * i) & 0x3FF0u), 16); hle_ram_wrote(dst, 16); }
     }
 }
 
@@ -200,6 +200,7 @@ static uint32_t ring(uint32_t a) { return (a & R(0xE040)) | R(0xE050); }
 
 /* hand one transfer's data to the pack's renderer boundary (hle_pack_gfx), splitting it where it wraps the MFIFO ring
    or leaves memory */
+int hle_pack_gfx_ref;
 static void gfx_out(int ch, const uint8_t *tag, uint32_t addr, uint32_t n, int mfifo)
 {
     if (!hle_pack_gfx) return;
@@ -266,7 +267,9 @@ static int chain_walk(int ch, int stall, uint32_t limit, int mfifo)
         if (hle_pack_gfx) {
             const uint8_t *tq = (chcr & 0x40) && ch < 2 ? dma_qw(mfifo ? ring(tag_at) : tag_at) : NULL;
             uint32_t data = (id == 0 || id == 3 || id == 4) ? addr : tag_at + 16;
+            hle_pack_gfx_ref = id == 0 || id == 3 || id == 4;
             gfx_out(ch, tq, data, n, mfifo && !(id == 0 || id == 3 || id == 4));
+            hle_pack_gfx_ref = 0;
         }
         if ((tag >> 31) & 1 && (chcr & 0x80)) end = 1;                             /* IRQ bit with TIE */
     }

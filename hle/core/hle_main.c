@@ -14,6 +14,7 @@
 
 int hle_verbose;
 uint8_t *hle_ram;
+void (*hle_ram_written_hook)(uint32_t pa, uint32_t n);
 uint8_t *hle_spr;
 uint32_t hle_ram_end = HLE_RAM_SIZE;
 const char *hle_elf_path;

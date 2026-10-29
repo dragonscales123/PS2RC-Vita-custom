@@ -319,7 +319,7 @@ static void sys_entry(R5900Ctx *c)
     case 90: {                                               /* Copy(dst, src, n) (kernel memcpy) */
         uint32_t d = kseg_phys(a0), s = kseg_phys(a1);
         if (d < hle_ram_end && s < hle_ram_end && a2 <= hle_ram_end - d && a2 <= hle_ram_end - s)
-            memmove(hle_ram + d, hle_ram + s, a2);
+            { memmove(hle_ram + d, hle_ram + s, a2); hle_ram_wrote(hle_ram + d, a2); }
         else LOG("Copy(%08x, %08x, %x) outside RAM ignored\n", a0, a1, a2);
         r = 0;
         break;

@@ -119,7 +119,7 @@ static void ee_write(void *user, uint32_t a, const void *src, uint32_t n)
 {
     (void)user;
     a &= HLE_RAM_SIZE - 1;
-    if (a < hle_ram_end && n <= hle_ram_end - a) memcpy(hle_ram + a, src, n);
+    if (a < hle_ram_end && n <= hle_ram_end - a) { memcpy(hle_ram + a, src, n); hle_ram_wrote(hle_ram + a, n); }
     else LOG("IOP: SIF DMA to EE %08x (%u bytes) outside RAM ignored\n", a, n);
 }
 

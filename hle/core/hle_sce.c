@@ -389,7 +389,7 @@ HLE_SCE(sceRead)                                                 /* sceRead(fd, 
     if (!fd_ok(fd)) { RET(-9); return; }
     hle_safe_point(c, 1000 + n / 8);
     int64_t r = hle_disc_read_fd(fds[fd].disc, fds[fd].pos, gptr(buf, n), n);
-    if (r > 0) fds[fd].pos += (uint64_t)r;
+    if (r > 0) { fds[fd].pos += (uint64_t)r; hle_ram_wrote(gptr(buf, n), (uint32_t)r); }
     VLOG("sceRead(%d \"%s\", %08x, %u) = %lld\n", fd, fds[fd].name, buf, n, (long long)r);
     RET((int32_t)r);
 }
@@ -453,6 +453,7 @@ HLE_SCE(sceCdRead)
         RET(0);
         return;
     }
+    hle_ram_wrote(gptr(buf, n * 2048u), n * 2048u);
     VLOG("sceCdRead(lsn %u, %u sectors) -> %08x\n", lsn, n, buf);
     if (cd_callback) hle_call_intr(cd_callback, 1, (uint32_t)c->r[28].d[0]);
     RET(1);
@@ -612,7 +613,27 @@ void GUEST_SCE(memset)(R5900Ctx *c);
 HLE_SCE(_sceSDC) { hle_time_charge(32); }                     /* _sceSDC (SyncDCache's line loop) */
 HLE_SCE(_sceIDC) { hle_time_charge(32); }                     /* _sceIDC (InvalidDCache's line loop) */
 
+static void memcpy_(R5900Ctx *c);
+static void memset_(R5900Ctx *c);
 HLE_SCE(memcpy)                                              /* memcpy(dst, src, n) -> dst */
+{
+    uint32_t d = ARG(0), n = ARG(2);             /* (before the call: the guest's own memcpy may move a0-a2) */
+    memcpy_(c);
+    if (hle_ram_written_hook && n) {           /* (a pack's write watch: told after the write, whichever way it went) */
+        uint8_t *hd = plain_ram(d, n);
+        if (hd) hle_ram_wrote(hd, n);
+    }
+}
+HLE_SCE(memset)                                              /* memset(dst, c, n) -> dst */
+{
+    uint32_t d = ARG(0), n = ARG(2);             /* (before the call: the guest's own memset may move a0-a2) */
+    memset_(c);
+    if (hle_ram_written_hook && n) {           /* (a pack's write watch: told after the write, whichever way it went) */
+        uint8_t *hd = plain_ram(d, n);
+        if (hd) hle_ram_wrote(hd, n);
+    }
+}
+static void memcpy_(R5900Ctx *c)
 {
     PZ_SCOPE(memcpy);
     uint32_t d = ARG(0), s = ARG(1), n = ARG(2);
@@ -633,7 +654,7 @@ HLE_SCE(memcpy)                                              /* memcpy(dst, src,
     RET(d);
 }
 
-HLE_SCE(memset)                                              /* memset(dst, c, n) -> dst */
+static void memset_(R5900Ctx *c)
 {
     PZ_SCOPE(memset);
     uint32_t d = ARG(0), v = ARG(1), n = ARG(2);
