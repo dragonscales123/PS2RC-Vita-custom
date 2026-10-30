@@ -267,6 +267,147 @@ static void run_nomix(unsigned n)
     }
 }
 
+/* hle_spu2_run(n, NULL) event by event (x_spufast 3): the per-sample run's state after n samples without stepping
+   every sample. Between two events a voice's state moves in closed form: the position (frac, bpos) by k * pitch with no
+   block fetch, and env_cnt by k with no envelope step. The events are the samples with a block fetch (the voice's
+   advance onto bpos 28; one per 28 positions) and those with an envelope step (env_cnt reaching the cycle count). A
+   fetch sample is played exactly as in run_nomix (sample_exact: the fetch can end the voice and set phase / env, which
+   that sample's envelope then reads). Envelope steps between fetches are taken in env_run: runs of plain steps of a
+   constant step (linear; exponential increase within one side of 0x6000; exponential decrease while floor(base * level
+   / 2^15) stays the same) - no clamp, no phase change - at once, every other step (clamps, phase changes, a changing
+   exponential step) exactly as envelope(); a step that changes
+   neither the level nor the phase repeats until the next fetch, so the rest of the window only moves env_cnt. */
+uint64_t hle_spu2_evstats[4];                     /* run calls, voice-samples, event iterations, (spare) */
+
+static int env_params(const Voice *x, int *dec, int *expo)
+{
+    switch (x->phase) {
+    case 0: *dec = 0; *expo = x->adsr1 >> 15; return (x->adsr1 >> 8) & 0x7F;
+    case 1: *dec = 1; *expo = 1; return ((x->adsr1 >> 4) & 15) * 4;
+    case 2: *dec = (x->adsr2 >> 14) & 1; *expo = x->adsr2 >> 15; return (x->adsr2 >> 6) & 0x7F;
+    case 3: *dec = 1; *expo = (x->adsr2 >> 5) & 1; return (x->adsr2 & 31) * 4;
+    default: return -1;
+    }
+}
+
+/* the envelope over w samples with no block fetch among them; returns the samples played: w, or fewer when the
+   voice ended (release reached 0) at that sample. The cycle count is a power of two (a shift); a run of plain steps
+   is first tried at its window's length (the bounds are monotonic in the level), divided out only when that fails. */
+static uint32_t env_run(Voice *x, uint32_t w)
+{
+    uint32_t t = 0;
+    while (t < w) {
+        int dec, expo, rate = env_params(x, &dec, &expo);
+        if (rate < 0) return w;
+        uint32_t c;
+        int32_t st = env_step(rate, dec, expo, x->env, &c);
+        uint32_t d = x->env_cnt + 1 >= c ? 1 : c - x->env_cnt;   /* samples to the next step */
+        if (d > w - t) { x->env_cnt += w - t; return w; }
+        t += d;
+        hle_spu2_evstats[2]++;
+        int cs = __builtin_ctz(c);
+        int32_t e = x->env;
+        uint32_t kw = ((w - t) >> cs) + 1;             /* steps in the window, this one included */
+        uint32_t k = 0;                                /* plain steps from here (no clamp, no phase change, same step) */
+        if (kw > 1 && st) {
+            if (!(expo && dec)) {
+                if (st > 0) {                          /* phase 0 (below 0x7FFF) or 2 (no clamp); exponential: the */
+                    int32_t u = x->phase == 0 ? 0x7FFE : 0x7FFF;   /* cycle count of each next step on the low side */
+                    if (expo && e <= 0x6000 && 0x6000 + st < u) u = 0x6000 + st;
+                    if (e + (int64_t)kw * st <= u) k = kw;
+                    else k = e > u ? 0 : (uint32_t)((u - e) / st);
+                } else {                               /* phase 2 (no clamp: >= 0) or 3 (no end: >= 1) */
+                    int32_t lo = x->phase == 3 ? 1 : 0;
+                    if (e + (int64_t)kw * st >= lo) k = kw;
+                    else k = e < lo ? 0 : (uint32_t)((e - lo) / -st);
+                }
+            } else if (st < 0) {                       /* exponential decrease: step = floor(base * level / 2^15), */
+                uint32_t c2;                           /* base < 0 */
+                int32_t base = env_step(rate, 1, 0, e, &c2);
+                int32_t lo = x->phase == 1 ? (int32_t)(((x->adsr1 & 15) + 1) * 0x800) + 1 : x->phase == 3 ? 1 : 0;
+                int32_t elast = (int32_t)(e + (int64_t)(kw - 1) * st);     /* the level before the window's last step */
+                if (e + (int64_t)kw * st >= lo && elast >= 0 && (int32_t)(((int64_t)base * elast) >> 15) == st) k = kw;
+                else if (e >= lo) {                    /* phase 1: above the sustain level; 2: no clamp; 3: no end */
+                    int32_t s = -st;                   /* the same step while the level stays >= lo_same */
+                    int32_t lo_same = (int32_t)(((uint32_t)(s - 1) << 15) / (uint32_t)-base) + 1;
+                    k = (uint32_t)((e - lo) / s);
+                    uint32_t ks = (uint32_t)((e - lo_same) / s) + 1;
+                    if (ks < k) k = ks;
+                }
+            }
+            if (k > kw) k = kw;
+        }
+        if (k > 1) {
+            x->env = e + (int32_t)k * st;
+            x->env_cnt = 0;
+            t += (k - 1) << cs;
+            continue;
+        }
+        int ph = x->phase;
+        x->env_cnt = 0;
+        x->env += st;
+        if (x->env > 0x7FFF) x->env = 0x7FFF;
+        if (x->env < 0) x->env = 0;
+        if (x->phase == 0 && x->env >= 0x7FFF) x->phase = 1;
+        else if (x->phase == 1 && x->env <= (int32_t)(((x->adsr1 & 15) + 1) * 0x800)) x->phase = 2;
+        else if (x->phase == 3 && x->env == 0) { x->phase = 4; x->on = 0; return t; }
+        if (x->env == e && x->phase == ph) {           /* steady: every next step leaves the state as it is */
+            x->env_cnt = (w - t) & (c - 1);
+            return w;
+        }
+    }
+    return w;
+}
+
+/* one sample exactly as run_nomix */
+static void sample_exact(Voice *x, int i, uint32_t pitch)
+{
+    x->frac += pitch;
+    while (x->frac >= 0x1000 && x->on) {
+        x->frac -= 0x1000;
+        if (x->bpos >= 28) fetch_nodecode(x, i);
+        x->bpos++;
+    }
+    envelope(x);
+}
+
+static void run_event(unsigned n)
+{
+    hle_spu2_evstats[0]++;
+    for (int i = 0; i < 48; i++) {
+        Voice *x = &v[i];
+        if (!x->on) continue;
+        uint32_t pitch = x->pitch > 0x3FFF ? 0x3FFF : x->pitch;
+        uint32_t inv = pitch ? 0xFFFFFFFFu / pitch : 0;   /* need / pitch as a multiply (+ one correction) */
+        uint32_t rem = n;
+        while (rem && x->on) {
+            hle_spu2_evstats[2]++;
+            uint32_t kf;                               /* samples up to the one with the next fetch, that one included */
+            if (!pitch) kf = 0xFFFFFFFFu;
+            else if (x->frac >= 0x1000) kf = 1;
+            else {
+                uint32_t j = x->bpos >= 28 ? 1 : 29 - (uint32_t)x->bpos;
+                uint32_t need = j * 0x1000 - x->frac + pitch - 1;  /* kf = need / pitch */
+                kf = (uint32_t)(((uint64_t)need * inv) >> 32);
+                if ((kf + 1) * pitch <= need) kf++;
+            }
+            uint32_t w = kf - 1 < rem ? kf - 1 : rem;
+            uint32_t s = env_run(x, w);
+            if (s && pitch) {
+                uint32_t tot = x->frac + s * pitch;
+                x->bpos += (int)(tot >> 12);
+                x->frac = tot & 0xFFF;
+            }
+            hle_spu2_evstats[1] += s;
+            rem -= s;
+            if (!rem || !x->on) break;
+            sample_exact(x, i, pitch);                 /* the fetch sample */
+            hle_spu2_evstats[1]++;
+            rem--;
+        }
+    }
+}
+
 #include "hle_fast.h"
 #include "hle.h"
 static int run_ref(unsigned n, int16_t *out);
@@ -279,10 +420,12 @@ static int same_state(const Voice *a, const Voice *b)
 int hle_spu2_run(unsigned n, int16_t *out)
 {
     static int mode = -1;                          /* x_spufast: 1 (default) the no-mix run voice by voice, 0 off,
-                                                      2 check it against the reference on every run */
+                                                      2 check it against the reference on every run, 3 the no-mix run
+                                                      event by event (run_event), 4 check run_event on every run */
     if (mode < 0) mode = hle_x_opt("spufast", 1);
     if (out || !mode) return run_ref(n, out);
-    if (mode == 2) {
+    void (*nomix)(unsigned) = mode >= 3 ? run_event : run_nomix;
+    if (mode == 2 || mode == 4) {
         static Voice ref[48];
         static uint64_t checks, bad;
         uint32_t e0 = endx[0], e1 = endx[1];
@@ -290,7 +433,7 @@ int hle_spu2_run(unsigned n, int16_t *out)
         uint64_t st[4];
         memcpy(st, hle_spu2_stats, sizeof st);
         memcpy(ref, v, sizeof v);
-        run_nomix(n);
+        nomix(n);
         Voice got[48];
         memcpy(got, v, sizeof v);
         uint32_t g0 = endx[0], g1 = endx[1];
@@ -306,10 +449,13 @@ int hle_spu2_run(unsigned n, int16_t *out)
         for (int i = 0; i < 48 && ok; i++) ok = same_state(&got[i], &v[i]);
         checks++;
         if (!ok && bad++ < 10) LOG("SPU2 spufast check: run of %u samples differs (check %llu)\n", n, (unsigned long long)checks);
-        if (checks % 2000 == 0) LOG("SPU2 spufast check: %llu runs, %llu differ\n", (unsigned long long)checks, (unsigned long long)bad);
+        if (checks % 2000 == 0)
+            LOG("SPU2 spufast check (mode %d): %llu runs, %llu differ; events: %llu calls, %llu voice-samples, %llu iterations\n",
+                mode, (unsigned long long)checks, (unsigned long long)bad, (unsigned long long)hle_spu2_evstats[0],
+                (unsigned long long)hle_spu2_evstats[1], (unsigned long long)hle_spu2_evstats[2]);
         return r;
     }
-    run_nomix(n);
+    nomix(n);
     hle_spu2_stats[0] += n;
     if (irq_hit) {
         irq_hit = 0;
