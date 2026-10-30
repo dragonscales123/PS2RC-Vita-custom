@@ -700,6 +700,16 @@ static int app_main(void)
     t0_us = sceKernelGetProcessTimeWide();
     fb_init();
     fb_text(0, WHITE, "PS2RC " HLE_BUILD_ID);                /* the build id: time, core and pack commits */
+    {                                                         /* job.txt: what a test run is for (devq), shown */
+        FILE *jf = fopen(VITA_DATA_DIR "/job.txt", "r");
+        char job[96] = "";
+        if (jf) {
+            if (!fgets(job, sizeof job, jf)) job[0] = 0;
+            fclose(jf);
+        }
+        job[strcspn(job, "\r\n")] = 0;
+        if (job[0]) fb_text(6, YELLOW, job);
+    }
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
     sceIoMkdir("ux0:data/ps2rc", 0777);                       /* the data folder and its card, if missing */
     sceIoMkdir(VITA_DATA_DIR, 0777);
