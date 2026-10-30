@@ -422,7 +422,7 @@ int hle_spu2_run(unsigned n, int16_t *out)
     static int mode = -1;                          /* x_spufast: 1 (default) the no-mix run voice by voice, 0 off,
                                                       2 check it against the reference on every run, 3 the no-mix run
                                                       event by event (run_event), 4 check run_event on every run */
-    if (mode < 0) mode = hle_x_opt("spufast", 1);
+    if (mode < 0) mode = hle_x_opt("spufast", 3);
     if (out || !mode) return run_ref(n, out);
     void (*nomix)(unsigned) = mode >= 3 ? run_event : run_nomix;
     if (mode == 2 || mode == 4) {
