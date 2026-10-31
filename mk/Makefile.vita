@@ -47,8 +47,8 @@ obj/hle/%.o: hle/%.S
 # text, which moves the data segment one boundary further
 ps2rc.elf: $(OBJS)
 	$(CC) $(ARCH) -Wl,-q -o $@ $(OBJS) $(PACK_LDFLAGS) $(LIBS)
-	@gap=$$(arm-vita-eabi-readelf -lW $@ | awk '$$1 == "LOAD" { n++; if (n == 1) e = strtonum($$3) + strtonum($$5); \
-	        if (n == 2) d = strtonum($$3) } END { print d - e }'); \
+	@set -- $$(arm-vita-eabi-readelf -lW $@ | awk '$$1 == "LOAD" { print $$3, $$5 }' | head -n 2); \
+	gap=$$(( $$3 - ($$1 + $$2) )); \
 	if [ "$$gap" -lt 8192 ]; then \
 	  echo "text ends $$gap bytes before the data segment: relinking with a pad"; \
 	  printf '\t.section .text.zz_vita_pad,"ax"\n\t.space 8192\n' > obj/vita_pad.S; \
