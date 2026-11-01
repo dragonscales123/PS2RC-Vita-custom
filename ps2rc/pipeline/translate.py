@@ -14,6 +14,8 @@ Defaults come from the pack's [translate] table (games/_template/pack.toml docum
                 ([overlays] sections, ids 1..n in list order) linked at one shared window and identified at run time
                 by their contents (<unit>_ovimg.c: sample words per overlay, hle/core/hle_overlay.c)
   vfloc_skip    functions kept off the vfloc lever (one C name per line)
+  nocs_keep     glob(s) of address lists: functions kept off lever nocs (they keep their callee-saved save / restore
+                pairs because something reads those frame slots, e.g. a callee given a pointer into the frame)
   rlive         true (or --rlive): lever rlive of the variants v5s4y2r / v5s4y3r / v5s4y3rx - a return writes back only
                 the parts of v0 / v1 / f0 / f1 its callers read (ps2rc.analysis.retdemand); the functions whose returns
                 stay complete: see rlive_sets
@@ -682,6 +684,8 @@ def translate(p, variant, out, functions=None, use_exempt=False, overlays=False,
     if vfloc_skip:                                        # functions kept off lever vfloc (one C name a line)
         vskip = [ln.split()[0] for ln in open(vfloc_skip, encoding="utf-8") if ln.strip() and not ln.startswith("#")]
         backend_c.VFLOC_SKIP = frozenset(vskip)
+    nkeep = sorted(list_addresses(p, p.get("translate.nocs_keep"))) if p.get("translate.nocs_keep") else []
+    os.environ["PS2RC_NOCS_KEEP_ADDRS"] = ",".join("%x" % a for a in nkeep)   # off lever nocs (backend_c._nocs_on)
     rules = _PspRules(hooked_addresses(p.path("build.hooks"))) if psp_rules and variant != "v0" else None
     analyse = rules.analyse_program if rules else analyse_program
     disc = p.disc()
@@ -764,7 +768,7 @@ def translate(p, variant, out, functions=None, use_exempt=False, overlays=False,
     rl_info = {}
     has_rl = "rlive" in V5_STEPS.get(variant, ())
     if rlive and not has_rl:
-        raise SystemExit("--rlive needs a variant with the rlive lever (v5s4y2r, v5s4y3r, v5s4y3rx)")
+        raise SystemExit("--rlive needs a variant with the rlive lever (v5s4y2r, v5s4y3r, v5s4y3rx, v5s4urx)")
     if has_rl and not rlive:
         raise SystemExit("variant %s has the rlive lever: pass --rlive (or [translate] rlive = true)" % variant)
     if rlive:
@@ -832,6 +836,8 @@ def translate(p, variant, out, functions=None, use_exempt=False, overlays=False,
         backend_c.RLIVE["on"] = False
     if vskip:
         stats["vfloc_skip"] = sorted(vskip)
+    if nkeep:
+        stats["nocs_keep"] = ["%08x" % a for a in nkeep]
     json.dump(stats, open(os.path.join(out, "stats.json"), "w"), indent=1)
     if p.get("translate.stats_header"):
         write_stats_header(out, stats, p.get("translate.stats_header"), p.get("translate.stats_prefix", "TR"))

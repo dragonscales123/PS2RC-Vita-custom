@@ -22,6 +22,7 @@ program, every direct transfer to them a full boundary. v5 = v4 + the size lever
 copies, S2 128-bit values / HI-LO / ACC / condition bit in locals and clamp-once, S3 no callee-saved save/restore
 pairs and one-word context write-backs).
 """
+import os
 import re
 
 from .ir import LiftError, lift, link_register
@@ -106,10 +107,18 @@ V5_Y3RXW = V5_Y3RX | {"vwt"}
 #              v<n>_<k> with vfloc) instead of the context: no 128-bit context round trip per instruction. The context
 #              copies follow the q128 rules (written where the ABI makes them observable)
 V5_Y3RXM = V5_Y3RXW | {"mloc"}
+#   v5s4urx    (Vita, xlat5) S4 + ufuse + the return / argument widths (rlive, argx) without the VU0-local levers
+#              (vfloc, vcm, vwt, mloc: tuned for the Allegrex's register file, not measured on the Vita)
+V5_URX = V5_Y1 | {"rlive", "argx"}
+#   nocsr      (xlat5) lever nocs drops only the restores (LQ/LD of s0-s7/fp/ra, dead in ABI mode); the saves stay, so
+#              every frame slot holds what v4 writes there. FF12 reads such a slot as data somewhere (a local read
+#              before it is written, left over from earlier callees' prologue saves): with the saves dropped, the
+#              characters of qc's play window were drawn black
+V5_S4KS = V5_S4 | {"nocsr"}
 V5_LEVELS = {"v5s1": V5_S1, "v5s2": V5_S2, "v5s3": V5_S3, "v5s4": V5_S4}  # the variants of the PoC harnesses
 V5_STEPS = dict(V5_LEVELS, v5s3a=V5_S3A, v5s4y1=V5_Y1, v5s4y2=V5_Y2, v5s4y3=V5_Y3,   # + size steps + speed steps
                 v5s4y2r=V5_Y2R, v5s4y3r=V5_Y3R, v5s4y3x=V5_Y3X, v5s4y3rx=V5_Y3RX,        # + return / argument widths
-                v5s4y3rxw=V5_Y3RXW, v5s4y3rxm=V5_Y3RXM)                                # + VF write-through, MMI locals
+                v5s4y3rxw=V5_Y3RXW, v5s4y3rxm=V5_Y3RXM, v5s4urx=V5_URX, v5s4ks=V5_S4KS)                                # + VF write-through, MMI locals
 # lever rlive: driver settings (ps2rc/pipeline/translate.py --rlive) - on: apply to the next emit_units call(s) whose
 #   unit name is in `units` (the driver sets the pack's main unit); full / indirect: guest addresses (see
 #   analysis.retdemand.solve); stats: filled in
@@ -942,6 +951,34 @@ def _levers(v5, cache, fpu_fast, abi):
     return levers if abi else levers & V5_EXACT
 
 
+_NOCS_SETS = {}
+
+
+def _nocs_set(var):
+    """Guest addresses (first hex word of each line) of the file named by environment variable `var`, or None."""
+    if var not in _NOCS_SETS:
+        path = os.environ.get(var)
+        _NOCS_SETS[var] = None if not path else frozenset(
+            int(ln.split()[0], 16) for ln in open(path, encoding="utf-8") if ln.strip() and not ln.startswith("#"))
+    return _NOCS_SETS[var]
+
+
+def _nocs_on(start):
+    """Lever nocs per function: off for the functions of PS2RC_NOCS_KEEP_ADDRS (set by the driver from [translate]
+    nocs_keep: comma-separated hex) or of the file named by
+    PS2RC_NOCS_KEEP: functions whose frame slots someone reads - e.g. a callee given a pointer into the frame - keep
+    their callee-saved save / restore pairs) and, when PS2RC_NOCS_ONLY names a file, for every function not in it
+    (bisection aid)."""
+    keep = _nocs_set("PS2RC_NOCS_KEEP")
+    if "NOCS_KEEP" not in _NOCS_SETS:                    # the driver's list, through the environment: the translation
+        v = os.environ.get("PS2RC_NOCS_KEEP_ADDRS", "")  # pools are spawned (module globals do not reach them)
+        _NOCS_SETS["NOCS_KEEP"] = frozenset(int(x, 16) for x in v.split(",") if x)
+    if start in _NOCS_SETS["NOCS_KEEP"] or (keep is not None and start in keep):
+        return False
+    only = _nocs_set("PS2RC_NOCS_ONLY")
+    return only is None or start in only
+
+
 def _plan(img, start, addrs, jump_tables, func_starts, narrow, levers, cache):
     """Per-function analyses that decide the representation: (CFG, final narrowed GPRs, dropped callee-saved pairs
     (nocs), q128 instructions {addr: Op}, q128 registers). Shared by translate_function and the ctx32 pre-pass of
@@ -950,7 +987,12 @@ def _plan(img, start, addrs, jump_tables, func_starts, narrow, levers, cache):
     if narrow and any(_j_goto(t, addrs) for t in own_jumps(img, addrs).values()):
         narrow = frozenset()     # the width analysis models `j` as a tail call: no narrowing across its goto loops
     f = fn_cfg(img, start, addrs, jump_tables, func_starts) if cache else None
-    drop = cs_pairs(f, jump_tables) if "nocs" in levers else frozenset()
+    drop = cs_pairs(f, jump_tables) if "nocs" in levers and _nocs_on(start) else frozenset()
+    if drop and "nocsr" in levers:                       # lever nocsr: the saves stay (the frame slots hold what v4
+        drop = frozenset(a for a in drop if f.insn[a].mnem in ("lq", "ld"))   # writes), only the dead restores go
+    if drop and os.environ.get("PS2RC_NOCS_LOG"):
+        with open(os.environ["PS2RC_NOCS_LOG"], "a") as lf:      # one short line per write: safe across workers
+            lf.write("%08x %d\n" % (start, len(drop)))
     conv, qloc = _q128_ops(f, drop, "mloc" in levers, "mlocx" in levers) if "q128" in levers else ({}, frozenset())
     if conv and narrow:
         narrow = narrow - _q128_unnarrow(f, conv, narrow)

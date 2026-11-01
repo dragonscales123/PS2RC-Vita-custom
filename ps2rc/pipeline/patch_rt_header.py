@@ -195,6 +195,40 @@ def _rmb_trapping(key):
             "(uint32_t)o%s); }" % (ret, op, params, "" if ret == "void" else "return ", op, args))
 
 
+RMBU_SIG = {"lwl": "int64_t", "lwr": "uint64_t", "ldl": "uint64_t", "ldr": "uint64_t",
+            "swl": None, "swr": None, "sdl": None, "sdr": None}
+
+
+def _rmb_unaligned_trapping():
+    """rmbx_* of the unaligned (LWL ... SDR) and fused (lever ufuse: uld / ulw / usd / usw) maskbase accessors for the
+    trap set: the trapping accessors of the full guest address base + offset (the rmx_ unaligned twins), so a
+    trap-set function's unaligned access reaches hardware / VU memory through hle_mem_* as with v4 (xlat5, 2026-11-01:
+    FF12's VU0 data-memory upload fn_001ad828 copies through ldl/ldr + sdl/sdr; without these twins its misaligned
+    path went to plain RAM at (0x11004xxx & mask) instead of VU0 memory). A fused access is its pair (ldl at +7 / +3,
+    then ldr at +0), exactly the bytes the two merges move; RAM addresses take one copy."""
+    out = []
+    for op, ret in RMBU_SIG.items():
+        if ret:
+            out.append("static inline %s rmbx_%s(R5900Ctx *c, R5900Mem m, uint32_t b, int32_t o, uint64_t old) { "
+                       "return rmx_%s(c, m, b + (uint32_t)o, old); }" % (ret, op, op))
+        else:
+            out.append("static inline void rmbx_%s(R5900Ctx *c, R5900Mem m, uint32_t b, int32_t o, uint64_t v) { "
+                       "rmx_%s(c, m, b + (uint32_t)o, v); }" % (op, op))
+    out.append("static inline uint64_t rmbx_uld(R5900Ctx *c, R5900Mem m, uint32_t b, int32_t o) { uint32_t a = b + "
+               "(uint32_t)o; if (RT_FASTX(a) && RT_FASTX(a + 7u)) { uint64_t v; memcpy(&v, RMX_PTR(m, a), 8); return v; } "
+               "return rmx_ldr(c, m, a, rmx_ldl(c, m, a + 7u, 0)); }")
+    out.append("static inline uint32_t rmbx_ulw(R5900Ctx *c, R5900Mem m, uint32_t b, int32_t o) { uint32_t a = b + "
+               "(uint32_t)o; if (RT_FASTX(a) && RT_FASTX(a + 3u)) { uint32_t v; memcpy(&v, RMX_PTR(m, a), 4); return v; } "
+               "return (uint32_t)rmx_lwr(c, m, a, (uint64_t)rmx_lwl(c, m, a + 3u, 0)); }")
+    out.append("static inline void rmbx_usd(R5900Ctx *c, R5900Mem m, uint32_t b, int32_t o, uint64_t v) { uint32_t a = "
+               "b + (uint32_t)o; if (RT_FASTX(a) && RT_FASTX(a + 7u)) { memcpy(RMX_PTR(m, a), &v, 8); return; } "
+               "rmx_sdl(c, m, a + 7u, v); rmx_sdr(c, m, a, v); }")
+    out.append("static inline void rmbx_usw(R5900Ctx *c, R5900Mem m, uint32_t b, int32_t o, uint64_t v) { uint32_t a = "
+               "b + (uint32_t)o; if (RT_FASTX(a) && RT_FASTX(a + 3u)) { uint32_t w = (uint32_t)v; memcpy(RMX_PTR(m, a), "
+               "&w, 4); return; } rmx_swl(c, m, a + 3u, v); rmx_swr(c, m, a, v); }")
+    return "\n".join(out)
+
+
 ALIAS_SIZE = {"lb": (1, "uint8_t"), "lh": (2, "uint16_t"), "lw": (4, "uint32_t"), "ld": (8, "uint64_t"),
               "sb": (1, "uint8_t"), "sh": (2, "uint16_t"), "sw": (4, "uint32_t"), "sd": (8, "uint64_t")}
 
@@ -292,6 +326,8 @@ def patch(text, mode="host", alias="inline", maskbase=False):
         unal = _unaligned_trapping(text)
         if unal:
             extra += "\n" + unal
+            if maskbase and rmb_hits:                    # back-end v5s4: the unaligned / fused rmbx_ twins
+                extra += "\n" + _rmb_unaligned_trapping()
         anchor = text_out.rfind("\n#endif")
         return text_out[:anchor] + "\n/* PSP delta: trapping accessors (trap-set functions only) */\n" + \
             extra + "\n" + text_out[anchor:]

@@ -515,15 +515,33 @@ void hle_plat_note_mmio(void *ra, uint32_t a) { (void)ra; (void)a; }
 extern int hle_pack_present_async(void (*fn)(void)) __attribute__((weak));
 extern void hle_pack_gfx_quiesce(void) __attribute__((weak));
 static void present_game(void) { present(1); }
+static void guard_check(const char *when);
 void hle_plat_frame(void)
 {
     static unsigned n;
     extern void hle_vita_overlay_poll(void);
     hle_vita_overlay_poll();
     status_update(0);
+    if (n % 3000 == 2999) guard_check("periodic");
     if (++n & 1) {                                            /* the game picture every second vblank */
         if (!(hle_pack_present_async && hle_pack_present_async(present_game))) present(1);
     }
+}
+
+#ifndef RMB_GUARD
+#define RMB_GUARD 0x10000u
+#endif
+static uint8_t *guard_lo;                                   /* start of the guard below the guest RAM window */
+static void guard_check(const char *when)
+{
+    static uint32_t reported;
+    if (!guard_lo) return;
+    uint32_t bad = 0;
+    const uint8_t *hi = guard_lo + RMB_GUARD + HLE_RAM_SIZE;
+    for (uint32_t i = 0; i < RMB_GUARD; i++) bad += (guard_lo[i] != 0xEE) + (hi[i] != 0xEE);
+    if (bad != reported || when[0] == 'e')
+        LOG("VITA: guest RAM guard check (%s): %u bytes changed\n", when, bad);
+    reported = bad;
 }
 
 static void hole_check(void)
@@ -540,6 +558,7 @@ void hle_plat_exit(int code)
     if (hle_pack_gfx_quiesce) hle_pack_gfx_quiesce();       /* the pack's graphics thread done (the GPU is ours) */
     status_update(1);
     hole_check();
+    guard_check("exit");
     LOG("VITA: exit code %d after %.1f s\n", code, hle_host_seconds());
     hle_plat_log_flush();
     if (logf_) fclose(logf_);
@@ -763,9 +782,19 @@ static int app_main(void)
     __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
     fpscr |= (3u << 22) | (1u << 24);
     __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr));
-    void *ram = memalign(4096, HLE_RAM_SIZE);
-    if (!ram) { LOG("cannot allocate guest RAM\n"); hle_plat_exit(4); }
+    /* the guest RAM window with RMB_GUARD (64 KB) of host memory on both sides, filled with 0xEE (as the PSP harness):
+       back-end v5s4 (lever maskbase) addresses ram + (base & mask) + offset, which lies up to 32 KB outside the window
+       when (base & mask) + offset crosses 0 or the end (runtime/r5900_rt.h; the host check build counts such accesses,
+       0 expected). Without the guard such an access would hit the neighbouring heap block; with it a store lands in
+       the guard and guard_check() reports it (every 3000 vblanks and at exit). */
+    uint8_t *ram_blk = memalign(4096, HLE_RAM_SIZE + 2 * RMB_GUARD);
+    if (!ram_blk) { LOG("cannot allocate guest RAM\n"); hle_plat_exit(4); }
+    memset(ram_blk, 0xEE, RMB_GUARD);
+    memset(ram_blk + RMB_GUARD + HLE_RAM_SIZE, 0xEE, RMB_GUARD);
+    void *ram = ram_blk + RMB_GUARD;
+    guard_lo = ram_blk;
     hle_ram = ram;
+    LOG("VITA: guest RAM %p + 2 x %u KB guard\n", ram, (unsigned)(RMB_GUARD >> 10));
     memset(hle_ram, 0, HLE_RAM_SIZE);
     if (psp_layout) { hle_ram_end = HLE_PACK_RAM_END_PSP; memset(hle_ram + HLE_CODE_LO, 0xA5, HLE_CODE_HI - HLE_CODE_LO); }
     hle_elf_path = VITA_DATA_DIR "/disc/" HLE_PACK_BOOT_ELF;

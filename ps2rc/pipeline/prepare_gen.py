@@ -62,7 +62,8 @@ DECL = re.compile(r"^    (int32_t|uint64_t) r\d+ = ")
 DECL_NAME = re.compile(r"\b(r\d+) = ")
 MFC0 = re.compile(r'(rt_fatal\(c, "mfc0", 0x[0-9a-f]+u, 0x([0-9a-f]+)u\);)')
 ACCESSOR = re.compile(r"\b(rt|rm|rmb)_(lb|lh|lw|ld|sb|sh|sw|sd|lq|sq)\(")   # rmb_: back-end v5s4
-ACCESSOR_UNAL = re.compile(r"\b(rt|rm)_(lwl|lwr|ldl|ldr|swl|swr|sdl|sdr)\(")   # unaligned (rtx_ / rmx_ twins)
+ACCESSOR_UNAL = re.compile(r"\b(rt|rm|rmb)_(lwl|lwr|ldl|ldr|swl|swr|sdl|sdr|uld|ulw|usd|usw)\(")   # unaligned
+# (rtx_ / rmx_ / rmbx_ twins; uld..usw = lever ufuse's fused pairs, rmb_ only: back-end v5s4 maskbase)
 # an access whose base register is gp (r28) or sp (r29) is game data / stack: always RAM, stays a plain access
 GPSP_BASE = re.compile(r"(?:c|m_), \(uint32_t\)\((?:\(\(uint64_t\)\(int64_t\)r(?:28|29)\)|\(uint64_t\)r(?:28|29)\b|"
                        r"r(?:28|29)\b|c->r\[(?:28|29)\]\.d\[0\])"
