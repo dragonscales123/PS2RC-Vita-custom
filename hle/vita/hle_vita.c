@@ -35,6 +35,7 @@
 #include "hle_vita_gxm.h"
 #include "hle_vita_pad.h"
 #include "hle_vita_netlog.h"
+#include "hle_vita_heap.h"                       /* --heapacct, the low-heap guard */
 
 #ifndef HLE_BUILD_ID
 #define HLE_BUILD_ID "DEV"                                    /* mk/build.sh vita sets it */
@@ -381,8 +382,10 @@ void hle_vita_mem_log(const char *why)
     free_kb(&m, &c, &p);
     struct mallinfo mi = mallinfo();
     LOG("VITA mem: %s: free KB main %u, CDRAM %u, phycont %u; lowest main %u; newlib heap %u KB in use, %u KB free "
-        "inside, of %u KB\n", why, m, c, p, min_main_kb, (unsigned)(mi.uordblks >> 10), (unsigned)(mi.fordblks >> 10),
-        (unsigned)(_newlib_heap_size_user >> 10));
+        "inside, of %u KB (%u KB never used)\n", why, m, c, p, min_main_kb, (unsigned)(mi.uordblks >> 10),
+        (unsigned)(mi.fordblks >> 10), (unsigned)(_newlib_heap_size_user >> 10),
+        (unsigned)(((size_t)_newlib_heap_size_user > mi.arena ? (size_t)_newlib_heap_size_user - mi.arena : 0) >> 10));
+    hle_heap_acct_report(why);                                /* --heapacct: the callers holding it */
 }
 void hle_vita_mem_fatal(const char *what, size_t bytes, int err)
 {
@@ -522,6 +525,7 @@ void hle_plat_frame(void)
     extern void hle_vita_overlay_poll(void);
     hle_vita_overlay_poll();
     status_update(0);
+    hle_heap_check();                                         /* the low-heap guard (the pack's droppers) */
     if (n % 3000 == 2999) guard_check("periodic");
     if (++n & 1) {                                            /* the game picture every second vblank */
         if (!(hle_pack_present_async && hle_pack_present_async(present_game))) present(1);
@@ -557,6 +561,7 @@ void hle_plat_exit(int code)
 {
     if (hle_pack_gfx_quiesce) hle_pack_gfx_quiesce();       /* the pack's graphics thread done (the GPU is ours) */
     status_update(1);
+    hle_heap_acct_final();                                    /* --heapacct: every caller's high-water mark */
     hole_check();
     guard_check("exit");
     LOG("VITA: exit code %d after %.1f s\n", code, hle_host_seconds());
@@ -675,6 +680,9 @@ static void read_args(void)
         else if (!strcmp(a, "--gpuclock") && v) gpu_mhz = atoi(argv[++i]);    /* 0: leave the GPU clocks as they are */
         else if (!strcmp(a, "--xbarclock") && v) xbar_mhz = atoi(argv[++i]);
         else if (!strcmp(a, "--prof")) hle_pz_opt_on = 1;
+        else if (!strcmp(a, "--heapacct")) { extern void hle_heap_acct_begin(void); hle_heap_acct_begin(); }
+        else if (!strcmp(a, "--heaplow") && v) hle_heap_low_kb = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(a, "--heaphigh") && v) hle_heap_high_kb = (unsigned)atoi(argv[++i]);
         else if (!strcmp(a, "--prof-summary") && v) hle_pz_opt_summary_s = atoi(argv[++i]);
         else if (hle_pack_host_arg && hle_pack_host_arg(argc, argv, &i)) ;
         else LOG("args.txt: unknown option %s\n", a);
