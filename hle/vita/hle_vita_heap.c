@@ -22,13 +22,15 @@ extern int _newlib_heap_size_user;
 int hle_heap_acct_on;
 unsigned hle_heap_low_kb = 6144, hle_heap_high_kb = 12288;
 volatile int hle_heap_low;
+volatile uint32_t hle_heap_low_events;             /* the guard's checks below --heaplow (every 8th vblank while low) */
 
 /* ------------------------------------------------------------------ failures (always) */
-static volatile uint32_t fail_site, fail_bytes, fail_count;
+static volatile uint32_t fail_site, fail_bytes;
+volatile uint32_t hle_heap_fail_count;             /* (a pack's --loudfb banner shows it moving) */
 static void failed(uint32_t site, size_t n, const char *what)
 {
-    fail_site = site, fail_bytes = (uint32_t)n, fail_count++;
-    if (fail_count <= 20) {                        /* (LOG formats into a static buffer: no heap) */
+    fail_site = site, fail_bytes = (uint32_t)n, hle_heap_fail_count++;
+    if (hle_heap_fail_count <= 20) {                        /* (LOG formats into a static buffer: no heap) */
         struct mallinfo mi = mallinfo();
         LOG("VITA heap: FAILED %s of %u bytes, caller %08x; heap %u KB in use, %u KB free inside\n", what, (unsigned)n,
             (unsigned)site, (unsigned)(mi.uordblks >> 10), (unsigned)(mi.fordblks >> 10));
@@ -36,7 +38,7 @@ static void failed(uint32_t site, size_t n, const char *what)
 }
 void __wrap_abort(void)
 {
-    if (fail_count) {                              /* (abort after a failed allocation: say so, not a crash dump) */
+    if (hle_heap_fail_count) {                              /* (abort after a failed allocation: say so, not a crash dump) */
         static char what[64];
         snprintf(what, sizeof what, "heap, caller %08x", (unsigned)fail_site);
         hle_vita_mem_fatal(what, fail_bytes, 0);
@@ -274,15 +276,14 @@ void hle_heap_check(void)
     }
     if (fr >= (size_t)hle_heap_low_kb << 10) return;
     if (!hle_heap_low) hle_heap_low = 1;
-    static unsigned events;
     size_t got = 0;
     for (int i = 0; i < ndrops && fr + got < (size_t)hle_heap_high_kb << 10; i++) {
         size_t g = drops[i].fn();
-        if (g && events < 50) LOG("VITA heap: low (%u KB free): %s dropped %u KB\n", (unsigned)(fr >> 10), drops[i].name,
+        if (g && hle_heap_low_events < 50) LOG("VITA heap: low (%u KB free): %s dropped %u KB\n", (unsigned)(fr >> 10), drops[i].name,
                                   (unsigned)(g >> 10));
         got += g;
     }
-    if (events++ < 50) {
+    if (hle_heap_low_events++ < 50) {
         unsigned nf = 0;
         size_t big = hle_heap_largest_free(&nf);
         LOG("VITA heap: low-heap guard: %u KB free before, %u KB after (%u KB dropped); largest free block %u KB\n",

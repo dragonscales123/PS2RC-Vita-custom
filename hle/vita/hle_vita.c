@@ -14,7 +14,9 @@
  * script|live|mix (default: script with --pad, else live), --no-live-pad (= --input script), --pad-map SRC=PS2,...,
  * --deadzone N, --stick-mode wide|analog. Without a --pad script the Vita's controls play and there is no run time
  * limit unless --max-seconds is given (600 s otherwise). --netlog IP:PORT: run.log, a heartbeat and the files the run
- * writes, live to a PC over Wi-Fi (hle_vita_netlog.c; off without it).
+ * writes, live to a PC over Wi-Fi (hle_vita_netlog.c; off without it). --osdshift 1 (OLED burn-in): the status text
+ * moved by a few pixels each run and its steady lines dimmed (default off: sceKernelGetModel cannot tell an OLED model).
+ * A pack's alert lines (hle_pack_alert_lines, e.g. FF12's --loudfb fallback banner) are drawn in magenta under line 6.
  */
 #include <psp2/ctrl.h>
 #include <psp2/display.h>
@@ -24,6 +26,7 @@
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/power.h>
+#include <psp2/rtc.h>
 #include <malloc.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -104,23 +107,31 @@ static const uint8_t font_rows[][5] = {
 #define CW (4 * SC)                                           /* a character's advance */
 #define LH (5 * SC + 4)                                       /* a line's height */
 #define MX 4                                                  /* the margin from the screen's top left corner */
+/* --osdshift 1 (OLED burn-in): the whole text block moved by osd_dx / osd_dy pixels, a new offset each run (from the
+   clock), and its steady lines (white, green, grey, yellow) dimmed; red errors and the magenta alerts stay bright */
+static int osd_shift = -1, osd_dx, osd_dy;
+#define OSD_X0 (MX + osd_dx)
 static void fb_fill(int y0, int h, int w, uint32_t abgr)
 {
     for (int y = y0; y < y0 + h && y < FB_H; y++)
-        for (int x = 0; x < FB_W; x++) fb[y * FB_W + x] = x < w ? abgr : 0;
+        for (int x = 0; x < FB_W; x++) fb[y * FB_W + x] = x >= osd_dx && x < osd_dx + w ? abgr : 0;
 }
 int hle_vita_overlay_on = 1;                                  /* the status text drawn (a tap on the picture toggles) */
 int hle_vita_overlay_h;                                       /* the rows the text reaches (the overlay drawn) */
+#define RED 0xFF4040FFu
+#define MAGENTA 0xFFFF30FFu                                   /* the pack's alerts (--loudfb: a fallback ran) */
 /* a line of text in the top left corner on a translucent band as wide as the text; "" clears the line */
 static void fb_text(int line, uint32_t abgr, const char *s)
 {
     if (!fb || line < 0 || line > 24) return;
-    int y0 = MX + line * LH, n = (int)strlen(s), maxc = (FB_W - 2 * MX) / CW;
+    int y0 = MX + osd_dy + line * LH, n = (int)strlen(s), maxc = (FB_W - 2 * MX - osd_dx) / CW;
     if (n > maxc) n = maxc;
     if (y0 + LH > hle_vita_overlay_h) hle_vita_overlay_h = y0 + LH;
     fb_fill(y0, LH, n ? 2 * MX + n * CW - SC : 0, 0xA0000000u);
     fb_dirty = 1;
     y0 += 2;
+    if (osd_shift > 0 && abgr != RED && abgr != MAGENTA)          /* (dimmed: each colour channel at 5/8) */
+        abgr = 0xFF000000u | ((abgr >> 3 & 0x1F1F1Fu) * 5);
     for (int col = 0; *s && col < maxc; s++, col++) {
         char ch = (*s >= 'a' && *s <= 'z') ? (char)(*s - 32) : *s;
         const char *p = strchr(font_chars, ch);
@@ -131,7 +142,7 @@ static void fb_text(int line, uint32_t abgr, const char *s)
                 if (g[r] & (4 >> b))
                     for (int yy = 0; yy < SC; yy++)
                         for (int xx = 0; xx < SC; xx++)
-                            fb[(y0 + r * SC + yy) * FB_W + MX + col * CW + b * SC + xx] = abgr;
+                            fb[(y0 + r * SC + yy) * FB_W + OSD_X0 + col * CW + b * SC + xx] = abgr;
     }
 }
 static void fb_textf(int line, uint32_t abgr, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
@@ -148,7 +159,6 @@ static void fb_textf(int line, uint32_t abgr, const char *fmt, ...)
 #define GREY 0xFF909090u
 #define GREEN 0xFF60FF60u
 #define YELLOW 0xFF40FFFFu
-#define RED 0xFF4040FFu
 /* The screen (sceGxm, hle_vita_gxm.c): the game picture (a texture of the pack's GPU back-end, or the pack's GS output
    as RGB) scaled to the screen height, under the status text (fb: a 960x544 RGBA overlay, transparent where empty).
    fb is plain memory, drawn on the emulator's thread; with the GPU up, text_publish copies its rows into whichever of
@@ -169,6 +179,35 @@ static void text_publish(void)
     __sync_synchronize();
     text_cur = n;
     fb_dirty = 0;
+}
+/* the status text as the screen has it now (the published overlay): <name>.ppm (RGB) and <name>a.pgm (its alpha), 960 x
+   544, through hle_plat_write_file (--netlog sends them to the PC); for a pack's screenshot (FF12 --shot), to lay over
+   its game picture on the PC. Any thread; a test switch's (the buffer is allocated for the call) */
+int hle_plat_write_file(const char *name, const void *data, size_t n);
+int hle_vita_osd_save(const char *name)
+{
+    const uint32_t *src = gpu_ok ? text_mem[text_cur] : fb;
+    if (!src || !name) return -1;
+    char hdr[32], fn[96];
+    int hl = snprintf(hdr, sizeof hdr, "P6\n%d %d\n255\n", FB_W, FB_H);
+    uint8_t *b = malloc((size_t)hl + (size_t)FB_W * FB_H * 3);
+    if (!b) return -1;
+    memcpy(b, hdr, (size_t)hl);
+    for (int i = 0; i < FB_W * FB_H; i++) {
+        uint32_t c = src[i];
+        b[hl + 3 * i] = (uint8_t)c, b[hl + 3 * i + 1] = (uint8_t)(c >> 8), b[hl + 3 * i + 2] = (uint8_t)(c >> 16);
+    }
+    snprintf(fn, sizeof fn, "%s.ppm", name);
+    int r = hle_plat_write_file(fn, b, (size_t)hl + (size_t)FB_W * FB_H * 3);
+    hl = snprintf(hdr, sizeof hdr, "P5\n%d %d\n255\n", FB_W, FB_H);
+    memcpy(b, hdr, (size_t)hl);
+    for (int i = 0; i < FB_W * FB_H; i++) b[hl + i] = (uint8_t)(src[i] >> 24);
+    snprintf(fn, sizeof fn, "%sa.pgm", name);
+    if (hle_plat_write_file(fn, b, (size_t)hl + (size_t)FB_W * FB_H) < 0) r = -1;
+    free(b);
+    LOG("VITA: overlay saved as %s.ppm / %sa.pgm (offset +%d,+%d, aspect %s)\n", name, name, osd_dx, osd_dy,
+        aspect_wide ? "16:9" : "4:3");
+    return r;
 }
 static uint32_t *game_px;                                     /* 640 x 512 RGBA: the software picture */
 #define GAME_W 640
@@ -251,6 +290,8 @@ static void present(int game)
     } else hle_gxm_present(NULL, 0, 0, 0, 0, NULL, &tex_text[text_cur]);
 }
 
+#define ALERT_LINE 7                                          /* the pack's alert lines: 7 .. 7 + ALERT_MAX - 1 */
+#define ALERT_MAX 14
 /* once per real second (from the vblank hook): the status block, and every 10 s a timeline line in the log */
 static int milestone_line __attribute__((unused)) = 9;
 static void status_update(int final)
@@ -292,6 +333,19 @@ static void status_update(int final)
         static int shown;
         if (ps && *ps) fb_text(5, act ? YELLOW : GREY, ps), shown = 1;
         else if (shown) fb_text(5, WHITE, ""), shown = 0;
+    }
+    /* the pack's alerts under the job label, magenta (FF12 --loudfb: a fallback counter that moved in the last seconds;
+       the pack logs each with its frame); lines no longer given are cleared */
+    extern int hle_pack_alert_lines(const char **lines, int max) __attribute__((weak));
+    if (hle_pack_alert_lines && !final) {
+        static int shown;
+        const char *al[ALERT_MAX];
+        int n = hle_pack_alert_lines(al, ALERT_MAX);
+        if (n < 0) n = 0;
+        if (n > ALERT_MAX) n = ALERT_MAX;
+        for (int k = 0; k < n; k++) fb_text(ALERT_LINE + k, MAGENTA, al[k]);
+        for (int k = n; k < shown; k++) fb_text(ALERT_LINE + k, WHITE, "");
+        shown = n;
     }
     if (real >= next_log || final) {
         extern unsigned hle_vita_pad_reads;                   /* where the game is: a hang shows as one loop, no reads */
@@ -667,6 +721,7 @@ static void read_args(void)
         else if (!strcmp(a, "--rtclock") && v) hle_rtclock_on = atoi(argv[++i]);          /* hle_bootpace.h */
         else if (!strcmp(a, "--rtclockmax") && v) hle_rtclock_max_ms = atoi(argv[++i]);
         else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */
+        else if (!strcmp(a, "--osdshift") && v) osd_shift = atoi(argv[++i]);              /* OLED: text moved, dimmed */
         else if (!strcmp(a, "--memcard") && v) {             /* another card folder in the data folder (benchmark runs
                                                                  on an empty card, the player's saves untouched) */
             static char mc[256];
@@ -722,21 +777,44 @@ int main(void)
     return 0;
 }
 
+/* the build id (line 0) and job.txt (line 6: what a test run is for, devq) */
+static char job[96];
+static void osd_static(void)
+{
+    fb_text(0, WHITE, "PS2RC " HLE_BUILD_ID);                /* the build id: time, core and pack commits */
+    if (job[0]) fb_text(6, YELLOW, job);
+}
+/* --osdshift (default -1: on for a model known to have an OLED screen; sceKernelGetModel tells a Vita from a PS TV only,
+   so off unless asked): a per-run offset of the whole text block, its steady lines dimmed */
+static void osd_setup(void)
+{
+    int model = sceKernelGetModel();
+    if (osd_shift < 0) osd_shift = 0;                         /* (no OLED / LCD test without kernel help) */
+    if (osd_shift) {
+        SceRtcTick tk;
+        uint32_t s = sceRtcGetCurrentTick(&tk) >= 0 ? (uint32_t)(tk.tick / 1000000u) : (uint32_t)t0_us;
+        s *= 2654435761u;                                     /* (a new offset each run: from the clock's seconds) */
+        osd_dx = (int)(s >> 24) % 13, osd_dy = (int)(s >> 16 & 0xFF) % 8;
+        memset(fb, 0, FB_W * FB_H * 4);                       /* (the boot lines again, moved) */
+        hle_vita_overlay_h = 0;
+        osd_static();
+    }
+    LOG("VITA: model %08x; --osdshift %d (text block at +%d,+%d, steady lines dimmed)\n", (unsigned)model, osd_shift,
+        osd_dx, osd_dy);
+}
 static int app_main(void)
 {
     t0_us = sceKernelGetProcessTimeWide();
     fb_init();
-    fb_text(0, WHITE, "PS2RC " HLE_BUILD_ID);                /* the build id: time, core and pack commits */
     {                                                         /* job.txt: what a test run is for (devq), shown */
         FILE *jf = fopen(VITA_DATA_DIR "/job.txt", "r");
-        char job[96] = "";
         if (jf) {
             if (!fgets(job, sizeof job, jf)) job[0] = 0;
             fclose(jf);
         }
         job[strcspn(job, "\r\n")] = 0;
-        if (job[0]) fb_text(6, YELLOW, job);
     }
+    osd_static();
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
     sceIoMkdir("ux0:data/ps2rc", 0777);                       /* the data folder and its card, if missing */
     sceIoMkdir(VITA_DATA_DIR, 0777);
@@ -762,6 +840,7 @@ static int app_main(void)
     hle_max_seconds = 600;
     hle_mc_host_dir = VITA_DATA_DIR "/memcard";
     read_args();
+    if (fb) osd_setup();
     /* live input (the default without --pad): a game to play, so no run time limit unless --max-seconds asks one */
     if (hle_vita_pad_setup() && !max_seconds_set) hle_max_seconds = 1 << 30;
     scePowerSetArmClockFrequency(clock_mhz);

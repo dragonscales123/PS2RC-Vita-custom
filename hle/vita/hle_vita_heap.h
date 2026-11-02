@@ -14,6 +14,7 @@
 #ifndef HLE_VITA_HEAP_H
 #define HLE_VITA_HEAP_H
 #include <stddef.h>
+#include <stdint.h>
 
 extern int hle_heap_acct_on;                       /* --heapacct */
 void hle_heap_acct_report(const char *why);        /* the sites lines (with --heapacct; nothing otherwise) */
@@ -31,5 +32,7 @@ void hle_heap_check(void);                         /* (the core: safe points, th
 /* 1 from the moment the heap's free bytes fall under the low mark until they are over the high mark again: caches with a
    budget (any thread) keep a smaller one meanwhile */
 extern volatile int hle_heap_low;
+extern volatile uint32_t hle_heap_low_events;      /* checks that found the heap low (a pack's --loudfb shows them) */
+extern volatile uint32_t hle_heap_fail_count;      /* allocations that failed (malloc / calloc / memalign / realloc) */
 extern unsigned hle_heap_low_kb, hle_heap_high_kb; /* --heaplow KB / --heaphigh KB (defaults 6144 / 12288) */
 #endif
