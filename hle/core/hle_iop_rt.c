@@ -36,6 +36,7 @@
 #include "hle.h"
 #include "hle_prof.h"
 #include "hle_iop_rt.h"
+#include "hle_fast.h"                                /* x_ioptick */
 
 #ifdef HLE_HAVE_IOP_RT
 
@@ -370,28 +371,79 @@ int hle_iop_rt_dma_to_iop(uint32_t iop_addr, uint32_t ee_addr, uint32_t n)
 uint32_t hle_iop_rt_heap_alloc(uint32_t size) { return rt ? iop_rt_heap_alloc(rt, size) : 0; }
 int hle_iop_rt_heap_free(uint32_t addr) { return rt ? iop_rt_heap_free(rt, addr) : -1; }
 
+/* x_ioptick (default 1): the IOP's hardware timers expire at their own times within the frame - the clock and the
+   sound are advanced to each expiry, the handler runs, then the threads it woke run (at that time); 0 = the old batch:
+   the frame's sound first, then every expiry of the frame back to back at the frame's end. The sound driver's
+   sequencer runs from its 240 Hz timer; batched, its ticks bunched at the vblank (music ~half speed on the device:
+   the user's report, 2026-11-03; SFX / voice, not sequenced, were right) */
+static void iop_advance(uint64_t to_us)
+{
+    if (to_us <= iop_us) return;
+    iop_rt_advance_us(rt, to_us - iop_us);
+    iop_us = to_us;
+}
+
 void hle_iop_rt_vblank(void)
 {
     if (!rt) return;
+    static int tick_mode = -1;
+    if (tick_mode < 0) tick_mode = hle_x_opt("ioptick", 1);
     uint64_t before = iop_us;
-    sync_time();
-    { PZ_SCOPE_G(iopspu); spu_play(); }
-    uint64_t dns = (iop_us - before) * 1000ull;
-    int nt = iop_rt_timer_count(rt);
-    for (int k = 0; k < nt && k < IOP_MAX_TIMERS; k++) {
-        uint64_t period = iop_rt_timer_active(rt, k) ? iop_rt_timer_period_ns(rt, k) : 0;
-        if (!period) { timer_acc_ns[k] = 0; continue; }
-        timer_acc_ns[k] += dns;
-        int n = 0;
-        while (timer_acc_ns[k] >= period && n < IOP_MAX_EXPIRE) {
-            iop_rt_timer_expire(rt, k);
-            timer_acc_ns[k] -= period;
-            n++;
+    if (!tick_mode) {
+        sync_time();
+        { PZ_SCOPE_G(iopspu); spu_play(); }
+        uint64_t dns = (iop_us - before) * 1000ull;
+        int nt = iop_rt_timer_count(rt);
+        for (int k = 0; k < nt && k < IOP_MAX_TIMERS; k++) {
+            uint64_t period = iop_rt_timer_active(rt, k) ? iop_rt_timer_period_ns(rt, k) : 0;
+            if (!period) { timer_acc_ns[k] = 0; continue; }
+            timer_acc_ns[k] += dns;
+            int n = 0;
+            while (timer_acc_ns[k] >= period && n < IOP_MAX_EXPIRE) {
+                iop_rt_timer_expire(rt, k);
+                timer_acc_ns[k] -= period;
+                n++;
+            }
+            timer_expiries += (uint64_t)n;
+            if (n == IOP_MAX_EXPIRE) { timer_dropped += timer_acc_ns[k] / period; timer_acc_ns[k] = 0; }
         }
-        timer_expiries += (uint64_t)n;
-        if (n == IOP_MAX_EXPIRE) { timer_dropped += timer_acc_ns[k] / period; timer_acc_ns[k] = 0; }
+        iop_rt_run(rt);                               /* (the runtime delivered the vblanks on its clock) */
+        return;
     }
-    iop_rt_run(rt);                                   /* (the runtime delivered the vblanks on its clock) */
+    iop_rt_set_vblank_hz(rt, hle_vblank_hz);
+    uint64_t target = hle_vtime * 1000000ull / EE_HZ;
+    int n = 0;
+    while (n < IOP_MAX_EXPIRE) {
+        /* the next expiry: the timer with the least time left (in us, rounded up) */
+        int nt = iop_rt_timer_count(rt), kk = -1;
+        uint64_t due = 0;
+        for (int k = 0; k < nt && k < IOP_MAX_TIMERS; k++) {
+            uint64_t period = iop_rt_timer_active(rt, k) ? iop_rt_timer_period_ns(rt, k) : 0;
+            if (!period) { timer_acc_ns[k] = 0; continue; }
+            uint64_t left = timer_acc_ns[k] >= period ? 0 : period - timer_acc_ns[k];
+            uint64_t d = iop_us + (left + 999u) / 1000u;
+            if (kk < 0 || d < due) kk = k, due = d;
+        }
+        if (kk < 0 || due > target) break;
+        uint64_t from = iop_us;
+        iop_advance(due);
+        { PZ_SCOPE_G(iopspu); spu_play(); }
+        uint64_t dns = (iop_us - from) * 1000ull;
+        for (int k = 0; k < nt && k < IOP_MAX_TIMERS; k++) timer_acc_ns[k] += dns;
+        uint64_t period = iop_rt_timer_period_ns(rt, kk);
+        iop_rt_timer_expire(rt, kk);
+        timer_acc_ns[kk] = timer_acc_ns[kk] >= period ? timer_acc_ns[kk] - period : 0;
+        timer_expiries++;
+        n++;
+        iop_rt_run(rt);                               /* the threads the handler woke, at the expiry's time */
+    }
+    if (n == IOP_MAX_EXPIRE) timer_dropped++;
+    uint64_t from = iop_us;
+    iop_advance(target);
+    { PZ_SCOPE_G(iopspu); spu_play(); }
+    uint64_t dns = (iop_us - from) * 1000ull;
+    for (int k = 0; k < IOP_MAX_TIMERS; k++) timer_acc_ns[k] += dns;
+    iop_rt_run(rt);
 }
 
 void hle_iop_rt_report(void)
@@ -444,6 +496,11 @@ void hle_iop_rt_report(void)
         (unsigned long long)hle_spu2_stats[3], (unsigned long long)hle_spu2_stats[1],
         (unsigned long long)hle_spu2_stats[2], s->sd_dmas,
         s->sd_dma_bytes, (double)rpc_wait_us / 1e6, (unsigned long long)dma_to_iop_bytes);
+    {
+        extern uint64_t iop_sema_overflows;
+        LOG("IOP runtime: semaphore signals refused at the maximum (lost): %llu; timer mode x_ioptick %d\n",
+            (unsigned long long)iop_sema_overflows, hle_x_opt("ioptick", 1));
+    }
     hle_snd_report();
     if (snd_check_runs) LOG("SND check: %llu runs compared, %llu with a voice differing\n",
                             (unsigned long long)snd_check_runs, (unsigned long long)snd_check_bad);

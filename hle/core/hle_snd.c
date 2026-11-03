@@ -265,8 +265,17 @@ static void set_param(unsigned vi, unsigned p, uint16_t val)
     }
 }
 
+static int snd_trace = -1;                             /* host debug: PS2RC_SND_TRACE=1 logs every key on */
 static void key_on(unsigned core, uint32_t mask)
 {
+    if (snd_trace < 0) { const char *e = getenv("PS2RC_SND_TRACE"); snd_trace = e && *e == '1'; }
+    if (snd_trace)
+        for (int i = 0; i < 24; i++)
+            if (mask & (1u << i)) {
+                MVoice *x = &mv[core * 24 + i];
+                LOG("SNDKEY f%llu v%u pitch %04x ssa %06x adsr %04x/%04x vol %04x/%04x\n", (unsigned long long)hle_frame,
+                    core * 24 + i, x->pitch, x->ssa, x->adsr1, x->adsr2, x->volreg[0], x->volreg[1]);
+            }
     for (int i = 0; i < 24; i++)
         if (mask & (1u << i)) {
             MVoice *x = &mv[core * 24 + i];

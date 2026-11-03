@@ -663,13 +663,14 @@ void hle_DeleteSema(IopCpu *c)
     iop_rt_preempt_check(rt);
 }
 
+uint64_t iop_sema_overflows;                              /* signals refused at the semaphore's maximum */
 static int signal_sema(IopRt *rt, uint32_t id)
 {
     IopSema *s = sema(rt, id);
     if (!s) return KE_UNKNOWN_SEMID;
     int t = first_blocked(rt, W_SEMA, (int)id, (int)(s->attr & 1u));
     if (t >= 0) { iop_rt_ready(rt, t, KE_OK); return KE_OK; }
-    if (s->count >= s->max) return KE_SEMA_OVF;
+    if (s->count >= s->max) { iop_sema_overflows++; return KE_SEMA_OVF; }
     s->count++;
     return KE_OK;
 }
@@ -996,6 +997,11 @@ void iop_rt_timer_expire(IopRt *rt, int k)
     if (!iop_rt_timer_active(rt, k)) return;
     IopTimer *t = &rt->tim[k];
     uint32_t next = iop_rt_call_handler(rt, t->handler, t->gp, t->common, 0, 0);
+    {   /* debug: PS2RC_TIMER_TRACE=1 logs the handler's returns */
+        static int tr = -1, n;
+        if (tr < 0) { const char *e = getenv("PS2RC_TIMER_TRACE"); tr = e && *e == '1'; }
+        if (tr && n++ < 40) iop_rt_log(rt, 1, "IOP timer %d expire %d: compare %u -> handler returned %u (mode %x)\n", k, n, t->compare, next, t->mode);
+    }
     if (!next) t->started = 0;
     else t->compare = next;
 }
