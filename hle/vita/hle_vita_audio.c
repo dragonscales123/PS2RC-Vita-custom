@@ -24,6 +24,7 @@
 #include "audio_stretch.h"
 
 int hle_vita_snd_opt = 0, hle_vita_snd_core = 1, hle_vita_snd_lat_ms = 100, hle_vita_snd_vol = 32768;
+int hle_vita_snd_prio = 0x41;                                  /* --sndprio: the mixer's (0x40 = highest user) */
 
 #define RATE 48000u
 #define RING_FRAMES 32768u                                     /* 683 ms at 48 kHz (128 KB) */
@@ -94,6 +95,8 @@ static int out_main(SceSize args, void *argp)
     return 0;
 }
 
+static void idle_mark(void);
+
 int hle_vita_snd_arg(int argc, char **argv, int *i)
 {
     const char *a = argv[*i];
@@ -102,12 +105,14 @@ int hle_vita_snd_arg(int argc, char **argv, int *i)
     else if (!strcmp(a, "--sndcore")) hle_vita_snd_core = atoi(argv[++*i]);
     else if (!strcmp(a, "--sndlat")) hle_vita_snd_lat_ms = atoi(argv[++*i]);
     else if (!strcmp(a, "--sndvol")) hle_vita_snd_vol = atoi(argv[++*i]);
+    else if (!strcmp(a, "--sndprio")) hle_vita_snd_prio = (int)strtol(argv[++*i], NULL, 0);
     else return 0;
     return 1;
 }
 
 void hle_vita_audio_init(void)
 {
+    idle_mark();
     hle_snd_opt = 0;
     if (!hle_vita_snd_opt) { LOG("VITA snd: off (--snd 1 to hear the game; the voice model runs state-only)\n"); return; }
     int16_t *buf = malloc(RING_FRAMES * 4u);
@@ -127,7 +132,7 @@ void hle_vita_audio_init(void)
     static const int masks[3] = {SCE_KERNEL_CPU_MASK_USER_0, SCE_KERNEL_CPU_MASK_USER_1, SCE_KERNEL_CPU_MASK_USER_2};
     int mask = masks[(unsigned)hle_vita_snd_core % 3u];
     A.sema = sceKernelCreateSema("ps2rc_snd", 0, 0, 1, NULL);
-    A.th_mix = sceKernelCreateThread("ps2rc_sndmix", mix_main, 0x41, 0x8000, 0, mask, NULL);
+    A.th_mix = sceKernelCreateThread("ps2rc_sndmix", mix_main, hle_vita_snd_prio, 0x8000, 0, mask, NULL);
     A.th_out = sceKernelCreateThread("ps2rc_sndout", out_main, 0x40, 0x4000, 0, mask, NULL);
     if (A.sema < 0 || A.th_mix < 0 || A.th_out < 0) {
         LOG("VITA snd: threads not created (sema %08x, mixer %08x, output %08x): off\n", (unsigned)A.sema,
@@ -152,9 +157,47 @@ void hle_vita_audio_init(void)
 }
 
 /* the exit path: the threads ended and the port closed before the process goes */
+/* a thread's CPU time (the kernel's run clock), us */
+static uint64_t run_us(SceUID th)
+{
+    SceKernelThreadInfo ti;
+    memset(&ti, 0, sizeof ti);
+    ti.size = sizeof ti;
+    if (sceKernelGetThreadInfo(th, &ti) < 0) return 0;
+    return (uint64_t)ti.runClocks;
+}
+
+/* each CPU's idle time (the kernel's): which core has room */
+static uint64_t idle0[4], idle_t0;
+static void idle_mark(void)
+{
+    SceKernelSystemInfo si;
+    memset(&si, 0, sizeof si);
+    si.size = sizeof si;
+    if (sceKernelGetSystemInfo(&si) < 0) return;
+    for (int c = 0; c < 4; c++) idle0[c] = si.cpuInfo[c].idleClock;
+    idle_t0 = sceKernelGetProcessTimeWide();
+}
+static void idle_log(void)
+{
+    SceKernelSystemInfo si;
+    memset(&si, 0, sizeof si);
+    si.size = sizeof si;
+    if (!idle_t0 || sceKernelGetSystemInfo(&si) < 0) return;
+    double t = (double)(sceKernelGetProcessTimeWide() - idle_t0);
+    LOG("VITA snd: CPU idle over the run: core 0 %.1f %%, core 1 %.1f %%, core 2 %.1f %%, core 3 %.1f %% (active mask %x)\n",
+        100.0 * (si.cpuInfo[0].idleClock - idle0[0]) / t, 100.0 * (si.cpuInfo[1].idleClock - idle0[1]) / t,
+        100.0 * (si.cpuInfo[2].idleClock - idle0[2]) / t, 100.0 * (si.cpuInfo[3].idleClock - idle0[3]) / t,
+        (unsigned)si.activeCpuMask);
+}
+
 void hle_vita_audio_stop(void)
 {
+    idle_log();
     if (A.th_out < 0) return;
+    uint64_t cpu_mix = run_us(A.th_mix), cpu_out = run_us(A.th_out);
+    LOG("VITA snd: thread CPU time (run clocks): mixer %.1f s, output %.1f s; mixer priority %#x\n", cpu_mix / 1e6,
+        cpu_out / 1e6, hle_vita_snd_prio);
     A.stop = 1;
     snd_kick();
     SceUInt to = 500000;

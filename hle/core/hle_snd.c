@@ -28,6 +28,7 @@
 #include <string.h>
 #include "hle.h"
 #include "hle_snd.h"
+#include "hle_plat.h"                                  /* hle_plat_pace_now_us: the stage timing */
 
 int hle_snd_opt = -1;
 int hle_snd_on;
@@ -411,7 +412,7 @@ typedef struct {
     int32_t outl, outr, prevl, prevr;                  /* the last two 24 kHz outputs (interpolated back to 48) */
 } Rev;
 static Rev rev[2];
-static uint64_t st_rev_steps;
+static uint64_t st_rev_steps, st_us_voice, st_us_rev, st_us_mix;
 int hle_snd_reverb = 1;                                /* 0: no reverb (A/B) */
 
 static void rev_mode(Rev *r, int mode)
@@ -482,6 +483,7 @@ static void rev_run(Rev *r, const int32_t *wet, int32_t *out, unsigned k, int32_
 
 static void render(unsigned k)
 {
+    uint64_t t0 = hle_plat_pace_now_us(), t_rev = 0;
     memset(acc, 0, sizeof acc);
     for (unsigned c = 0; c < 2; c++) {
         uint32_t ml = cr(c, SND_CR_VMIXL), mr = cr(c, SND_CR_VMIXR), el = cr(c, SND_CR_VMIXEL), er = cr(c, SND_CR_VMIXER);
@@ -494,6 +496,8 @@ static void render(unsigned k)
     /* each core (PCSX2's V_Core::Mix order): dry = voices x MMIX SndDry (+ core 1: core 0's output x ExtDry x AVOL);
        wet = voices x MMIX SndWet (+ core 1: core 0's output x ExtWet x AVOL) -> reverb x EVOL (core attribute effect
        enable, a preset chosen); out = (dry + reverb) x MVOL. Core 0's output feeds core 1, core 1's is heard. */
+    uint64_t t1 = hle_plat_pace_now_us();
+    st_us_voice += t1 - t0;
     int32_t *o0 = acc[0][0], *o1 = acc[1][0];          /* (the dry sums become the cores' outputs in place) */
     for (unsigned c = 0; c < 2; c++) {
         uint32_t mm = cr(c, SND_CR_MMIX);
@@ -518,7 +522,11 @@ static void render(unsigned k)
         int mode = (int)cr(c, SND_CR_FXMODE) & 0xFF;
         if (mode != r->mode) rev_mode(r, mode);
         int32_t evl = (int16_t)cr(c, SND_CR_EVOLL), evr = (int16_t)cr(c, SND_CR_EVOLR);
-        if (hle_snd_reverb && r->buf && r->mode && cr(c, SND_CR_FXON) && (evl || evr)) rev_run(r, wet, dry, k, evl, evr);
+        if (hle_snd_reverb && r->buf && r->mode && cr(c, SND_CR_FXON) && (evl || evr)) {
+            uint64_t r0 = hle_plat_pace_now_us();
+            rev_run(r, wet, dry, k, evl, evr);
+            t_rev += hle_plat_pace_now_us() - r0;
+        }
         uint16_t mrl = (uint16_t)cr(c, SND_CR_MVOLL), mrr = (uint16_t)cr(c, SND_CR_MVOLR);
         if (!(mrl & 0x8000)) mvol_lvl[c][0] = vol_fixed(mrl);
         if (!(mrr & 0x8000)) mvol_lvl[c][1] = vol_fixed(mrr);
@@ -540,6 +548,8 @@ static void render(unsigned k)
         outbuf[2 * s + 1] = (int16_t)r;
     }
     st_frames += k;
+    st_us_rev += t_rev;
+    st_us_mix += hle_plat_pace_now_us() - t1 - t_rev;
     if (plat.out) plat.out(outbuf, k);
 }
 #undef MUL
@@ -668,6 +678,9 @@ void hle_snd_report(void)
         (unsigned long long)st_blocks, (int)st_peak, (unsigned long long)st_clip, (unsigned long long)st_cmds,
         (unsigned long long)st_runs, (unsigned long long)st_full_waits, (unsigned long long)st_ramw,
         (unsigned long long)(st_ramw_bytes >> 10), (unsigned long long)st_data_waits, (unsigned long long)st_wait_spins);
+    LOG("SND: mixer time (wall, us per 1000 frames): voices %.0f, reverb %.0f, core mix %.0f\n",
+        st_frames ? st_us_voice * 1000.0 / st_frames : 0.0, st_frames ? st_us_rev * 1000.0 / st_frames : 0.0,
+        st_frames ? st_us_mix * 1000.0 / st_frames : 0.0);
     LOG("SND: voice ticks %llu, silent (ENVX 0) %llu; reverb %s, %llu steps (24 kHz), presets c0 %d c1 %d\n",
         (unsigned long long)st_voice_ticks, (unsigned long long)st_silent, hle_snd_reverb ? "on" : "off",
         (unsigned long long)st_rev_steps, rev[0].mode, rev[1].mode);
