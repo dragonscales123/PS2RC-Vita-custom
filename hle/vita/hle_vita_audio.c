@@ -129,10 +129,19 @@ void hle_vita_audio_init(void)
     }
     int vol[2] = {hle_vita_snd_vol, hle_vita_snd_vol};
     sceAudioOutSetVolume(A.port, SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH, vol);
-    static const int masks[3] = {SCE_KERNEL_CPU_MASK_USER_0, SCE_KERNEL_CPU_MASK_USER_1, SCE_KERNEL_CPU_MASK_USER_2};
-    int mask = masks[(unsigned)hle_vita_snd_core % 3u];
+    /* --sndcore 3: the system-reserved core (SCE_KERNEL_CPU_MASK_SYSTEM; ~79 % idle in golden 5 while cores 0-2 were
+       ~23 % idle each); if the kernel refuses it, core 1 */
+    static const int masks[4] = {SCE_KERNEL_CPU_MASK_USER_0, SCE_KERNEL_CPU_MASK_USER_1, SCE_KERNEL_CPU_MASK_USER_2,
+                                 SCE_KERNEL_CPU_MASK_SYSTEM};
+    int mask = masks[(unsigned)hle_vita_snd_core & 3u];
     A.sema = sceKernelCreateSema("ps2rc_snd", 0, 0, 1, NULL);
     A.th_mix = sceKernelCreateThread("ps2rc_sndmix", mix_main, hle_vita_snd_prio, 0x8000, 0, mask, NULL);
+    if (A.th_mix < 0 && mask == SCE_KERNEL_CPU_MASK_SYSTEM) {
+        LOG("VITA snd: the system core refused (%08x): core 1\n", (unsigned)A.th_mix);
+        mask = SCE_KERNEL_CPU_MASK_USER_1;
+        hle_vita_snd_core = 1;
+        A.th_mix = sceKernelCreateThread("ps2rc_sndmix", mix_main, hle_vita_snd_prio, 0x8000, 0, mask, NULL);
+    }
     A.th_out = sceKernelCreateThread("ps2rc_sndout", out_main, 0x40, 0x4000, 0, mask, NULL);
     if (A.sema < 0 || A.th_mix < 0 || A.th_out < 0) {
         LOG("VITA snd: threads not created (sema %08x, mixer %08x, output %08x): off\n", (unsigned)A.sema,
@@ -149,8 +158,8 @@ void hle_vita_audio_init(void)
     hle_snd_set_plat(&p);
     hle_snd_opt = 1;
     A.t_start = sceKernelGetProcessTimeWide();
-    sceKernelStartThread(A.th_mix, 0, NULL);
-    sceKernelStartThread(A.th_out, 0, NULL);
+    int r1 = sceKernelStartThread(A.th_mix, 0, NULL), r2 = sceKernelStartThread(A.th_out, 0, NULL);
+    if (r1 < 0 || r2 < 0) LOG("VITA snd: thread start %08x / %08x\n", (unsigned)r1, (unsigned)r2);
     LOG("VITA snd: on (%s), MAIN port %d, %u Hz, %u frames per block, latency %d ms, volume %d, threads on core %d\n",
         hle_vita_snd_opt == 2 ? "gap" : "time-stretch", A.port, RATE, AS_HOP, hle_vita_snd_lat_ms, hle_vita_snd_vol,
         hle_vita_snd_core);
