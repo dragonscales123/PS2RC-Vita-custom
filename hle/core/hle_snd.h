@@ -36,6 +36,8 @@ void hle_snd_run(unsigned n);                                   /* the model pla
 
 /* consumer: the mixer thread (or the producer with no kick); returns the frames rendered */
 unsigned hle_snd_pump(void);
+/* samples the game has played that the mixer has not rendered yet (any thread) */
+uint32_t hle_snd_backlog(void);
 /* the mixer's view of a voice for a check against the voice model (host): on, phase, env, nax */
 void hle_snd_voice_state(unsigned i, int *on, int *phase, int32_t *env, uint32_t *nax);
 void hle_snd_report(void);

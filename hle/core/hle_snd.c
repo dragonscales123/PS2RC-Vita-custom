@@ -43,6 +43,7 @@ static uint32_t *cmd;
 static uint32_t c_wr;                                  /* producer: commands pushed */
 static uint32_t c_rd;                                  /* consumer: commands done */
 static uint32_t run_wr;                                /* producer: c_wr after the last RUN */
+static uint32_t smp_pushed, smp_done;                  /* 48 kHz samples in RUNs pushed / rendered (backlog) */
 static uint64_t st_cmds, st_runs, st_full_waits, st_ramw, st_ramw_bytes, st_data_waits, st_wait_spins;
 /* the SPU RAM writes' bytes (the mixer keeps its own copy of SPU RAM, updated in command order) */
 #define DATA_CAP (1u << 20)                            /* bytes */
@@ -88,6 +89,7 @@ void hle_snd_run(unsigned n)
 {
     if (!n) return;
     push(C_RUN, n);
+    STORE_REL(&smp_pushed, smp_pushed + n);
     run_wr = c_wr;
     st_runs++;
     if (!plat.kick) hle_snd_pump();
@@ -643,6 +645,7 @@ unsigned hle_snd_pump(void)
                 render(m);
                 n -= m;
                 frames += m;
+                STORE_REL(&smp_done, smp_done + m);
             }
             break;
         default: break;
@@ -717,6 +720,8 @@ int hle_snd_init(uint8_t *spu_ram, uint32_t ram_size)
     LOG("SND: mixer on (%s), command ring %u KB\n", plat.kick ? "mixer thread" : "synchronous", CMD_CAP * 8u >> 10);
     return 1;
 }
+
+uint32_t hle_snd_backlog(void) { return LOAD_ACQ(&smp_pushed) - LOAD_ACQ(&smp_done); }
 
 void hle_snd_voice_state(unsigned i, int *on, int *phase, int32_t *env, uint32_t *nax)
 {
