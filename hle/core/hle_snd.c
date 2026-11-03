@@ -310,7 +310,56 @@ static void voice_render(MVoice *x, unsigned k, int32_t *restrict dry, int32_t *
     uint32_t cycles = 0;
     unsigned s;
     int on = 1, ended = 0;
+    const int16_t *buf = x->buf;
     for (s = 0; s < k; s++) {
+        /* a span of plain samples first: up to (not incl.) the next block fetch and the next envelope step, with no
+           sweep - the level and the volumes are constant there, the position moves inside the decoded block */
+        if (!(sw0 | sw1)) {
+            if (phase != ph || env != lev) {
+                ph = phase;
+                lev = env;
+                switch (ph) {
+                case 0: rate = (adsr1 >> 8) & 0x7F; dec = 0; expo = adsr1 >> 15; break;
+                case 1: rate = ((adsr1 >> 4) & 15) * 4; dec = 1; expo = 1; break;
+                case 2: rate = (adsr2 >> 6) & 0x7F; dec = (adsr2 >> 14) & 1; expo = adsr2 >> 15; break;
+                case 3: rate = (adsr2 & 31) * 4; dec = 1; expo = (adsr2 >> 5) & 1; break;
+                default: rate = -1; break;
+                }
+                if (rate >= 0) step = env_step(rate, dec, expo, env, &cycles);
+            }
+            uint32_t ke = rate < 0 ? 0xFFFFFFFFu : env_cnt + 1 >= cycles ? 1u : cycles - env_cnt;
+            uint32_t kf = 0xFFFFFFFFu;
+            if (pitch) {
+                uint32_t j = bpos >= 28 ? 1u : 29u - (uint32_t)bpos, need = j * 0x1000u - frac;
+                kf = (need + pitch - 1u) / pitch;
+            }
+            uint32_t span = (ke < kf ? ke : kf) - 1u;
+            if (span > k - s) span = k - s;
+            if (span) {
+                if (rate >= 0) env_cnt += span;
+                unsigned e = s + span;
+                if (!env) {
+                    st_silent += span;
+                    for (; s < e; s++) {
+                        frac += pitch;
+                        while (frac >= 0x1000) { frac -= 0x1000; prev = cur; cur = buf[bpos++]; }
+                    }
+                } else {
+                    for (; s < e; s++) {
+                        frac += pitch;
+                        while (frac >= 0x1000) { frac -= 0x1000; prev = cur; cur = buf[bpos++]; }
+                        int32_t smp = prev + (((cur - prev) * (int32_t)(frac & 0xFFF)) >> 12);
+                        smp = (smp * env) >> 15;
+                        int32_t l = (smp * v0) >> 15, r = (smp * v1) >> 15;
+                        if (dl) dry[2 * s] += l;
+                        if (dr) dry[2 * s + 1] += r;
+                        if (wl) wet[2 * s] += l;
+                        if (wr) wet[2 * s + 1] += r;
+                    }
+                }
+                if (s >= k) break;
+            }
+        }
         frac += pitch;
         while (frac >= 0x1000) {
             frac -= 0x1000;
@@ -321,7 +370,7 @@ static void voice_render(MVoice *x, unsigned k, int32_t *restrict dry, int32_t *
                 ended = !x->on;
             }
             prev = cur;
-            cur = x->buf[bpos++];
+            cur = buf[bpos++];
             if (ended) break;                            /* (the model's loop stops at the end; this sample's */
         }                                                /* envelope still runs: phase 3 at env 0 -> 4) */
         if (phase != ph || env != lev) {
