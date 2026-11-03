@@ -23,6 +23,7 @@
 #include "hle_snd.h"
 #include "audio_stretch.h"
 
+int hle_vita_snd_mask = 0;                    /* --sndmask: the sound threads' CPU affinity (0: --sndcore's one core) */
 int hle_vita_snd_opt = 0, hle_vita_snd_core = 1, hle_vita_snd_lat_ms = 100, hle_vita_snd_vol = 32768;
 /* the mixer's priority: --sndprio (default below the game's threads: it takes core 1's idle time, VIF1 first) and
    --sndboost, taken while the output's fill is under half the target (0 = never; 0x40 is the highest a user thread
@@ -143,6 +144,7 @@ int hle_vita_snd_arg(int argc, char **argv, int *i)
         extern int hle_x_set(const char *, int);
         hle_x_set("ioptick", atoi(argv[++*i]));
     }
+    else if (!strcmp(a, "--sndmask")) hle_vita_snd_mask = (int)strtol(argv[++*i], NULL, 0);
     else if (!strcmp(a, "--sndback")) hle_vita_snd_back = (uint32_t)atoi(argv[++*i]);
     else if (!strcmp(a, "--sndboost")) hle_vita_snd_boost = (int)strtol(argv[++*i], NULL, 0);
     else return 0;
@@ -173,6 +175,9 @@ void hle_vita_audio_init(void)
     static const int masks[4] = {SCE_KERNEL_CPU_MASK_USER_0, SCE_KERNEL_CPU_MASK_USER_1, SCE_KERNEL_CPU_MASK_USER_2,
                                  SCE_KERNEL_CPU_MASK_SYSTEM};
     int mask = masks[(unsigned)hle_vita_snd_core & 3u];
+    /* --sndmask (e.g. 0x50000 = cores 0 and 2): the threads float over those cores - in VIF1-bound scenes core 1 has
+       no idle time, and a mixer pinned there took it from VIF1 (g5 dissolve: 82.0 -> 71.3 %) */
+    if (hle_vita_snd_mask) mask = hle_vita_snd_mask;
     A.sema = sceKernelCreateSema("ps2rc_snd", 0, 0, 1, NULL);
     A.th_mix = sceKernelCreateThread("ps2rc_sndmix", mix_main, hle_vita_snd_prio, 0x8000, 0, mask, NULL);
     if (A.th_mix < 0 && mask == SCE_KERNEL_CPU_MASK_SYSTEM) {
@@ -199,9 +204,9 @@ void hle_vita_audio_init(void)
     A.t_start = sceKernelGetProcessTimeWide();
     int r1 = sceKernelStartThread(A.th_mix, 0, NULL), r2 = sceKernelStartThread(A.th_out, 0, NULL);
     if (r1 < 0 || r2 < 0) LOG("VITA snd: thread start %08x / %08x\n", (unsigned)r1, (unsigned)r2);
-    LOG("VITA snd: on (%s), MAIN port %d, %u Hz, %u frames per block, latency %d ms, volume %d, threads on core %d\n",
+    LOG("VITA snd: on (%s), MAIN port %d, %u Hz, %u frames per block, latency %d ms, volume %d, threads on core %d, mask %#x\n",
         hle_vita_snd_opt == 2 ? "gap" : "time-stretch", A.port, RATE, AS_HOP, hle_vita_snd_lat_ms, hle_vita_snd_vol,
-        hle_vita_snd_core);
+        hle_vita_snd_core, mask);
 }
 
 /* the exit path: the threads ended and the port closed before the process goes */
