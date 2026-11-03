@@ -147,6 +147,10 @@ typedef struct IopSdOps {
     void (*set_irq)(void *user, uint32_t addr, int enable);
     void (*dma_begin)(void *user, uint32_t addr, uint32_t size);   /* optional: SPU RAM is about to be written */
     void (*dma_done)(void *user, uint32_t addr, uint32_t size);    /* optional: SPU RAM was written */
+    /* optional: a core's AutoDMA input (sceSdBlockTrans loop mode) plays `nbytes` of its IOP ring buffer `buf` (`size`
+       bytes) from byte `pos` (called from iop_rt_sd_tick before the half-done handler can refill it). Hardware
+       layout: blocks of 512 bytes, 256 bytes = 128 s16 left samples then 128 right */
+    void (*adma_play)(void *user, unsigned core, const uint8_t *buf, uint32_t size, uint32_t pos, uint32_t nbytes);
 } IopSdOps;
 
 typedef struct IopRtConfig {
@@ -202,6 +206,15 @@ int iop_rt_sif_call(IopRt *rt, uint32_t sid, uint32_t fno, const void *send, uin
 void iop_rt_spu_irq(IopRt *rt, unsigned core_bits);
 /* the SPU2 played `samples` 48 kHz samples: advances the AutoDMA (sceSdBlockTrans loop) buffers */
 void iop_rt_sd_tick(IopRt *rt, unsigned samples);
+/* libsd's view of a core for an output stage: core parameters (sceSdSetParam with bit 7: volumes, mix) by id, the
+   switch registers by id, the effect attributes (mode, depth L / R, delay, feedback) */
+uint16_t iop_rt_sd_core_param(IopRt *rt, unsigned core, unsigned id);
+uint32_t iop_rt_sd_core_switch(IopRt *rt, unsigned core, unsigned id);
+uint32_t iop_rt_sd_effect(IopRt *rt, unsigned core, unsigned k);
+/* core attributes (sceSdSetCoreAttr by (attr >> 1): 1 effect enable, 2 IRQ enable, 3 mute, 4 noise clock), and the
+   core parameters (switches = 0) or switches (1) written since boot, a bit per id */
+uint32_t iop_rt_sd_core_attr(IopRt *rt, unsigned core, unsigned k);
+uint32_t iop_rt_sd_written(IopRt *rt, unsigned core, int switches);
 extern uint64_t iop_sd_calls[];                         /* libsd calls per function */
 extern const char *const iop_sd_call_names[];
 extern const int iop_sd_call_count;     /* SPU2 IRQ -> libsd's SPU2 interrupt handler */

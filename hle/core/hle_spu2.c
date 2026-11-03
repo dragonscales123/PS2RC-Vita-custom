@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "hle_spu2.h"
+#include "hle_snd.h"                                 /* the mixer: every input of the model, in order */
 
 typedef struct {
     uint16_t voll, volr, pitch, adsr1, adsr2;
@@ -152,6 +153,7 @@ void hle_spu2_set_param(void *u, unsigned voice, unsigned param, uint16_t value)
 {
     (void)u;
     if (voice >= 48) return;
+    if (hle_snd_on) hle_snd_param(voice, param, value);
     Voice *x = &v[voice];
     switch (param) {
     case 0: x->voll = value; break;
@@ -167,6 +169,7 @@ void hle_spu2_set_addr(void *u, unsigned voice, unsigned which, uint32_t addr)
 {
     (void)u;
     if (voice >= 48) return;
+    if (hle_snd_on) hle_snd_addr(voice, which, addr);
     if (which == 0) v[voice].ssa = addr & ~15u;
     else { v[voice].lsa = addr & ~15u; v[voice].lsa_set = 1; }
 }
@@ -177,6 +180,7 @@ uint32_t hle_spu2_get_nax(void *u, unsigned voice) { (void)u; return voice < 48 
 void hle_spu2_key_on(void *u, unsigned core, uint32_t mask)
 {
     (void)u;
+    if (hle_snd_on) hle_snd_key(core, mask, 1);
     for (int i = 0; i < 24; i++)
         if (mask & (1u << i)) {
             Voice *x = &v[core * 24 + i];
@@ -198,6 +202,7 @@ void hle_spu2_key_on(void *u, unsigned core, uint32_t mask)
 void hle_spu2_key_off(void *u, unsigned core, uint32_t mask)
 {
     (void)u;
+    if (hle_snd_on) hle_snd_key(core, mask, 0);
     for (int i = 0; i < 24; i++)
         if (mask & (1u << i) && v[core * 24 + i].phase < 3) v[core * 24 + i].phase = 3;
 }
@@ -501,6 +506,13 @@ static int run_ref(unsigned n, int16_t *out)
         return 1;
     }
     return 0;
+}
+
+/* the mixer's check (hle_iop_rt.c, PS2RC_SND_CHECK) */
+void hle_spu2_voice_state(unsigned i, int *on, int *phase, int32_t *env, uint32_t *nax)
+{
+    Voice *x = &v[i % 48];
+    *on = x->on, *phase = x->phase, *env = x->env, *nax = x->nax;
 }
 
 #include <stdio.h>

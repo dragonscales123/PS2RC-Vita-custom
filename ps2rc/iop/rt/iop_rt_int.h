@@ -137,6 +137,7 @@ struct IopRt {
         uint32_t irq_cb, irq_cb_gp;
         uint16_t vparam[2][24][8];
         uint16_t cparam[2][32];
+        uint32_t cparam_set[2], sw_set[2];  /* core parameters / switches written since boot (bit = id) */
         uint32_t sw[2][32];
         uint32_t addr[2][64];
         uint32_t vaddr[2][24][2];       /* per voice: SSA, LSAX (sceSdGetAddr reads them back per voice) */

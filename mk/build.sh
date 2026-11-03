@@ -110,6 +110,7 @@ if [ "$TARGET" = psp ]; then
   rm -f "$B/hle/rmb_check.c"
 elif [ "$TARGET" = vita ]; then
   copy_dir "$SRC/hle/vita"
+  cp -pu "$SRC/audio/audio_stretch.c" "$SRC/audio/audio_stretch.h" "$B/hle/"   # the sound output's ring + stretch
   cp -pu "$SRC/hle/host/hle_mcfs_host.c" "$B/hle/"         # the memory card as a directory tree (newlib files)
   rm -f "$B/hle/rmb_check.c"
 else

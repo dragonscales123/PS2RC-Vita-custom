@@ -1,0 +1,179 @@
+/* hle_vita_audio.c - the game's sound on the Vita: the mixer (hle_snd.c) on a core of its own, sceAudioOut's MAIN port.
+ *
+ *   game thread (core 0)                 mixer thread "ps2rc_sndmix"            output thread "ps2rc_sndout"
+ *   voice model + command ring  ------>  hle_snd_pump every ~4 ms (or at  -->   as_hop (AudioStretch: real time) ->
+ *   (lockstep, virtual time)             once for an SPU RAM barrier):          sceAudioOutOutput, MAIN port, 48 kHz,
+ *                                        48 kHz mix -> AsRing                   512 frames (10.7 ms) per block
+ *
+ * The mix is made at 48 kHz (the SPU2's rate) and played at 48 kHz (the MAIN port's only rate): no resampling. Both
+ * threads sit on one core (--sndcore, default 1: the VIF1 thread's, which has room since the native renderers), at a
+ * priority above the game's threads; the output thread sleeps in sceAudioOutOutput, the mixer in a semaphore wait.
+ * The movie player (pack ff12_fmv.c) has its own BGM port: both can play at once.
+ * args.txt: --snd 0|1|2 (0 off: the voice model runs state-only, nothing is heard; 1 on, time-stretch while the game
+ * runs slower than real time; 2 on, no stretch: what is produced plays at 1x, gaps otherwise), --sndcore 0|1|2,
+ * --sndlat MS (the fill kept ahead, default 100), --sndvol 0..32768 (the port volume).
+ */
+#include <psp2/audioout.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/cpu.h>
+#include <stdlib.h>
+#include <string.h>
+#include "hle.h"
+#include "hle_snd.h"
+#include "audio_stretch.h"
+
+int hle_vita_snd_opt = 0, hle_vita_snd_core = 1, hle_vita_snd_lat_ms = 100, hle_vita_snd_vol = 32768;
+
+#define RATE 48000u
+#define RING_FRAMES 32768u                                     /* 683 ms at 48 kHz (128 KB) */
+#define MIX_POLL_US 4000u
+
+static struct {
+    AsRing ring;
+    AudioStretch st;
+    int16_t out[2][AS_HOP * 2];
+    int port;
+    SceUID th_mix, th_out, sema;
+    volatile int stop;
+    uint64_t pushed, lost, mix_us, mix_calls, mix_frames, out_blocks, out_wait_us, out_busy_us, t_start;
+} A = {.port = -1, .th_mix = -1, .th_out = -1, .sema = -1};
+
+/* the mixer thread's output */
+static void snd_out(const int16_t *s, unsigned n)
+{
+    uint32_t w = as_ring_write(&A.ring, s, n);
+    A.pushed += w;
+    A.lost += n - w;
+}
+
+/* the game thread: wake the mixer now (a barrier, or the ring full) */
+static void snd_kick(void)
+{
+    if (A.sema >= 0) sceKernelSignalSema(A.sema, 1);
+}
+
+static int mix_main(SceSize args, void *argp)
+{
+    (void)args; (void)argp;
+    while (!A.stop) {
+        SceUInt to = MIX_POLL_US;
+        sceKernelWaitSema(A.sema, 1, &to);
+        uint64_t t0 = sceKernelGetProcessTimeWide();
+        unsigned f = hle_snd_pump();
+        if (f) {
+            A.mix_us += sceKernelGetProcessTimeWide() - t0;
+            A.mix_calls++;
+            A.mix_frames += f;
+        }
+    }
+    return 0;
+}
+
+static int out_main(SceSize args, void *argp)
+{
+    (void)args; (void)argp;
+    uint64_t last = sceKernelGetProcessTimeWide(), carry = 0;
+    int cur = 0;
+    while (!A.stop) {
+        uint64_t t = sceKernelGetProcessTimeWide();
+        uint64_t f = (t - last) * RATE + carry;                /* real time since the last hop, in output frames */
+        last = t;
+        uint32_t elapsed = (uint32_t)(f / 1000000u);
+        carry = f % 1000000u;
+        int16_t *o = A.out[cur];
+        as_hop(&A.st, o, elapsed);                             /* (silence while prebuffering: the port keeps time) */
+        uint64_t t1 = sceKernelGetProcessTimeWide();
+        A.out_busy_us += t1 - t;
+        sceAudioOutOutput(A.port, o);                          /* blocks until the previous block has played */
+        A.out_wait_us += sceKernelGetProcessTimeWide() - t1;
+        A.out_blocks++;
+        cur ^= 1;
+    }
+    sceAudioOutOutput(A.port, NULL);
+    return 0;
+}
+
+int hle_vita_snd_arg(int argc, char **argv, int *i)
+{
+    const char *a = argv[*i];
+    if (*i + 1 >= argc) return 0;
+    if (!strcmp(a, "--snd")) hle_vita_snd_opt = atoi(argv[++*i]);
+    else if (!strcmp(a, "--sndcore")) hle_vita_snd_core = atoi(argv[++*i]);
+    else if (!strcmp(a, "--sndlat")) hle_vita_snd_lat_ms = atoi(argv[++*i]);
+    else if (!strcmp(a, "--sndvol")) hle_vita_snd_vol = atoi(argv[++*i]);
+    else return 0;
+    return 1;
+}
+
+void hle_vita_audio_init(void)
+{
+    hle_snd_opt = 0;
+    if (!hle_vita_snd_opt) { LOG("VITA snd: off (--snd 1 to hear the game; the voice model runs state-only)\n"); return; }
+    int16_t *buf = malloc(RING_FRAMES * 4u);
+    if (!buf) { LOG("VITA snd: no memory for the ring: off\n"); return; }
+    as_ring_init(&A.ring, buf, RING_FRAMES);
+    as_init(&A.st, &A.ring, hle_vita_snd_opt == 2 ? AS_GAP : AS_STRETCH, (uint32_t)hle_vita_snd_lat_ms * RATE / 1000u,
+            4u * AS_ONE);
+    A.port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, AS_HOP, RATE, SCE_AUDIO_OUT_MODE_STEREO);
+    if (A.port < 0) {
+        LOG("VITA snd: sceAudioOutOpenPort(MAIN, %u, %u Hz) failed %08x: off\n", AS_HOP, RATE, (unsigned)A.port);
+        free(buf);
+        A.port = -1;
+        return;
+    }
+    int vol[2] = {hle_vita_snd_vol, hle_vita_snd_vol};
+    sceAudioOutSetVolume(A.port, SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH, vol);
+    static const int masks[3] = {SCE_KERNEL_CPU_MASK_USER_0, SCE_KERNEL_CPU_MASK_USER_1, SCE_KERNEL_CPU_MASK_USER_2};
+    int mask = masks[(unsigned)hle_vita_snd_core % 3u];
+    A.sema = sceKernelCreateSema("ps2rc_snd", 0, 0, 1, NULL);
+    A.th_mix = sceKernelCreateThread("ps2rc_sndmix", mix_main, 0x40, 0x8000, 0, mask, NULL);
+    A.th_out = sceKernelCreateThread("ps2rc_sndout", out_main, 0x3F, 0x4000, 0, mask, NULL);
+    if (A.sema < 0 || A.th_mix < 0 || A.th_out < 0) {
+        LOG("VITA snd: threads not created (sema %08x, mixer %08x, output %08x): off\n", (unsigned)A.sema,
+            (unsigned)A.th_mix, (unsigned)A.th_out);
+        sceAudioOutReleasePort(A.port);
+        A.port = -1;
+        return;
+    }
+    static const HleSndPlat p = {snd_kick, snd_out};
+    hle_snd_set_plat(&p);
+    hle_snd_opt = 1;
+    A.t_start = sceKernelGetProcessTimeWide();
+    sceKernelStartThread(A.th_mix, 0, NULL);
+    sceKernelStartThread(A.th_out, 0, NULL);
+    LOG("VITA snd: on (%s), MAIN port %d, %u Hz, %u frames per block, latency %d ms, volume %d, threads on core %d\n",
+        hle_vita_snd_opt == 2 ? "gap" : "time-stretch", A.port, RATE, AS_HOP, hle_vita_snd_lat_ms, hle_vita_snd_vol,
+        hle_vita_snd_core);
+}
+
+/* the exit path: the threads ended and the port closed before the process goes */
+void hle_vita_audio_stop(void)
+{
+    if (A.th_out < 0) return;
+    A.stop = 1;
+    snd_kick();
+    SceUInt to = 500000;
+    sceKernelWaitThreadEnd(A.th_mix, NULL, &to);
+    to = 500000;
+    sceKernelWaitThreadEnd(A.th_out, NULL, &to);
+    sceKernelDeleteThread(A.th_mix);
+    sceKernelDeleteThread(A.th_out);
+    A.th_mix = A.th_out = -1;
+    if (A.port >= 0) sceAudioOutReleasePort(A.port);
+    A.port = -1;
+    double secs = (sceKernelGetProcessTimeWide() - A.t_start) / 1e6;
+    const AsStats *s = &A.st.st;
+    LOG("VITA snd: mixer %llu frames (%.1f s of sound) in %llu pumps, %.1f ms busy (%.2f %% of core %d over %.1f s, "
+        "%.1f us per 1000 frames); ring %llu frames (lost %llu)\n",
+        (unsigned long long)A.mix_frames, A.mix_frames / 48000.0, (unsigned long long)A.mix_calls, A.mix_us / 1000.0,
+        secs > 0 ? A.mix_us / 1e4 / secs : 0.0, hle_vita_snd_core, secs,
+        A.mix_frames ? A.mix_us * 1000.0 / (double)A.mix_frames : 0.0, (unsigned long long)A.pushed,
+        (unsigned long long)A.lost);
+    LOG("VITA snd: output %llu blocks, hops %u (sound %u, silent %u, unity %u), underruns %u, drops %u (%llu frames), "
+        "stretch %.2f..%.2f (mean %.2f), fill mean %.0f frames; output thread busy %.1f ms, waited %.1f s in sceAudioOut\n",
+        (unsigned long long)A.out_blocks, s->hops, s->hops_sound, s->hops_silent, s->hops_unity, s->underruns, s->drops,
+        (unsigned long long)s->frames_dropped, s->s_min / 65536.0, s->s_max / 65536.0,
+        s->hops_sound ? (double)s->s_sum / s->hops_sound / 65536.0 : 0.0,
+        s->hops_sound ? (double)s->fill_sum / s->hops_sound : 0.0, A.out_busy_us / 1000.0, A.out_wait_us / 1e6);
+}

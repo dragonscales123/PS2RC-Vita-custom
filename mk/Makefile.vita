@@ -21,7 +21,7 @@ CFLAGS_HLE = -O2 -g $(ARCH) -std=gnu11 -DHLE_VITA -Wall -Wno-unused-function -Wn
 # SceNet / SceNetCtl: --netlog only (the module is loaded at run time, hle_vita_netlog.c)
 LIBS     = -lvitashark -lSceShaccCgExt -ltaihen_stub -lSceShaccCg_stub \
            -lSceGxm_stub -lSceSysmodule_stub -lSceAppMgr_stub -lSceDisplay_stub -lSceCtrl_stub -lSceTouch_stub -lScePower_stub -lSceSysmem_stub -lSceIofilemgr_stub \
-           -lSceLibKernel_stub -lSceKernelThreadMgr_stub -lSceNet_stub -lSceNetCtl_stub -lSceRtc_stub -lz -lm -lstdc++
+           -lSceLibKernel_stub -lSceKernelThreadMgr_stub -lSceNet_stub -lSceNetCtl_stub -lSceRtc_stub -lSceAudio_stub -lz -lm -lstdc++
 # the VPK: title id / name from build.sh (VITA_TITLEID: 9 characters, VITA_TITLE)
 VITA_TITLEID ?= PSRC00001
 VITA_TITLE   ?= PS2RC

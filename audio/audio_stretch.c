@@ -1,7 +1,9 @@
 /* audio_stretch.c - see audio_stretch.h. */
 #include "audio_stretch.h"
 
-#if defined(__GNUC__)
+#if defined(__GNUC__) && defined(__arm__)
+#define AS_BARRIER() __asm__ __volatile__("dmb" ::: "memory")     /* the Vita: producer and consumer on any cores */
+#elif defined(__GNUC__)
 #define AS_BARRIER() __asm__ __volatile__("" ::: "memory")
 #else
 #define AS_BARRIER() do { } while (0)
@@ -97,6 +99,7 @@ static int32_t mono(const AsRing *r, uint32_t k)
 /* the frames below `keep` may be overwritten by the producer (monotonic) */
 static void release(AudioStretch *a, uint32_t keep)
 {
+    AS_BARRIER();                                   /* the samples read before the producer may reuse them */
     if (after(keep, a->ring->rd)) a->ring->rd = keep;
 }
 

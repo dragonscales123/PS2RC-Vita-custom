@@ -611,9 +611,15 @@ static void hole_check(void)
     LOG("code-region hole check: %u words changed\n", bad);
 }
 
+/* the game's sound (hle_vita_audio.c) */
+int hle_vita_snd_arg(int argc, char **argv, int *i);
+void hle_vita_audio_init(void);
+void hle_vita_audio_stop(void);
+
 void hle_plat_exit(int code)
 {
     if (hle_pack_gfx_quiesce) hle_pack_gfx_quiesce();       /* the pack's graphics thread done (the GPU is ours) */
+    hle_vita_audio_stop();                                    /* --snd: the mixer / output threads, the port */
     status_update(1);
     hle_heap_acct_final();                                    /* --heapacct: every caller's high-water mark */
     hole_check();
@@ -715,6 +721,7 @@ static void read_args(void)
         else if (!strcmp(a, "--verbose") && v) hle_verbose = atoi(argv[++i]);
         else if (hle_vita_pad_arg(argc, argv, &i)) ;              /* --pad, --input, --pad-map, ... */
         else if (hle_vita_netlog_arg(argc, argv, &i)) ;           /* --netlog IP:PORT */
+        else if (hle_vita_snd_arg(argc, argv, &i)) ;              /* --snd, --sndcore, --sndlat, --sndvol */
         else if (!strcmp(a, "--paced"))                   /* --paced, --paced 1: on; --paced 0: off */
             paced = v && (!strcmp(v, "0") || !strcmp(v, "1")) ? atoi(argv[++i]) : 1;
         else if (!strcmp(a, "--pacelag") && v) pace_lag_ms = atoi(argv[++i]), pacelag_set = 1;
@@ -864,6 +871,7 @@ static int app_main(void)
             (unsigned)(fm.size_user >> 10), (unsigned)(fm.size_cdram >> 10), (unsigned)(fm.size_phycont >> 10));
         hle_vita_mem_log("boot (GPU ready)");
     }
+    hle_vita_audio_init();                                    /* --snd (before the IOP: the mixer's platform) */
     /* R5900 FPU model: VFP round toward zero (FPSCR.RMode = 3) + flush-to-zero (FZ); NEON always flushes */
     uint32_t fpscr;
     __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));

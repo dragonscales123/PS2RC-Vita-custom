@@ -1,0 +1,618 @@
+/* hle_snd.c - the game's sound as heard: a native mixer beside the SPU2 voice model.
+ *
+ * The game's own IOP sound driver (translated) runs in lockstep with the EE over libsd's HLE, whose back end is the
+ * voice model hle_spu2.c: it keeps the state the driver reads back (ENVX, NAX, ENDX, the IRQ) and, since spuev, does so
+ * without decoding a sample. What is HEARD is made here, on another thread (the Vita: another core):
+ *
+ *   game thread (lockstep, virtual time)                    mixer thread (hle_snd_pump)
+ *   libsd -> hle_spu2 (state) + hle_snd_param/addr/key  -->  a second voice set B: ADPCM decode, ADSR, volume sweeps,
+ *   spu_play: core registers (hle_snd_creg), RUN n           interpolation, VMIX masks, core 0 -> core 1, master
+ *   SPU RAM write: hle_snd_ram_begin (barrier)               volumes -> plat.out (48 kHz stereo s16)
+ *
+ * B gets every input of the model in the same order between the same runs, and plays the voices with the model's own
+ * rules (block flags, loop points, one-shot ends, the envelope), so B's voices start, loop and end where the model's do
+ * (a host check compares them: PS2RC_SND_CHECK=1). The mixer's own additions (sweeps, the mix stages) affect only what
+ * is heard, never the driver.
+ *
+ * SPU RAM is shared: B reads the image the driver's transfers write. Before a write the producer waits until the mixer
+ * has rendered every RUN pushed so far (it decodes nothing at the old bytes afterwards); the mixer is normally idle by
+ * then (it renders a vblank's sound in well under a millisecond), so the barrier is a check of one counter.
+ *
+ * The command ring: one producer, one consumer, two words per command, counters with acquire / release.
+ * Not modelled yet: reverb (the effect attributes are followed), noise, pitch modulation, gaussian interpolation
+ * (linear), the cores' AutoDMA input (FF12's is the movie soundtrack, which the platform's movie player plays).
+ */
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "hle.h"
+#include "hle_snd.h"
+
+int hle_snd_opt = -1;
+int hle_snd_on;
+
+static HleSndPlat plat;
+void hle_snd_set_plat(const HleSndPlat *p) { plat = *p; }
+
+/* ------------------------------------------------------------------ the command ring */
+enum { C_PARAM = 1, C_ADDR, C_KEYON, C_KEYOFF, C_CREG, C_RUN };
+#define CMD_CAP 16384u                                 /* commands (8 bytes each: 128 KB) */
+static uint32_t *cmd;
+static uint32_t c_wr;                                  /* producer: commands pushed */
+static uint32_t c_rd;                                  /* consumer: commands done */
+static uint32_t run_wr;                                /* producer: c_wr after the last RUN */
+static uint64_t st_cmds, st_runs, st_full_waits, st_barriers, st_barrier_waits, st_barrier_spins;
+
+#define LOAD_ACQ(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define STORE_REL(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+
+static void wait_consumed(uint32_t upto)
+{
+    if (!plat.kick) { hle_snd_pump(); return; }
+    plat.kick();
+    uint32_t spins = 0;
+    while ((int32_t)(LOAD_ACQ(&c_rd) - upto) < 0) {
+        if ((++spins & 1023u) == 0) plat.kick();
+    }
+    st_barrier_spins += spins;
+}
+
+static void push(uint32_t w0, uint32_t w1)
+{
+    uint32_t wr = c_wr;
+    if (wr - LOAD_ACQ(&c_rd) >= CMD_CAP) {
+        st_full_waits++;
+        wait_consumed(wr - CMD_CAP / 2u);
+    }
+    uint32_t k = (wr & (CMD_CAP - 1u)) * 2u;
+    cmd[k] = w0;
+    cmd[k + 1] = w1;
+    STORE_REL(&c_wr, wr + 1u);
+    st_cmds++;
+}
+
+void hle_snd_param(unsigned voice, unsigned param, uint16_t value) { if (voice < 48) push(C_PARAM | voice << 8 | param << 16, value); }
+void hle_snd_addr(unsigned voice, unsigned which, uint32_t addr) { if (voice < 48) push(C_ADDR | voice << 8 | (which ? 1u : 0u) << 16, addr); }
+void hle_snd_key(unsigned core, uint32_t mask24, int on) { if (mask24 & 0xFFFFFFu) push((on ? C_KEYON : C_KEYOFF) | (core & 1u) << 8, mask24 & 0xFFFFFFu); }
+void hle_snd_creg(unsigned core, unsigned id, uint32_t value) { if (id < SND_CR_N) push(C_CREG | (core & 1u) << 8 | id << 16, value); }
+
+void hle_snd_run(unsigned n)
+{
+    if (!n) return;
+    push(C_RUN, n);
+    run_wr = c_wr;
+    st_runs++;
+    if (!plat.kick) hle_snd_pump();
+}
+
+void hle_snd_ram_begin(uint32_t addr, uint32_t size)
+{
+    (void)addr; (void)size;
+    st_barriers++;
+    if ((int32_t)(LOAD_ACQ(&c_rd) - run_wr) >= 0) return;   /* every run rendered: the mixer reads no RAM now */
+    st_barrier_waits++;
+    wait_consumed(run_wr);
+}
+
+/* ------------------------------------------------------------------ voice set B */
+typedef struct {
+    uint16_t pitch, adsr1, adsr2, volreg[2];
+    int32_t vol[2];                                /* current level -0x8000..0x7FFF (fixed: the register's; sweep) */
+    uint32_t volcnt[2];
+    uint32_t ssa, lsa, nax;
+    int lsa_set, on, phase;
+    int32_t env;
+    uint32_t env_cnt, frac;
+    int16_t buf[28];
+    int bpos;
+    int32_t s1, s2;
+    int16_t cur, prev;
+} MVoice;
+
+static MVoice mv[48];
+static uint8_t *ram;
+static uint32_t ram_mask;
+static uint32_t creg[2][SND_CR_N];
+static int32_t mvol_lvl[2][2];
+static uint64_t st_frames, st_voice_ticks, st_clip, st_blocks;
+static int32_t st_peak;
+
+static const int32_t f0[5] = {0, 60, 115, 98, 122}, f1[5] = {0, 0, -52, -55, -60};
+
+/* the voice model's rules (hle_spu2.c fetch / env_step / envelope), with the decode */
+static void fetch(MVoice *x)
+{
+    uint32_t a = x->nax & ram_mask & ~15u;
+    const uint8_t *b = ram + a;
+    int shift = b[0] & 15, filt = (b[0] >> 4) & 7, flags = b[1];
+    if (shift > 12) shift = 9;
+    if (filt > 4) filt = 4;
+    if ((flags & 4) && !x->lsa_set) x->lsa = a;
+    int32_t s1 = x->s1, s2 = x->s2, k0 = f0[filt], k1 = f1[filt];
+    for (int i = 0; i < 28; i++) {
+        int nib = (b[2 + i / 2] >> ((i & 1) * 4)) & 15;
+        int32_t s = (int32_t)((int16_t)(nib << 12)) >> shift;
+        s += (s1 * k0 + s2 * k1 + 32) >> 6;
+        if (s > 32767) s = 32767;
+        if (s < -32768) s = -32768;
+        s2 = s1;
+        s1 = s;
+        x->buf[i] = (int16_t)s;
+    }
+    x->s1 = s1;
+    x->s2 = s2;
+    x->bpos = 0;
+    st_blocks++;
+    if (flags & 1) {
+        if (flags & 2) x->nax = x->lsa;
+        else {
+            x->nax = a + 16;
+            x->phase = 3;
+            x->env = 0;
+            x->on = 0;
+        }
+    } else {
+        x->nax = a + 16;
+    }
+}
+
+static int32_t env_step(int rate, int decrease, int expo, int32_t env, uint32_t *cycles)
+{
+    int shift = rate >> 2, st = rate & 3;
+    int32_t step = decrease ? -8 + st : 7 - st;
+    int sh = 11 - shift;
+    *cycles = 1u << (shift > 11 ? shift - 11 : 0);
+    step = sh > 0 ? step << sh : step;
+    if (expo && !decrease && env > 0x6000) *cycles *= 4;
+    if (expo && decrease) step = (int32_t)(((int64_t)step * env) >> 15);
+    return step;
+}
+
+static void envelope(MVoice *x)
+{
+    int rate, dec, expo;
+    switch (x->phase) {
+    case 0: rate = (x->adsr1 >> 8) & 0x7F; dec = 0; expo = x->adsr1 >> 15; break;
+    case 1: rate = ((x->adsr1 >> 4) & 15) * 4; dec = 1; expo = 1; break;
+    case 2: rate = (x->adsr2 >> 6) & 0x7F; dec = (x->adsr2 >> 14) & 1; expo = x->adsr2 >> 15; break;
+    case 3: rate = (x->adsr2 & 31) * 4; dec = 1; expo = (x->adsr2 >> 5) & 1; break;
+    default: return;
+    }
+    uint32_t cycles;
+    int32_t step = env_step(rate, dec, expo, x->env, &cycles);
+    if (++x->env_cnt < cycles) return;
+    x->env_cnt = 0;
+    x->env += step;
+    if (x->env > 0x7FFF) x->env = 0x7FFF;
+    if (x->env < 0) x->env = 0;
+    if (x->phase == 0 && x->env >= 0x7FFF) x->phase = 1;
+    else if (x->phase == 1 && x->env <= (int32_t)(((x->adsr1 & 15) + 1) * 0x800)) x->phase = 2;
+    else if (x->phase == 3 && x->env == 0) { x->phase = 4; x->on = 0; }
+}
+
+static inline int32_t clampi(int32_t v, int32_t lo, int32_t hi) { return v < lo ? lo : v > hi ? hi : v; }
+static inline int32_t vol_fixed(uint16_t r) { return (int16_t)(uint16_t)(r << 1); }   /* 15-bit signed, x2 */
+
+/* one 48 kHz step of a sweep volume (psx-spx "SPU Volume and ADSR Generator"; the counter model of spu2_lite.c) */
+static void sweep_tick(uint16_t r, int32_t *value, uint32_t *counter)
+{
+    int exp = (r >> 14) & 1, decr = (r >> 13) & 1, ph = (r >> 12) & 1, shift = (r >> 2) & 0x1F, stepf = r & 3;
+    int32_t step = 7 - stepf;
+    if (decr) step = ~step;
+    uint32_t cinc = 0x8000u >> (shift > 11 ? shift - 11 : 0);
+    int32_t linc = step * (1 << (shift < 11 ? 11 - shift : 0));
+    if (exp) {
+        if (!decr && *value > 0x6000) cinc >>= 2;
+        if (decr) linc = (int16_t)((linc * *value) >> 15);
+    }
+    if (!(shift == 0x1F && stepf == 3) && cinc == 0) cinc = 1;
+    *counter += cinc;
+    if (!(exp && decr)) linc = ph ? -linc : linc;
+    if (*counter >= 0x8000u) {
+        *counter = 0;
+        if (!decr) *value = clampi(*value + linc, -32768, 32767);
+        else {
+            int32_t lo = ph ? -32768 : 0, hi = ph ? 0 : 32767;
+            if (exp) { lo = 0; hi = 32767; }
+            *value = clampi(*value + linc, lo, hi);
+        }
+    }
+}
+
+static void set_param(unsigned vi, unsigned p, uint16_t val)
+{
+    MVoice *x = &mv[vi];
+    switch (p) {
+    case 0: case 1:
+        x->volreg[p] = val;
+        if (!(val & 0x8000)) x->vol[p] = vol_fixed(val);
+        else x->volcnt[p] = 0;
+        break;
+    case 2: x->pitch = val; break;
+    case 3: x->adsr1 = val; break;
+    case 4: x->adsr2 = val; break;
+    default: break;
+    }
+}
+
+static void key_on(unsigned core, uint32_t mask)
+{
+    for (int i = 0; i < 24; i++)
+        if (mask & (1u << i)) {
+            MVoice *x = &mv[core * 24 + i];
+            x->on = 1;
+            x->phase = 0;
+            x->env = 0;
+            x->env_cnt = 0;
+            x->nax = x->ssa;
+            x->lsa_set = 0;
+            x->frac = 0;
+            x->bpos = 28;
+            x->s1 = x->s2 = 0;
+            x->cur = x->prev = 0;
+        }
+}
+
+static void key_off(unsigned core, uint32_t mask)
+{
+    for (int i = 0; i < 24; i++)
+        if (mask & (1u << i) && mv[core * 24 + i].phase < 3) mv[core * 24 + i].phase = 3;
+}
+
+/* ------------------------------------------------------------------ rendering */
+#define BLK 256u
+static int32_t acc[2][2][2 * BLK];                     /* [core][0 dry, 1 wet][L/R interleaved] */
+static int16_t outbuf[2 * BLK];
+
+/* voice x's k samples (the model's per-sample order: position, fetch, envelope) into the core's dry / wet sums */
+static void voice_render(MVoice *x, unsigned k, int32_t *dry, int32_t *wet, int dl, int dr, int wl, int wr)
+{
+    uint32_t pitch = x->pitch > 0x3FFF ? 0x3FFF : x->pitch;
+    int sw0 = x->volreg[0] & 0x8000, sw1 = x->volreg[1] & 0x8000;
+    int ph = -1, rate = 0, dec = 0, expo = 0;            /* envelope() with its step and cycle count taken again only */
+    int32_t lev = -1, step = 0;                         /* when the phase or the level changed (hle_spu2.c run_nomix) */
+    uint32_t cycles = 0;
+    unsigned s;
+    for (s = 0; s < k && x->on; s++) {
+        x->frac += pitch;
+        while (x->frac >= 0x1000 && x->on) {
+            x->frac -= 0x1000;
+            if (x->bpos >= 28) fetch(x);
+            x->prev = x->cur;
+            x->cur = x->buf[x->bpos++];
+        }
+        if (x->phase != ph || x->env != lev) {
+            ph = x->phase;
+            lev = x->env;
+            switch (ph) {
+            case 0: rate = (x->adsr1 >> 8) & 0x7F; dec = 0; expo = x->adsr1 >> 15; break;
+            case 1: rate = ((x->adsr1 >> 4) & 15) * 4; dec = 1; expo = 1; break;
+            case 2: rate = (x->adsr2 >> 6) & 0x7F; dec = (x->adsr2 >> 14) & 1; expo = x->adsr2 >> 15; break;
+            case 3: rate = (x->adsr2 & 31) * 4; dec = 1; expo = (x->adsr2 >> 5) & 1; break;
+            default: rate = -1; break;
+            }
+            if (rate >= 0) step = env_step(rate, dec, expo, x->env, &cycles);
+        }
+        if (rate >= 0 && ++x->env_cnt >= cycles) {
+            x->env_cnt = 0;
+            x->env += step;
+            if (x->env > 0x7FFF) x->env = 0x7FFF;
+            if (x->env < 0) x->env = 0;
+            if (x->phase == 0 && x->env >= 0x7FFF) x->phase = 1;
+            else if (x->phase == 1 && x->env <= (int32_t)(((x->adsr1 & 15) + 1) * 0x800)) x->phase = 2;
+            else if (x->phase == 3 && x->env == 0) { x->phase = 4; x->on = 0; }
+        }
+        if (sw0) sweep_tick(x->volreg[0], &x->vol[0], &x->volcnt[0]);
+        if (sw1) sweep_tick(x->volreg[1], &x->vol[1], &x->volcnt[1]);
+        if (!x->env) continue;                          /* silent (the state moved on above) */
+        int32_t smp = x->prev + (((x->cur - x->prev) * (int32_t)(x->frac & 0xFFF)) >> 12);
+        smp = (smp * x->env) >> 15;
+        int32_t l = (smp * x->vol[0]) >> 15, r = (smp * x->vol[1]) >> 15;
+        if (dl) dry[2 * s] += l;
+        if (dr) dry[2 * s + 1] += r;
+        if (wl) wet[2 * s] += l;
+        if (wr) wet[2 * s + 1] += r;
+    }
+    st_voice_ticks += s;
+}
+
+static inline int32_t sat16(int32_t v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : v; }
+
+/* the core registers as the producer pushed them (the values libsd's init leaves where the game wrote none) */
+static inline uint32_t cr(unsigned c, unsigned id) { return creg[c][id]; }
+
+/* ------------------------------------------------------------------ reverb
+ * The SPU's reverb (psx-spx "SPU Reverb Formula"): same-side and cross reflections into a ring of 16-bit samples,
+ * four comb taps, two all-pass filters, at half the output rate (24 kHz: two 48 kHz frames are averaged in, the output
+ * is interpolated back). libsd's sceSdSetEffectAttr picks a preset by mode and writes its 32 registers; the presets
+ * here are the PS1 library's (psx-spx "SPU Reverb Examples"; PS2 libsd modes 1-9 = Room, Studio small / medium / large,
+ * Hall, Space echo, Echo, Delay, Pipe), timed at 24 kHz instead of 22.05 kHz. An approximation of the PS2's
+ * presets: the user's ears decide. Each core has its own ring (not in SPU RAM: the driver's samples stay untouched).
+ * Register order: dAPF1 dAPF2 vIIR vCOMB1 vCOMB2 vCOMB3 vCOMB4 vWALL vAPF1 vAPF2 mLSAME mRSAME mLCOMB1 mRCOMB1 mLCOMB2
+ * mRCOMB2 dLSAME dRSAME mLDIFF mRDIFF mLCOMB3 mRCOMB3 mLCOMB4 mRCOMB4 dLDIFF dRDIFF mLAPF1 mRAPF1 mLAPF2 mRAPF2 vLIN vRIN
+ * (addresses in 8-byte units = 4 samples). */
+static const uint16_t rev_presets[10][32] = {
+    {0},
+    {0x007D,0x005B,0x6D80,0x54B8,0xBED0,0x0000,0x0000,0xBA80,0x5800,0x5300,0x04D6,0x0333,0x03F0,0x0227,0x0374,0x01EF,
+     0x0334,0x01B5,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x01B4,0x0136,0x00B8,0x005C,0x8000,0x8000},
+    {0x0033,0x0025,0x70F0,0x4FA8,0xBCE0,0x4410,0xC0F0,0x9C00,0x5280,0x4EC0,0x03E4,0x031B,0x03A4,0x02AF,0x0372,0x0266,
+     0x031C,0x025D,0x025C,0x018E,0x022F,0x0135,0x01D2,0x00B7,0x018F,0x00B5,0x00B4,0x0080,0x004C,0x0026,0x8000,0x8000},
+    {0x00B1,0x007F,0x70F0,0x4FA8,0xBCE0,0x4510,0xBEF0,0xB4C0,0x5280,0x4EC0,0x0904,0x076B,0x0824,0x065F,0x07A2,0x0616,
+     0x076C,0x05ED,0x05EC,0x042E,0x050F,0x0305,0x0462,0x02B7,0x042F,0x0265,0x0264,0x01B2,0x0100,0x0080,0x8000,0x8000},
+    {0x00E3,0x00A9,0x6F60,0x4FA8,0xBCE0,0x4510,0xBEF0,0xA680,0x5680,0x52C0,0x0DFB,0x0B58,0x0D09,0x0A3C,0x0BD9,0x0973,
+     0x0B59,0x08DA,0x08D9,0x05E9,0x07EC,0x04B0,0x06EF,0x03D2,0x05EA,0x031D,0x031C,0x0238,0x0154,0x00AA,0x8000,0x8000},
+    {0x01A5,0x0139,0x6000,0x5000,0x4C00,0xB800,0xBC00,0xC000,0x6000,0x5C00,0x15BA,0x11BB,0x14C2,0x10BD,0x11BC,0x0DC1,
+     0x11C0,0x0DC3,0x0DC0,0x09C1,0x0BC4,0x07C1,0x0A00,0x06CD,0x09C2,0x05C1,0x05C0,0x041A,0x0274,0x013A,0x8000,0x8000},
+    {0x033D,0x0231,0x7E00,0x5000,0xB400,0xB000,0x4C00,0xB000,0x6000,0x5400,0x1ED6,0x1A31,0x1D14,0x183B,0x1BC2,0x16B2,
+     0x1A32,0x15EF,0x15EE,0x1055,0x1334,0x0F2D,0x11F6,0x0C5D,0x1056,0x0AE1,0x0AE0,0x07A2,0x0464,0x0232,0x8000,0x8000},
+    {0x0001,0x0001,0x7FFF,0x7FFF,0x0000,0x0000,0x0000,0x8100,0x0000,0x0000,0x1FFF,0x0FFF,0x1005,0x0005,0x0000,0x0000,
+     0x1005,0x0005,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x1004,0x1002,0x0004,0x0002,0x8000,0x8000},
+    {0x0001,0x0001,0x7FFF,0x7FFF,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x1FFF,0x0FFF,0x1005,0x0005,0x0000,0x0000,
+     0x1005,0x0005,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x1004,0x1002,0x0004,0x0002,0x8000,0x8000},
+    {0x0017,0x0013,0x70F0,0x4FA8,0xBCE0,0x4510,0xBEF0,0x8500,0x5F80,0x54C0,0x0371,0x02AF,0x02E5,0x01DF,0x02B0,0x01D7,
+     0x0358,0x026A,0x01D6,0x011E,0x012D,0x00B1,0x011F,0x0059,0x01A0,0x00E3,0x0058,0x0040,0x0028,0x0014,0x8000,0x8000},
+};
+enum { R_dAPF1, R_dAPF2, R_vIIR, R_vCOMB1, R_vCOMB2, R_vCOMB3, R_vCOMB4, R_vWALL, R_vAPF1, R_vAPF2, R_mLSAME, R_mRSAME,
+       R_mLCOMB1, R_mRCOMB1, R_mLCOMB2, R_mRCOMB2, R_dLSAME, R_dRSAME, R_mLDIFF, R_mRDIFF, R_mLCOMB3, R_mRCOMB3,
+       R_mLCOMB4, R_mRCOMB4, R_dLDIFF, R_dRDIFF, R_mLAPF1, R_mRAPF1, R_mLAPF2, R_mRAPF2, R_vLIN, R_vRIN };
+#define REV_SIZE 65536u                                /* samples per core (128 KB): the largest preset needs 49184 */
+typedef struct {
+    int16_t *buf;
+    uint32_t pos;
+    int mode;                                          /* the preset in use (0 = none) */
+    int32_t a[32];                                     /* the preset: addresses in samples, volumes as s16 */
+    int32_t inl, inr, half;                            /* the 48 kHz frame waiting for its pair */
+    int32_t outl, outr, prevl, prevr;                  /* the last two 24 kHz outputs (interpolated back to 48) */
+} Rev;
+static Rev rev[2];
+static uint64_t st_rev_steps;
+int hle_snd_reverb = 1;                                /* 0: no reverb (A/B) */
+
+static void rev_mode(Rev *r, int mode)
+{
+    if (mode < 0 || mode > 9) mode = 0;
+    r->mode = mode;
+    for (int i = 0; i < 32; i++) {
+        uint16_t v = rev_presets[mode][i];
+        int addr = !(i == R_vIIR || (i >= R_vCOMB1 && i <= R_vAPF2) || i >= R_vLIN);
+        r->a[i] = addr ? (int32_t)v * 4 : (int16_t)v;
+    }
+    if (r->buf) memset(r->buf, 0, REV_SIZE * 2u);
+    r->pos = 0;
+    r->inl = r->inr = r->half = r->outl = r->outr = r->prevl = r->prevr = 0;
+}
+
+#define RB(x) (r->buf[(r->pos + (uint32_t)(x)) & (REV_SIZE - 1u)])
+#define MUL(a, b) (((a) * (b)) >> 15)
+/* one 24 kHz step: input (Lin, Rin) -> output (before EVOL) */
+static void rev_step(Rev *r, int32_t inl, int32_t inr, int32_t *ol, int32_t *orr)
+{
+    const int32_t *a = r->a;
+    int32_t lin = MUL(a[R_vLIN], inl), rin = MUL(a[R_vRIN], inr);
+    int32_t wall = a[R_vWALL], iir = a[R_vIIR];
+    int32_t lsp = RB(a[R_mLSAME] - 1), rsp = RB(a[R_mRSAME] - 1), ldp = RB(a[R_mLDIFF] - 1), rdp = RB(a[R_mRDIFF] - 1);
+    int32_t ls = MUL(lin + MUL(RB(a[R_dLSAME]), wall) - lsp, iir) + lsp;
+    int32_t rs = MUL(rin + MUL(RB(a[R_dRSAME]), wall) - rsp, iir) + rsp;
+    int32_t ld = MUL(lin + MUL(RB(a[R_dRDIFF]), wall) - ldp, iir) + ldp;
+    int32_t rd = MUL(rin + MUL(RB(a[R_dLDIFF]), wall) - rdp, iir) + rdp;
+    RB(a[R_mLSAME]) = (int16_t)sat16(ls);
+    RB(a[R_mRSAME]) = (int16_t)sat16(rs);
+    RB(a[R_mLDIFF]) = (int16_t)sat16(ld);
+    RB(a[R_mRDIFF]) = (int16_t)sat16(rd);
+    int32_t lo = MUL(a[R_vCOMB1], RB(a[R_mLCOMB1])) + MUL(a[R_vCOMB2], RB(a[R_mLCOMB2])) +
+                 MUL(a[R_vCOMB3], RB(a[R_mLCOMB3])) + MUL(a[R_vCOMB4], RB(a[R_mLCOMB4]));
+    int32_t ro = MUL(a[R_vCOMB1], RB(a[R_mRCOMB1])) + MUL(a[R_vCOMB2], RB(a[R_mRCOMB2])) +
+                 MUL(a[R_vCOMB3], RB(a[R_mRCOMB3])) + MUL(a[R_vCOMB4], RB(a[R_mRCOMB4]));
+    int32_t t;
+    t = RB(a[R_mLAPF1] - a[R_dAPF1]); lo = sat16(lo - MUL(a[R_vAPF1], t)); RB(a[R_mLAPF1]) = (int16_t)lo; lo = MUL(lo, a[R_vAPF1]) + t;
+    t = RB(a[R_mRAPF1] - a[R_dAPF1]); ro = sat16(ro - MUL(a[R_vAPF1], t)); RB(a[R_mRAPF1]) = (int16_t)ro; ro = MUL(ro, a[R_vAPF1]) + t;
+    t = RB(a[R_mLAPF2] - a[R_dAPF2]); lo = sat16(lo - MUL(a[R_vAPF2], t)); RB(a[R_mLAPF2]) = (int16_t)lo; lo = MUL(lo, a[R_vAPF2]) + t;
+    t = RB(a[R_mRAPF2] - a[R_dAPF2]); ro = sat16(ro - MUL(a[R_vAPF2], t)); RB(a[R_mRAPF2]) = (int16_t)ro; ro = MUL(ro, a[R_vAPF2]) + t;
+    *ol = sat16(lo);
+    *orr = sat16(ro);
+    r->pos = (r->pos + 1u) & (REV_SIZE - 1u);
+    st_rev_steps++;
+}
+#undef RB
+
+/* k frames of the core's wet sum (interleaved) -> its reverb output x EVOL, added into out (interleaved) */
+static void rev_run(Rev *r, const int32_t *wet, int32_t *out, unsigned k, int32_t evl, int32_t evr)
+{
+    for (unsigned s = 0; s < k; s++) {
+        int32_t wl = sat16(wet[2 * s]), wr = sat16(wet[2 * s + 1]);
+        if (r->half) {
+            r->prevl = r->outl, r->prevr = r->outr;
+            rev_step(r, (r->inl + wl) >> 1, (r->inr + wr) >> 1, &r->outl, &r->outr);
+            out[2 * s] += MUL(r->outl, evl);           /* the step's own output */
+            out[2 * s + 1] += MUL(r->outr, evr);
+        } else {
+            r->inl = wl, r->inr = wr;                  /* between the last two outputs */
+            out[2 * s] += MUL((r->prevl + r->outl) >> 1, evl);
+            out[2 * s + 1] += MUL((r->prevr + r->outr) >> 1, evr);
+        }
+        r->half ^= 1;
+    }
+}
+
+static void render(unsigned k)
+{
+    memset(acc, 0, sizeof acc);
+    for (unsigned c = 0; c < 2; c++) {
+        uint32_t ml = cr(c, SND_CR_VMIXL), mr = cr(c, SND_CR_VMIXR), el = cr(c, SND_CR_VMIXEL), er = cr(c, SND_CR_VMIXER);
+        for (unsigned n = 0; n < 24; n++) {
+            MVoice *x = &mv[c * 24 + n];
+            if (!x->on) continue;
+            voice_render(x, k, acc[c][0], acc[c][1], ml >> n & 1, mr >> n & 1, el >> n & 1, er >> n & 1);
+        }
+    }
+    /* each core (PCSX2's V_Core::Mix order): dry = voices x MMIX SndDry (+ core 1: core 0's output x ExtDry x AVOL);
+       wet = voices x MMIX SndWet (+ core 1: core 0's output x ExtWet x AVOL) -> reverb x EVOL (core attribute effect
+       enable, a preset chosen); out = (dry + reverb) x MVOL. Core 0's output feeds core 1, core 1's is heard. */
+    int32_t *o0 = acc[0][0], *o1 = acc[1][0];          /* (the dry sums become the cores' outputs in place) */
+    for (unsigned c = 0; c < 2; c++) {
+        uint32_t mm = cr(c, SND_CR_MMIX);
+        int sdl = mm >> 11 & 1, sdr = mm >> 10 & 1, swl = mm >> 9 & 1, swr = mm >> 8 & 1;
+        int exdl = mm >> 3 & 1, exdr = mm >> 2 & 1, exwl = mm >> 1 & 1, exwr = mm & 1;
+        int32_t *dry = acc[c][0], *wet = acc[c][1];
+        int32_t xvl = (int16_t)cr(c, SND_CR_AVOLL), xvr = (int16_t)cr(c, SND_CR_AVOLR);   /* (AVOL: Ext, BVOL: input) */
+        for (unsigned s = 0; s < k; s++) {
+            int32_t dl = sdl ? sat16(dry[2 * s]) : 0, dr = sdr ? sat16(dry[2 * s + 1]) : 0;
+            int32_t wl = swl ? sat16(wet[2 * s]) : 0, wr = swr ? sat16(wet[2 * s + 1]) : 0;
+            if (c == 1) {                              /* Ext: core 0's output */
+                int32_t el = MUL(o0[2 * s], xvl), er = MUL(o0[2 * s + 1], xvr);
+                if (exdl) dl += el;
+                if (exdr) dr += er;
+                if (exwl) wl += el;
+                if (exwr) wr += er;
+            }
+            dry[2 * s] = dl, dry[2 * s + 1] = dr;
+            wet[2 * s] = wl, wet[2 * s + 1] = wr;
+        }
+        Rev *r = &rev[c];
+        int mode = (int)cr(c, SND_CR_FXMODE) & 0xFF;
+        if (mode != r->mode) rev_mode(r, mode);
+        int32_t evl = (int16_t)cr(c, SND_CR_EVOLL), evr = (int16_t)cr(c, SND_CR_EVOLR);
+        if (hle_snd_reverb && r->buf && r->mode && cr(c, SND_CR_FXON) && (evl || evr)) rev_run(r, wet, dry, k, evl, evr);
+        uint16_t mrl = (uint16_t)cr(c, SND_CR_MVOLL), mrr = (uint16_t)cr(c, SND_CR_MVOLR);
+        if (!(mrl & 0x8000)) mvol_lvl[c][0] = vol_fixed(mrl);
+        if (!(mrr & 0x8000)) mvol_lvl[c][1] = vol_fixed(mrr);
+        int32_t ml = mvol_lvl[c][0], mr = mvol_lvl[c][1];
+        for (unsigned s = 0; s < k; s++) {
+            dry[2 * s] = MUL(sat16(dry[2 * s]), ml);
+            dry[2 * s + 1] = MUL(sat16(dry[2 * s + 1]), mr);
+        }
+    }
+    for (unsigned s = 0; s < k; s++) {
+        int32_t l = o1[2 * s], r = o1[2 * s + 1];
+        if (l > 32767 || l < -32768 || r > 32767 || r < -32768) st_clip++;
+        l = sat16(l);
+        r = sat16(r);
+        int32_t al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
+        if (al > st_peak) st_peak = al;
+        if (ar > st_peak) st_peak = ar;
+        outbuf[2 * s] = (int16_t)l;
+        outbuf[2 * s + 1] = (int16_t)r;
+    }
+    st_frames += k;
+    if (plat.out) plat.out(outbuf, k);
+}
+#undef MUL
+
+unsigned hle_snd_pump(void)
+{
+    if (!LOAD_ACQ(&hle_snd_on)) return 0;            /* (the platform's thread may start before the IOP) */
+    unsigned frames = 0;
+    uint32_t rd = c_rd, wr = LOAD_ACQ(&c_wr);
+    while (rd != wr) {
+        uint32_t k = (rd & (CMD_CAP - 1u)) * 2u, w0 = cmd[k], w1 = cmd[k + 1];
+        uint32_t op = w0 & 0xFFu, a = (w0 >> 8) & 0xFFu, b = w0 >> 16;
+        switch (op) {
+        case C_PARAM: set_param(a, b, (uint16_t)w1); break;
+        case C_ADDR:
+            if (b == 0) mv[a].ssa = w1 & ~15u;
+            else { mv[a].lsa = w1 & ~15u; mv[a].lsa_set = 1; }
+            break;
+        case C_KEYON: key_on(a, w1); break;
+        case C_KEYOFF: key_off(a, w1); break;
+        case C_CREG: creg[a][b] = w1; break;
+        case C_RUN:
+            for (uint32_t n = w1; n;) {
+                unsigned m = n > BLK ? BLK : n;
+                render(m);
+                n -= m;
+                frames += m;
+            }
+            break;
+        default: break;
+        }
+        rd++;
+        STORE_REL(&c_rd, rd);
+        if (rd == wr) wr = LOAD_ACQ(&c_wr);
+    }
+    return frames;
+}
+
+/* host: PS2RC_SND_WAV=<file> - the mix as a 48 kHz stereo WAV (header rewritten every 10 s and at the end) */
+#include <stdio.h>
+static FILE *wav;
+static uint64_t wav_frames, wav_hdr_at;
+static void wav_header(void)
+{
+    uint32_t data = (uint32_t)(wav_frames * 4u), riff = data + 36u, rate = 48000u, brate = 48000u * 4u, fmt = 16u;
+    uint16_t pcm = 1, ch = 2, align = 4, bits = 16;
+    long here = ftell(wav);
+    fseek(wav, 0, SEEK_SET);
+    fwrite("RIFF", 1, 4, wav); fwrite(&riff, 4, 1, wav); fwrite("WAVEfmt ", 1, 8, wav); fwrite(&fmt, 4, 1, wav);
+    fwrite(&pcm, 2, 1, wav); fwrite(&ch, 2, 1, wav); fwrite(&rate, 4, 1, wav); fwrite(&brate, 4, 1, wav);
+    fwrite(&align, 2, 1, wav); fwrite(&bits, 2, 1, wav); fwrite("data", 1, 4, wav); fwrite(&data, 4, 1, wav);
+    if (here > 44) fseek(wav, here, SEEK_SET);
+    fflush(wav);
+}
+static void wav_out(const int16_t *s, unsigned n)
+{
+    fwrite(s, 4, n, wav);
+    wav_frames += n;
+    if (wav_frames - wav_hdr_at >= 480000u) { wav_hdr_at = wav_frames; wav_header(); }
+}
+
+int hle_snd_init(uint8_t *spu_ram, uint32_t ram_size)
+{
+    const char *wf = getenv("PS2RC_SND_WAV");
+    if (hle_snd_opt < 0) {
+        const char *e = getenv("PS2RC_SND");
+        hle_snd_opt = e ? atoi(e) : wf && *wf ? 1 : 0;
+    }
+    if (hle_snd_opt <= 0) return 0;
+    if (!plat.out && wf && *wf) {
+        wav = fopen(wf, "wb");
+        if (wav) { wav_header(); plat.out = wav_out; }
+        LOG("SND: the mix to %s (%s)\n", wf, wav ? "open" : "FAILED");
+    }
+    cmd = malloc(CMD_CAP * 8u);
+    if (!cmd) { LOG("SND: no memory for the command ring: off\n"); return 0; }
+    ram = spu_ram;
+    ram_mask = ram_size - 1u;
+    {
+        const char *e = getenv("PS2RC_SND_REVERB");
+        if (e) hle_snd_reverb = atoi(e);
+    }
+    for (int c = 0; c < 2 && hle_snd_reverb; c++) {
+        rev[c].buf = calloc(REV_SIZE, 2);
+        if (!rev[c].buf) LOG("SND: no memory for core %d's reverb: dry\n", c);
+    }
+    memset(mv, 0, sizeof mv);
+    for (int i = 0; i < 48; i++) { mv[i].phase = 4; mv[i].bpos = 28; }
+    for (int c = 0; c < 2; c++) mvol_lvl[c][0] = mvol_lvl[c][1] = vol_fixed(0x3FFF);
+    STORE_REL(&hle_snd_on, 1);
+    LOG("SND: mixer on (%s), command ring %u KB\n", plat.kick ? "mixer thread" : "synchronous", CMD_CAP * 8u >> 10);
+    return 1;
+}
+
+void hle_snd_voice_state(unsigned i, int *on, int *phase, int32_t *env, uint32_t *nax)
+{
+    MVoice *x = &mv[i % 48];
+    *on = x->on, *phase = x->phase, *env = x->env, *nax = x->nax;
+}
+
+void hle_snd_report(void)
+{
+    if (!hle_snd_on) return;
+    if (wav) { wav_header(); fclose(wav); wav = NULL; plat.out = NULL; }
+    LOG("SND: %llu frames (%.1f s) mixed, %.2f voices sounding on average, %llu blocks decoded, peak %d, %llu clipped "
+        "frames; %llu commands, %llu runs, ring-full waits %llu, RAM-write barriers %llu (waited %llu, %llu spins)\n",
+        (unsigned long long)st_frames, st_frames / 48000.0, st_frames ? (double)st_voice_ticks / (double)st_frames : 0.0,
+        (unsigned long long)st_blocks, (int)st_peak, (unsigned long long)st_clip, (unsigned long long)st_cmds,
+        (unsigned long long)st_runs, (unsigned long long)st_full_waits, (unsigned long long)st_barriers,
+        (unsigned long long)st_barrier_waits, (unsigned long long)st_barrier_spins);
+    LOG("SND: reverb %s, %llu steps (24 kHz), presets c0 %d c1 %d\n", hle_snd_reverb ? "on" : "off",
+        (unsigned long long)st_rev_steps, rev[0].mode, rev[1].mode);
+    LOG("SND: core registers c0 MMIX %x MVOL %x/%x EVOL %x/%x VMIX %06x/%06x E %06x/%06x FX %u mode %u | c1 MMIX %x "
+        "MVOL %x/%x EVOL %x/%x AVOL %x/%x BVOL %x/%x VMIX %06x/%06x E %06x/%06x FX %u mode %u; PMON %x/%x NON %x/%x\n",
+        creg[0][SND_CR_MMIX], creg[0][SND_CR_MVOLL], creg[0][SND_CR_MVOLR], creg[0][SND_CR_EVOLL], creg[0][SND_CR_EVOLR],
+        creg[0][SND_CR_VMIXL], creg[0][SND_CR_VMIXR], creg[0][SND_CR_VMIXEL], creg[0][SND_CR_VMIXER],
+        creg[0][SND_CR_FXON], creg[0][SND_CR_FXMODE], creg[1][SND_CR_MMIX], creg[1][SND_CR_MVOLL],
+        creg[1][SND_CR_MVOLR], creg[1][SND_CR_EVOLL], creg[1][SND_CR_EVOLR], creg[1][SND_CR_AVOLL],
+        creg[1][SND_CR_AVOLR], creg[1][SND_CR_BVOLL], creg[1][SND_CR_BVOLR], creg[1][SND_CR_VMIXL],
+        creg[1][SND_CR_VMIXR], creg[1][SND_CR_VMIXEL], creg[1][SND_CR_VMIXER], creg[1][SND_CR_FXON],
+        creg[1][SND_CR_FXMODE], creg[0][SND_CR_PMON], creg[1][SND_CR_PMON], creg[0][SND_CR_NON], creg[1][SND_CR_NON]);
+}

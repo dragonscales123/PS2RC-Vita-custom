@@ -14,7 +14,8 @@
  *   - IOP threads are coroutines of the platform layer (hle_plat_ctx_*): the same code on every platform;
  *   - disc: cdvdman / ioman of the modules read through hle_disc (the EE side's map and sector reads);
  *   - sound: libsd's back-end is the SPU2 voice model (hle_spu2.c: ADPCM voices, envelopes, NAX / ENVX, the IRQ
- *     address), played with the IOP clock at each vblank; its mix is not output yet;
+ *     address), played with the IOP clock at each vblank, state only; what is heard is the mixer's (hle_snd.c: every
+ *     input of the model, the core registers and a RUN per play go to it as commands; SPU RAM writes wait for it);
  *   - EE memory: the modules' SIF DMA to the EE (sceSifSetDma) and reads of EE memory (sceSifGetOtherData) copy
  *     to / from guest RAM;
  *   - controllers: the runtime answers sio2man's transfers with a DualShock 2 on port 0, fed by the platform's
@@ -103,6 +104,65 @@ static uint64_t sdtrace_clock(void) { return hle_vtime * 1000000ull / EE_HZ; }
 #include "hle_spu2.h"
 static uint64_t spu_us, spu_frac;                     /* IOP time the SPU has played up to; sample fraction (us * 48000) */
 
+/* the mixer (hle_snd.c): libsd's core registers as it should follow them, pushed when they change (the values libsd's
+   init leaves where the game wrote none: MMIX voices + input to dry and wet, core 1 also core 0's output (Ext) to dry;
+   AVOL (PCSX2's ExtVol; BVOL is the AutoDMA input's): core 0's output into core 1 at full level; MVOL 0x3FFF; every
+   voice to dry, none to wet) */
+#include "hle_snd.h"
+static uint32_t snd_last[2][SND_CR_N];
+static uint64_t snd_check_runs, snd_check_bad;
+static void snd_cregs(void)
+{
+    static int first = 1;
+    for (unsigned c = 0; c < 2; c++) {
+        uint32_t pw = iop_rt_sd_written(rt, c, 0), sw = iop_rt_sd_written(rt, c, 1);
+#define P(id, def) ((pw >> (id) & 1u) ? (uint32_t)iop_rt_sd_core_param(rt, c, id) : (uint32_t)(def))
+#define S(id, def) ((sw >> (id) & 1u) ? iop_rt_sd_core_switch(rt, c, id) : (uint32_t)(def))
+        uint32_t fx2 = iop_rt_sd_effect(rt, c, 2);
+        uint32_t v[SND_CR_N] = {
+            [SND_CR_MMIX] = P(0x01, c ? 0xFFCu : 0xFF0u), [SND_CR_MVOLL] = P(0x09, 0x3FFF), [SND_CR_MVOLR] = P(0x0A, 0x3FFF),
+            [SND_CR_EVOLL] = P(0x0B, 0), [SND_CR_EVOLR] = P(0x0C, 0), [SND_CR_AVOLL] = P(0x0D, c ? 0x7FFF : 0),
+            [SND_CR_AVOLR] = P(0x0E, c ? 0x7FFF : 0), [SND_CR_BVOLL] = P(0x0F, 0), [SND_CR_BVOLR] = P(0x10, 0),
+            [SND_CR_VMIXL] = S(0x18, 0xFFFFFF), [SND_CR_VMIXR] = S(0x1A, 0xFFFFFF), [SND_CR_VMIXEL] = S(0x19, 0),
+            [SND_CR_VMIXER] = S(0x1B, 0), [SND_CR_PMON] = S(0x13, 0), [SND_CR_NON] = S(0x14, 0),
+            [SND_CR_FXON] = iop_rt_sd_core_attr(rt, c, 1), [SND_CR_FXMODE] = iop_rt_sd_effect(rt, c, 1),
+            [SND_CR_FXDEPL] = fx2 & 0xFFFFu, [SND_CR_FXDEPR] = fx2 >> 16, [SND_CR_FXDELAY] = iop_rt_sd_effect(rt, c, 3),
+            [SND_CR_FXFEED] = iop_rt_sd_effect(rt, c, 4)};
+#undef P
+#undef S
+        for (unsigned id = 0; id < SND_CR_N; id++)
+            if (first || v[id] != snd_last[c][id]) { snd_last[c][id] = v[id]; hle_snd_creg(c, id, v[id]); }
+    }
+    first = 0;
+}
+
+/* SPU RAM is about to be written (libsd's transfers): the mixer must have rendered every run before it */
+static void snd_dma_begin(void *u, uint32_t addr, uint32_t size)
+{
+    (void)u;
+    if (hle_snd_on) hle_snd_ram_begin(addr, size);
+}
+
+/* PS2RC_SND_CHECK=1 (host, synchronous mixer): after every run the mixer's voices must be where the model's are */
+static void snd_check(void)
+{
+    extern void hle_spu2_voice_state(unsigned i, int *on, int *phase, int32_t *env, uint32_t *nax);
+    snd_check_runs++;
+    for (unsigned i = 0; i < 48; i++) {
+        int on, ph, on2, ph2;
+        int32_t e, e2;
+        uint32_t nax, nax2;
+        hle_spu2_voice_state(i, &on, &ph, &e, &nax);
+        hle_snd_voice_state(i, &on2, &ph2, &e2, &nax2);
+        if (on != on2 || ph != ph2 || e != e2 || (on && nax != nax2)) {
+            if (snd_check_bad++ < 10)
+                LOG("SND check: run %llu voice %u model on %d ph %d env %x nax %x, mixer on %d ph %d env %x nax %x\n",
+                    (unsigned long long)snd_check_runs, i, on, ph, (unsigned)e, nax, on2, ph2, (unsigned)e2, nax2);
+            break;
+        }
+    }
+}
+
 static void spu_play(void)
 {
     if (iop_us <= spu_us) return;
@@ -110,8 +170,18 @@ static void spu_play(void)
     spu_us = iop_us;
     unsigned n = (unsigned)(spu_frac / 1000000ull);
     spu_frac -= (uint64_t)n * 1000000ull;
-    if (n && hle_spu2_run(n, NULL)) iop_rt_spu_irq(rt, 1);
-    if (n) iop_rt_sd_tick(rt, n);
+    if (!n) return;
+    if (hle_snd_on) {                                 /* the mixer plays the same n samples (its own thread) */
+        snd_cregs();
+        hle_snd_run(n);
+    }
+    if (hle_spu2_run(n, NULL)) iop_rt_spu_irq(rt, 1);
+    if (hle_snd_on) {
+        static int chk = -1;
+        if (chk < 0) { const char *e = getenv("PS2RC_SND_CHECK"); chk = e && *e == '1'; }
+        if (chk) snd_check();
+    }
+    iop_rt_sd_tick(rt, n);
 }
 
 /* ------------------------------------------------------------------ EE memory and controllers */
@@ -194,6 +264,7 @@ void hle_iop_rt_init(void)
     cfg.sd.key_off = hle_spu2_key_off;
     cfg.sd.set_irq = hle_spu2_set_irq;
     cfg.sd.dma_done = hle_spu2_dma_done;
+    if (hle_snd_init(spu_ram, SPU_RAM_SIZE)) cfg.sd.dma_begin = snd_dma_begin;   /* the mixer (off by default) */
     cfg.sd_dma_round64 = 1;
     cfg.log = rt_log;
     cfg.ee_write = ee_write;
@@ -373,6 +444,9 @@ void hle_iop_rt_report(void)
         (unsigned long long)hle_spu2_stats[3], (unsigned long long)hle_spu2_stats[1],
         (unsigned long long)hle_spu2_stats[2], s->sd_dmas,
         s->sd_dma_bytes, (double)rpc_wait_us / 1e6, (unsigned long long)dma_to_iop_bytes);
+    hle_snd_report();
+    if (snd_check_runs) LOG("SND check: %llu runs compared, %llu with a voice differing\n",
+                            (unsigned long long)snd_check_runs, (unsigned long long)snd_check_bad);
     iop_rt_report_threads(rt);
 }
 
