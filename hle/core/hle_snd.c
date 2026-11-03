@@ -7,16 +7,17 @@
  *   game thread (lockstep, virtual time)                    mixer thread (hle_snd_pump)
  *   libsd -> hle_spu2 (state) + hle_snd_param/addr/key  -->  a second voice set B: ADPCM decode, ADSR, volume sweeps,
  *   spu_play: core registers (hle_snd_creg), RUN n           interpolation, VMIX masks, core 0 -> core 1, master
- *   SPU RAM write: hle_snd_ram_begin (barrier)               volumes -> plat.out (48 kHz stereo s16)
+ *   SPU RAM write: hle_snd_ram_write (bytes, in order)       volumes -> plat.out (48 kHz stereo s16)
  *
  * B gets every input of the model in the same order between the same runs, and plays the voices with the model's own
  * rules (block flags, loop points, one-shot ends, the envelope), so B's voices start, loop and end where the model's do
  * (a host check compares them: PS2RC_SND_CHECK=1). The mixer's own additions (sweeps, the mix stages) affect only what
  * is heard, never the driver.
  *
- * SPU RAM is shared: B reads the image the driver's transfers write. Before a write the producer waits until the mixer
- * has rendered every RUN pushed so far (it decodes nothing at the old bytes afterwards); the mixer is normally idle by
- * then (it renders a vblank's sound in well under a millisecond), so the barrier is a check of one counter.
+ * SPU RAM: B has its own copy. Every write of the driver's transfers is copied into a data ring and applied to B's copy
+ * at the same point of the command stream (C_RAMW), so B decodes exactly the bytes the model saw at that time while
+ * it runs a vblank or two behind, and the game thread never waits for it (a first design waited at each write: on the
+ * device that was 704 waits in golden 5). Cost: 2 MB + the 1 MB data ring.
  *
  * The command ring: one producer, one consumer, two words per command, counters with acquire / release.
  * Not modelled yet: reverb (the effect attributes are followed), noise, pitch modulation, gaussian interpolation
@@ -35,13 +36,19 @@ static HleSndPlat plat;
 void hle_snd_set_plat(const HleSndPlat *p) { plat = *p; }
 
 /* ------------------------------------------------------------------ the command ring */
-enum { C_PARAM = 1, C_ADDR, C_KEYON, C_KEYOFF, C_CREG, C_RUN };
+enum { C_PARAM = 1, C_ADDR, C_KEYON, C_KEYOFF, C_CREG, C_RUN, C_RAMW };
 #define CMD_CAP 16384u                                 /* commands (8 bytes each: 128 KB) */
 static uint32_t *cmd;
 static uint32_t c_wr;                                  /* producer: commands pushed */
 static uint32_t c_rd;                                  /* consumer: commands done */
 static uint32_t run_wr;                                /* producer: c_wr after the last RUN */
-static uint64_t st_cmds, st_runs, st_full_waits, st_barriers, st_barrier_waits, st_barrier_spins;
+static uint64_t st_cmds, st_runs, st_full_waits, st_ramw, st_ramw_bytes, st_data_waits, st_wait_spins;
+/* the SPU RAM writes' bytes (the mixer keeps its own copy of SPU RAM, updated in command order) */
+#define DATA_CAP (1u << 20)                            /* bytes */
+#define DATA_CHUNK (DATA_CAP / 4u)
+static uint8_t *dring;
+static uint32_t d_wr, d_rd;                            /* producer: bytes stored; consumer: bytes applied */
+static const uint8_t *src_ram;                         /* the voice model's SPU RAM (the producer's) */
 
 #define LOAD_ACQ(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define STORE_REL(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
@@ -54,7 +61,7 @@ static void wait_consumed(uint32_t upto)
     while ((int32_t)(LOAD_ACQ(&c_rd) - upto) < 0) {
         if ((++spins & 1023u) == 0) plat.kick();
     }
-    st_barrier_spins += spins;
+    st_wait_spins += spins;
 }
 
 static void push(uint32_t w0, uint32_t w1)
@@ -85,13 +92,33 @@ void hle_snd_run(unsigned n)
     if (!plat.kick) hle_snd_pump();
 }
 
-void hle_snd_ram_begin(uint32_t addr, uint32_t size)
+/* SPU RAM [addr, addr + size) was written (libsd's transfers): its bytes go to the mixer's copy in command order, so
+   the mixer never waits for nor races with the driver's streaming (it may be a vblank or two behind) */
+void hle_snd_ram_write(uint32_t addr, uint32_t size)
 {
-    (void)addr; (void)size;
-    st_barriers++;
-    if ((int32_t)(LOAD_ACQ(&c_rd) - run_wr) >= 0) return;   /* every run rendered: the mixer reads no RAM now */
-    st_barrier_waits++;
-    wait_consumed(run_wr);
+    while (size) {
+        uint32_t n = size > DATA_CHUNK ? DATA_CHUNK : size;
+        if (d_wr - LOAD_ACQ(&d_rd) + n > DATA_CAP) {   /* (a burst bigger than the ring holds: the mixer catches up) */
+            st_data_waits++;
+            if (!plat.kick) hle_snd_pump();
+            else {
+                plat.kick();
+                uint32_t spins = 0;
+                while (d_wr - LOAD_ACQ(&d_rd) + n > DATA_CAP)
+                    if ((++spins & 1023u) == 0) plat.kick();
+                st_wait_spins += spins;
+            }
+        }
+        uint32_t o = d_wr & (DATA_CAP - 1u), k = DATA_CAP - o < n ? DATA_CAP - o : n;
+        memcpy(dring + o, src_ram + addr, k);
+        if (k < n) memcpy(dring, src_ram + addr + k, n - k);
+        d_wr += n;                                     /* (published by the command's release) */
+        push(C_RAMW | n << 8, addr);
+        st_ramw++;
+        st_ramw_bytes += n;
+        addr += n;
+        size -= n;
+    }
 }
 
 /* ------------------------------------------------------------------ voice set B */
@@ -114,7 +141,7 @@ static uint8_t *ram;
 static uint32_t ram_mask;
 static uint32_t creg[2][SND_CR_N];
 static int32_t mvol_lvl[2][2];
-static uint64_t st_frames, st_voice_ticks, st_clip, st_blocks;
+static uint64_t st_frames, st_voice_ticks, st_clip, st_blocks, st_silent;
 static int32_t st_peak;
 
 static const int32_t f0[5] = {0, 60, 115, 98, 122}, f1[5] = {0, 0, -52, -55, -60};
@@ -265,54 +292,73 @@ static int32_t acc[2][2][2 * BLK];                     /* [core][0 dry, 1 wet][L
 static int16_t outbuf[2 * BLK];
 
 /* voice x's k samples (the model's per-sample order: position, fetch, envelope) into the core's dry / wet sums */
-static void voice_render(MVoice *x, unsigned k, int32_t *dry, int32_t *wet, int dl, int dr, int wl, int wr)
+/* the voice's hot state in locals (the stores into the sums would otherwise force every field back to memory each
+   sample); written back around the block fetch, which reads and sets them */
+static void voice_render(MVoice *x, unsigned k, int32_t *restrict dry, int32_t *restrict wet, int dl, int dr, int wl,
+                         int wr)
 {
-    uint32_t pitch = x->pitch > 0x3FFF ? 0x3FFF : x->pitch;
-    int sw0 = x->volreg[0] & 0x8000, sw1 = x->volreg[1] & 0x8000;
+    const uint32_t pitch = x->pitch > 0x3FFF ? 0x3FFF : x->pitch;
+    const int sw0 = x->volreg[0] & 0x8000, sw1 = x->volreg[1] & 0x8000;
+    const uint16_t adsr1 = x->adsr1, adsr2 = x->adsr2;
+    const int32_t sus = (int32_t)(((adsr1 & 15) + 1) * 0x800);
+    uint32_t frac = x->frac, env_cnt = x->env_cnt;
+    int bpos = x->bpos, phase = x->phase;
+    int32_t env = x->env, cur = x->cur, prev = x->prev, v0 = x->vol[0], v1 = x->vol[1];
     int ph = -1, rate = 0, dec = 0, expo = 0;            /* envelope() with its step and cycle count taken again only */
     int32_t lev = -1, step = 0;                         /* when the phase or the level changed (hle_spu2.c run_nomix) */
     uint32_t cycles = 0;
     unsigned s;
-    for (s = 0; s < k && x->on; s++) {
-        x->frac += pitch;
-        while (x->frac >= 0x1000 && x->on) {
-            x->frac -= 0x1000;
-            if (x->bpos >= 28) fetch(x);
-            x->prev = x->cur;
-            x->cur = x->buf[x->bpos++];
-        }
-        if (x->phase != ph || x->env != lev) {
-            ph = x->phase;
-            lev = x->env;
+    int on = 1, ended = 0;
+    for (s = 0; s < k; s++) {
+        frac += pitch;
+        while (frac >= 0x1000) {
+            frac -= 0x1000;
+            if (bpos >= 28) {
+                x->phase = phase, x->env = env;
+                fetch(x);                                /* sets bpos 0; a one-shot end: phase 3, env 0, off */
+                phase = x->phase, env = x->env, bpos = 0;
+                ended = !x->on;
+            }
+            prev = cur;
+            cur = x->buf[bpos++];
+            if (ended) break;                            /* (the model's loop stops at the end; this sample's */
+        }                                                /* envelope still runs: phase 3 at env 0 -> 4) */
+        if (phase != ph || env != lev) {
+            ph = phase;
+            lev = env;
             switch (ph) {
-            case 0: rate = (x->adsr1 >> 8) & 0x7F; dec = 0; expo = x->adsr1 >> 15; break;
-            case 1: rate = ((x->adsr1 >> 4) & 15) * 4; dec = 1; expo = 1; break;
-            case 2: rate = (x->adsr2 >> 6) & 0x7F; dec = (x->adsr2 >> 14) & 1; expo = x->adsr2 >> 15; break;
-            case 3: rate = (x->adsr2 & 31) * 4; dec = 1; expo = (x->adsr2 >> 5) & 1; break;
+            case 0: rate = (adsr1 >> 8) & 0x7F; dec = 0; expo = adsr1 >> 15; break;
+            case 1: rate = ((adsr1 >> 4) & 15) * 4; dec = 1; expo = 1; break;
+            case 2: rate = (adsr2 >> 6) & 0x7F; dec = (adsr2 >> 14) & 1; expo = adsr2 >> 15; break;
+            case 3: rate = (adsr2 & 31) * 4; dec = 1; expo = (adsr2 >> 5) & 1; break;
             default: rate = -1; break;
             }
-            if (rate >= 0) step = env_step(rate, dec, expo, x->env, &cycles);
+            if (rate >= 0) step = env_step(rate, dec, expo, env, &cycles);
         }
-        if (rate >= 0 && ++x->env_cnt >= cycles) {
-            x->env_cnt = 0;
-            x->env += step;
-            if (x->env > 0x7FFF) x->env = 0x7FFF;
-            if (x->env < 0) x->env = 0;
-            if (x->phase == 0 && x->env >= 0x7FFF) x->phase = 1;
-            else if (x->phase == 1 && x->env <= (int32_t)(((x->adsr1 & 15) + 1) * 0x800)) x->phase = 2;
-            else if (x->phase == 3 && x->env == 0) { x->phase = 4; x->on = 0; }
+        if (rate >= 0 && ++env_cnt >= cycles) {
+            env_cnt = 0;
+            env += step;
+            if (env > 0x7FFF) env = 0x7FFF;
+            if (env < 0) env = 0;
+            if (phase == 0 && env >= 0x7FFF) phase = 1;
+            else if (phase == 1 && env <= sus) phase = 2;
+            else if (phase == 3 && env == 0) { phase = 4; on = 0; s++; break; }
         }
-        if (sw0) sweep_tick(x->volreg[0], &x->vol[0], &x->volcnt[0]);
-        if (sw1) sweep_tick(x->volreg[1], &x->vol[1], &x->volcnt[1]);
-        if (!x->env) continue;                          /* silent (the state moved on above) */
-        int32_t smp = x->prev + (((x->cur - x->prev) * (int32_t)(x->frac & 0xFFF)) >> 12);
-        smp = (smp * x->env) >> 15;
-        int32_t l = (smp * x->vol[0]) >> 15, r = (smp * x->vol[1]) >> 15;
+        if (ended) { on = 0; s++; break; }
+        if (sw0) sweep_tick(x->volreg[0], &v0, &x->volcnt[0]);
+        if (sw1) sweep_tick(x->volreg[1], &v1, &x->volcnt[1]);
+        if (!env) { st_silent++; continue; }            /* silent (the state moved on above) */
+        int32_t smp = prev + (((cur - prev) * (int32_t)(frac & 0xFFF)) >> 12);
+        smp = (smp * env) >> 15;
+        int32_t l = (smp * v0) >> 15, r = (smp * v1) >> 15;
         if (dl) dry[2 * s] += l;
         if (dr) dry[2 * s + 1] += r;
         if (wl) wet[2 * s] += l;
         if (wr) wet[2 * s + 1] += r;
     }
+    x->frac = frac, x->env_cnt = env_cnt, x->bpos = bpos, x->phase = phase, x->env = env;
+    x->cur = (int16_t)cur, x->prev = (int16_t)prev, x->vol[0] = v0, x->vol[1] = v1;
+    if (!on) x->on = 0;
     st_voice_ticks += s;
 }
 
@@ -515,6 +561,15 @@ unsigned hle_snd_pump(void)
         case C_KEYON: key_on(a, w1); break;
         case C_KEYOFF: key_off(a, w1); break;
         case C_CREG: creg[a][b] = w1; break;
+        case C_RAMW: {
+            uint32_t n = w0 >> 8, o = d_rd & (DATA_CAP - 1u), m = DATA_CAP - o < n ? DATA_CAP - o : n;
+            if (w1 <= ram_mask && n <= ram_mask + 1u - w1) {
+                memcpy(ram + w1, dring + o, m);
+                if (m < n) memcpy(ram + w1 + m, dring, n - m);
+            }
+            STORE_REL(&d_rd, d_rd + n);
+            break;
+        }
         case C_RUN:
             for (uint32_t n = w1; n;) {
                 unsigned m = n > BLK ? BLK : n;
@@ -569,8 +624,16 @@ int hle_snd_init(uint8_t *spu_ram, uint32_t ram_size)
         LOG("SND: the mix to %s (%s)\n", wf, wav ? "open" : "FAILED");
     }
     cmd = malloc(CMD_CAP * 8u);
-    if (!cmd) { LOG("SND: no memory for the command ring: off\n"); return 0; }
-    ram = spu_ram;
+    dring = malloc(DATA_CAP);
+    ram = calloc(1, ram_size);                          /* the mixer's SPU RAM (the model's starts zeroed too) */
+    if (!cmd || !dring || !ram) {
+        LOG("SND: no memory for the mixer (%u KB): off\n", (CMD_CAP * 8u + DATA_CAP + ram_size) >> 10);
+        free(cmd); free(dring); free(ram);
+        cmd = NULL, dring = NULL, ram = NULL;
+        return 0;
+    }
+    src_ram = spu_ram;
+    memcpy(ram, spu_ram, ram_size);
     ram_mask = ram_size - 1u;
     {
         const char *e = getenv("PS2RC_SND_REVERB");
@@ -599,12 +662,14 @@ void hle_snd_report(void)
     if (!hle_snd_on) return;
     if (wav) { wav_header(); fclose(wav); wav = NULL; plat.out = NULL; }
     LOG("SND: %llu frames (%.1f s) mixed, %.2f voices sounding on average, %llu blocks decoded, peak %d, %llu clipped "
-        "frames; %llu commands, %llu runs, ring-full waits %llu, RAM-write barriers %llu (waited %llu, %llu spins)\n",
+        "frames; %llu commands, %llu runs, ring-full waits %llu, SPU RAM writes %llu (%llu KB, data-ring waits %llu), "
+        "spins %llu\n",
         (unsigned long long)st_frames, st_frames / 48000.0, st_frames ? (double)st_voice_ticks / (double)st_frames : 0.0,
         (unsigned long long)st_blocks, (int)st_peak, (unsigned long long)st_clip, (unsigned long long)st_cmds,
-        (unsigned long long)st_runs, (unsigned long long)st_full_waits, (unsigned long long)st_barriers,
-        (unsigned long long)st_barrier_waits, (unsigned long long)st_barrier_spins);
-    LOG("SND: reverb %s, %llu steps (24 kHz), presets c0 %d c1 %d\n", hle_snd_reverb ? "on" : "off",
+        (unsigned long long)st_runs, (unsigned long long)st_full_waits, (unsigned long long)st_ramw,
+        (unsigned long long)(st_ramw_bytes >> 10), (unsigned long long)st_data_waits, (unsigned long long)st_wait_spins);
+    LOG("SND: voice ticks %llu, silent (ENVX 0) %llu; reverb %s, %llu steps (24 kHz), presets c0 %d c1 %d\n",
+        (unsigned long long)st_voice_ticks, (unsigned long long)st_silent, hle_snd_reverb ? "on" : "off",
         (unsigned long long)st_rev_steps, rev[0].mode, rev[1].mode);
     LOG("SND: core registers c0 MMIX %x MVOL %x/%x EVOL %x/%x VMIX %06x/%06x E %06x/%06x FX %u mode %u | c1 MMIX %x "
         "MVOL %x/%x EVOL %x/%x AVOL %x/%x BVOL %x/%x VMIX %06x/%06x E %06x/%06x FX %u mode %u; PMON %x/%x NON %x/%x\n",

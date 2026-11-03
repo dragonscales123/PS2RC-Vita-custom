@@ -31,7 +31,7 @@ void hle_snd_param(unsigned voice, unsigned param, uint16_t value);
 void hle_snd_addr(unsigned voice, unsigned which, uint32_t addr);
 void hle_snd_key(unsigned core, uint32_t mask24, int on);
 void hle_snd_creg(unsigned core, unsigned id, uint32_t value);   /* only when it changed (the caller compares) */
-void hle_snd_ram_begin(uint32_t addr, uint32_t size);            /* SPU RAM is about to be written: barrier */
+void hle_snd_ram_write(uint32_t addr, uint32_t size);            /* SPU RAM was written: the bytes to the mixer's copy */
 void hle_snd_run(unsigned n);                                   /* the model plays n samples now */
 
 /* consumer: the mixer thread (or the producer with no kick); returns the frames rendered */

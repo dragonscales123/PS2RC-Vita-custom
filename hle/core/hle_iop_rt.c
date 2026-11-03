@@ -136,11 +136,11 @@ static void snd_cregs(void)
     first = 0;
 }
 
-/* SPU RAM is about to be written (libsd's transfers): the mixer must have rendered every run before it */
-static void snd_dma_begin(void *u, uint32_t addr, uint32_t size)
+/* SPU RAM was written (libsd's transfers): the model's IRQ check, then the bytes to the mixer's copy */
+static void snd_dma_done(void *u, uint32_t addr, uint32_t size)
 {
-    (void)u;
-    if (hle_snd_on) hle_snd_ram_begin(addr, size);
+    hle_spu2_dma_done(u, addr, size);
+    hle_snd_ram_write(addr, size);
 }
 
 /* PS2RC_SND_CHECK=1 (host, synchronous mixer): after every run the mixer's voices must be where the model's are */
@@ -264,7 +264,7 @@ void hle_iop_rt_init(void)
     cfg.sd.key_off = hle_spu2_key_off;
     cfg.sd.set_irq = hle_spu2_set_irq;
     cfg.sd.dma_done = hle_spu2_dma_done;
-    if (hle_snd_init(spu_ram, SPU_RAM_SIZE)) cfg.sd.dma_begin = snd_dma_begin;   /* the mixer (off by default) */
+    if (hle_snd_init(spu_ram, SPU_RAM_SIZE)) cfg.sd.dma_done = snd_dma_done;     /* the mixer (off by default) */
     cfg.sd_dma_round64 = 1;
     cfg.log = rt_log;
     cfg.ee_write = ee_write;
