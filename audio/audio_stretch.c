@@ -184,10 +184,16 @@ int as_hop(AudioStretch *a, int16_t *out, uint32_t elapsed)
     uint32_t d = wr - a->last_wr;
     a->last_wr = wr;
     if (elapsed > AS_RATE) elapsed = AS_RATE;    /* a long sleep counts as one second */
-    a->sum_in += d;
-    a->sum_in -= a->sum_in / 256u;
-    a->sum_out += elapsed;
-    a->sum_out -= a->sum_out / 256u;
+    /* a pause (nothing produced for over AS_PAUSE hops: the boot, a load stall, a movie) is not slow production:
+       its real time stays out of the rate, else the sound plays slow for seconds after every pause (the game at
+       100 % sounded half speed after the boot and the title movie: rate 0.24 -> 1.0 over ~10 s) */
+    a->idle_hops = d ? 0u : a->idle_hops + 1u;
+    if (a->idle_hops <= AS_PAUSE) {
+        a->sum_in += d;
+        a->sum_in -= a->sum_in / 256u;
+        a->sum_out += elapsed;
+        a->sum_out -= a->sum_out / 256u;
+    }
     if (a->sum_out) {
         uint64_t p = (a->sum_in << 16) / a->sum_out;
         a->p = p > 16u * AS_ONE ? 16u * AS_ONE : (uint32_t)p;

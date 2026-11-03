@@ -30,6 +30,7 @@
 #define AS_CORR  384u         /* frames compared per candidate (8.7 ms) */
 #define AS_DEC   8u           /* the coarse search works on every AS_DEC-th frame (mono) */
 #define AS_ONE   65536u       /* 1.0 in Q16 */
+#define AS_PAUSE 10u          /* hops with nothing produced before it counts as a pause, not a slow rate (~110 ms) */
 
 /* the engine's 48 kHz mix -> 44.1 kHz, linear interpolation (step 48000/44100 in Q16 = 71332: 44,099.98 Hz) */
 #define AS_RS_STEP 71332u
@@ -78,6 +79,7 @@ typedef struct AudioStretch {
     uint32_t last_wr;
     uint64_t sum_in, sum_out;           /* decaying sums of produced input frames / elapsed output frames */
     uint32_t p;                         /* production rate, input frames per output frame, Q16 */
+    uint32_t idle_hops;                 /* hops in a row with nothing produced */
     uint32_t s;                         /* stretch of the last hop, Q16 */
     uint32_t fill_low;                  /* low-watermark of the fill: its trough before each burst (controlled) */
     int32_t tail[AS_HOP * 2];           /* the previous grain's second half x its fade-out weight (Q15, unnormalised) */
