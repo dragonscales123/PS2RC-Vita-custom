@@ -478,35 +478,43 @@ static void rev_mode(Rev *r, int mode)
     r->inl = r->inr = r->half = r->outl = r->outr = r->prevl = r->prevr = 0;
 }
 
-#define RB(x) (r->buf[(r->pos + (uint32_t)(x)) & (REV_SIZE - 1u)])
+/* one 24 kHz step: input (Lin, Rin) -> output (before EVOL). Locals throughout: the build has -fno-strict-aliasing,
+   so through r-> every 16-bit store would reload the ring pointer, the position and the registers. */
+#define RB(x) (buf[(pos + (uint32_t)(x)) & (REV_SIZE - 1u)])
 #define MUL(a, b) (((a) * (b)) >> 15)
-/* one 24 kHz step: input (Lin, Rin) -> output (before EVOL) */
 static void rev_step(Rev *r, int32_t inl, int32_t inr, int32_t *ol, int32_t *orr)
 {
+    int16_t *const buf = r->buf;
+    const uint32_t pos = r->pos;
     const int32_t *a = r->a;
-    int32_t lin = MUL(a[R_vLIN], inl), rin = MUL(a[R_vRIN], inr);
-    int32_t wall = a[R_vWALL], iir = a[R_vIIR];
-    int32_t lsp = RB(a[R_mLSAME] - 1), rsp = RB(a[R_mRSAME] - 1), ldp = RB(a[R_mLDIFF] - 1), rdp = RB(a[R_mRDIFF] - 1);
-    int32_t ls = MUL(lin + MUL(RB(a[R_dLSAME]), wall) - lsp, iir) + lsp;
-    int32_t rs = MUL(rin + MUL(RB(a[R_dRSAME]), wall) - rsp, iir) + rsp;
-    int32_t ld = MUL(lin + MUL(RB(a[R_dRDIFF]), wall) - ldp, iir) + ldp;
-    int32_t rd = MUL(rin + MUL(RB(a[R_dLDIFF]), wall) - rdp, iir) + rdp;
-    RB(a[R_mLSAME]) = (int16_t)sat16(ls);
-    RB(a[R_mRSAME]) = (int16_t)sat16(rs);
-    RB(a[R_mLDIFF]) = (int16_t)sat16(ld);
-    RB(a[R_mRDIFF]) = (int16_t)sat16(rd);
-    int32_t lo = MUL(a[R_vCOMB1], RB(a[R_mLCOMB1])) + MUL(a[R_vCOMB2], RB(a[R_mLCOMB2])) +
-                 MUL(a[R_vCOMB3], RB(a[R_mLCOMB3])) + MUL(a[R_vCOMB4], RB(a[R_mLCOMB4]));
-    int32_t ro = MUL(a[R_vCOMB1], RB(a[R_mRCOMB1])) + MUL(a[R_vCOMB2], RB(a[R_mRCOMB2])) +
-                 MUL(a[R_vCOMB3], RB(a[R_mRCOMB3])) + MUL(a[R_vCOMB4], RB(a[R_mRCOMB4]));
-    int32_t t;
-    t = RB(a[R_mLAPF1] - a[R_dAPF1]); lo = sat16(lo - MUL(a[R_vAPF1], t)); RB(a[R_mLAPF1]) = (int16_t)lo; lo = MUL(lo, a[R_vAPF1]) + t;
-    t = RB(a[R_mRAPF1] - a[R_dAPF1]); ro = sat16(ro - MUL(a[R_vAPF1], t)); RB(a[R_mRAPF1]) = (int16_t)ro; ro = MUL(ro, a[R_vAPF1]) + t;
-    t = RB(a[R_mLAPF2] - a[R_dAPF2]); lo = sat16(lo - MUL(a[R_vAPF2], t)); RB(a[R_mLAPF2]) = (int16_t)lo; lo = MUL(lo, a[R_vAPF2]) + t;
-    t = RB(a[R_mRAPF2] - a[R_dAPF2]); ro = sat16(ro - MUL(a[R_vAPF2], t)); RB(a[R_mRAPF2]) = (int16_t)ro; ro = MUL(ro, a[R_vAPF2]) + t;
+    const int32_t vLIN = a[R_vLIN], vRIN = a[R_vRIN], wall = a[R_vWALL], iir = a[R_vIIR];
+    const int32_t mLS = a[R_mLSAME], mRS = a[R_mRSAME], mLD = a[R_mLDIFF], mRD = a[R_mRDIFF];
+    const int32_t c1 = a[R_vCOMB1], c2 = a[R_vCOMB2], c3 = a[R_vCOMB3], c4 = a[R_vCOMB4];
+    const int32_t ap1 = a[R_vAPF1], ap2 = a[R_vAPF2], d1 = a[R_dAPF1], d2 = a[R_dAPF2];
+    const int32_t mLA1 = a[R_mLAPF1], mRA1 = a[R_mRAPF1], mLA2 = a[R_mLAPF2], mRA2 = a[R_mRAPF2];
+    int32_t lin = MUL(vLIN, inl), rin = MUL(vRIN, inr);
+    int32_t lsp = RB(mLS - 1), rsp = RB(mRS - 1), ldp = RB(mLD - 1), rdp = RB(mRD - 1);
+    int32_t dls = RB(a[R_dLSAME]), drs = RB(a[R_dRSAME]), dld = RB(a[R_dLDIFF]), drd = RB(a[R_dRDIFF]);
+    int32_t lo = MUL(c1, RB(a[R_mLCOMB1])) + MUL(c2, RB(a[R_mLCOMB2])) + MUL(c3, RB(a[R_mLCOMB3])) + MUL(c4, RB(a[R_mLCOMB4]));
+    int32_t ro = MUL(c1, RB(a[R_mRCOMB1])) + MUL(c2, RB(a[R_mRCOMB2])) + MUL(c3, RB(a[R_mRCOMB3])) + MUL(c4, RB(a[R_mRCOMB4]));
+    int32_t tl1 = RB(mLA1 - d1), tr1 = RB(mRA1 - d1), tl2 = RB(mLA2 - d2), tr2 = RB(mRA2 - d2);
+    /* (the reads above come before every write, as in the step-by-step formula: no address written here is read
+       later in the same step except through these values - the presets keep the write and read taps apart) */
+    int32_t ls = MUL(lin + MUL(dls, wall) - lsp, iir) + lsp;
+    int32_t rs = MUL(rin + MUL(drs, wall) - rsp, iir) + rsp;
+    int32_t ld = MUL(lin + MUL(drd, wall) - ldp, iir) + ldp;
+    int32_t rd = MUL(rin + MUL(dld, wall) - rdp, iir) + rdp;
+    RB(mLS) = (int16_t)sat16(ls);
+    RB(mRS) = (int16_t)sat16(rs);
+    RB(mLD) = (int16_t)sat16(ld);
+    RB(mRD) = (int16_t)sat16(rd);
+    lo = sat16(lo - MUL(ap1, tl1)); RB(mLA1) = (int16_t)lo; lo = MUL(lo, ap1) + tl1;
+    ro = sat16(ro - MUL(ap1, tr1)); RB(mRA1) = (int16_t)ro; ro = MUL(ro, ap1) + tr1;
+    lo = sat16(lo - MUL(ap2, tl2)); RB(mLA2) = (int16_t)lo; lo = MUL(lo, ap2) + tl2;
+    ro = sat16(ro - MUL(ap2, tr2)); RB(mRA2) = (int16_t)ro; ro = MUL(ro, ap2) + tr2;
     *ol = sat16(lo);
     *orr = sat16(ro);
-    r->pos = (r->pos + 1u) & (REV_SIZE - 1u);
+    r->pos = (pos + 1u) & (REV_SIZE - 1u);
     st_rev_steps++;
 }
 #undef RB

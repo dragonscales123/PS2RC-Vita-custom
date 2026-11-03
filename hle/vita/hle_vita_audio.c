@@ -24,7 +24,10 @@
 #include "audio_stretch.h"
 
 int hle_vita_snd_opt = 0, hle_vita_snd_core = 1, hle_vita_snd_lat_ms = 100, hle_vita_snd_vol = 32768;
-int hle_vita_snd_prio = 0x41;                                  /* --sndprio: the mixer's (0x40 = highest user) */
+/* the mixer's priority: --sndprio (default below the game's threads: it takes core 1's idle time, VIF1 first) and
+   --sndboost, taken while the output's fill is under half the target (0 = never; 0x40 is the highest a user thread
+   may take). The golden 5 runs: above VIF1 always -1.8 points; below it always: 10 s dropped, 74 underruns. */
+int hle_vita_snd_prio = 0x10000110, hle_vita_snd_boost = 0x41;
 
 #define RATE 48000u
 #define RING_FRAMES 32768u                                     /* 683 ms at 48 kHz (128 KB) */
@@ -38,6 +41,8 @@ static struct {
     SceUID th_mix, th_out, sema;
     volatile int stop;
     uint64_t pushed, lost, mix_us, mix_calls, mix_frames, out_blocks, out_wait_us, out_busy_us, t_start;
+    uint64_t boosts, boost_hops;
+    int boosted;
 } A = {.port = -1, .th_mix = -1, .th_out = -1, .sema = -1};
 
 /* the mixer thread's output */
@@ -84,6 +89,18 @@ static int out_main(SceSize args, void *argp)
         carry = f % 1000000u;
         int16_t *o = A.out[cur];
         as_hop(&A.st, o, elapsed);                             /* (silence while prebuffering: the port keeps time) */
+        if (hle_vita_snd_boost) {                              /* the mixer's priority follows the fill */
+            uint32_t fill = as_fill(&A.st);
+            if (!A.boosted && fill < A.st.target / 2u) {
+                sceKernelChangeThreadPriority(A.th_mix, hle_vita_snd_boost);
+                A.boosted = 1;
+                A.boosts++;
+            } else if (A.boosted && fill >= A.st.target) {
+                sceKernelChangeThreadPriority(A.th_mix, hle_vita_snd_prio);
+                A.boosted = 0;
+            }
+            A.boost_hops += A.boosted;
+        }
         uint64_t t1 = sceKernelGetProcessTimeWide();
         A.out_busy_us += t1 - t;
         sceAudioOutOutput(A.port, o);                          /* blocks until the previous block has played */
@@ -106,6 +123,7 @@ int hle_vita_snd_arg(int argc, char **argv, int *i)
     else if (!strcmp(a, "--sndlat")) hle_vita_snd_lat_ms = atoi(argv[++*i]);
     else if (!strcmp(a, "--sndvol")) hle_vita_snd_vol = atoi(argv[++*i]);
     else if (!strcmp(a, "--sndprio")) hle_vita_snd_prio = (int)strtol(argv[++*i], NULL, 0);
+    else if (!strcmp(a, "--sndboost")) hle_vita_snd_boost = (int)strtol(argv[++*i], NULL, 0);
     else return 0;
     return 1;
 }
@@ -205,8 +223,9 @@ void hle_vita_audio_stop(void)
     idle_log();
     if (A.th_out < 0) return;
     uint64_t cpu_mix = run_us(A.th_mix), cpu_out = run_us(A.th_out);
-    LOG("VITA snd: thread CPU time (run clocks): mixer %.1f s, output %.1f s; mixer priority %#x\n", cpu_mix / 1e6,
-        cpu_out / 1e6, hle_vita_snd_prio);
+    LOG("VITA snd: thread CPU time (run clocks): mixer %.1f s, output %.1f s; mixer priority %#x, boost %#x: %llu "
+        "boosts, %llu of %llu hops boosted\n", cpu_mix / 1e6, cpu_out / 1e6, hle_vita_snd_prio, hle_vita_snd_boost,
+        (unsigned long long)A.boosts, (unsigned long long)A.boost_hops, (unsigned long long)A.out_blocks);
     A.stop = 1;
     snd_kick();
     SceUInt to = 500000;
