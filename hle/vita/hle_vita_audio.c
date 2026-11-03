@@ -7,7 +7,7 @@
  *
  * The mix is made at 48 kHz (the SPU2's rate) and played at 48 kHz (the MAIN port's only rate): no resampling. Both
  * threads sit on one core (--sndcore, default 1: the VIF1 thread's, which has room since the native renderers), at a
- * priority above the game's threads; the output thread sleeps in sceAudioOutOutput, the mixer in a semaphore wait.
+ * priority above the game's threads (0x40 output, 0x41 mixer: 0x40 is the highest a user thread may take); the output thread sleeps in sceAudioOutOutput, the mixer in a semaphore wait.
  * The movie player (pack ff12_fmv.c) has its own BGM port: both can play at once.
  * args.txt: --snd 0|1|2 (0 off: the voice model runs state-only, nothing is heard; 1 on, time-stretch while the game
  * runs slower than real time; 2 on, no stretch: what is produced plays at 1x, gaps otherwise), --sndcore 0|1|2,
@@ -127,11 +127,15 @@ void hle_vita_audio_init(void)
     static const int masks[3] = {SCE_KERNEL_CPU_MASK_USER_0, SCE_KERNEL_CPU_MASK_USER_1, SCE_KERNEL_CPU_MASK_USER_2};
     int mask = masks[(unsigned)hle_vita_snd_core % 3u];
     A.sema = sceKernelCreateSema("ps2rc_snd", 0, 0, 1, NULL);
-    A.th_mix = sceKernelCreateThread("ps2rc_sndmix", mix_main, 0x40, 0x8000, 0, mask, NULL);
-    A.th_out = sceKernelCreateThread("ps2rc_sndout", out_main, 0x3F, 0x4000, 0, mask, NULL);
+    A.th_mix = sceKernelCreateThread("ps2rc_sndmix", mix_main, 0x41, 0x8000, 0, mask, NULL);
+    A.th_out = sceKernelCreateThread("ps2rc_sndout", out_main, 0x40, 0x4000, 0, mask, NULL);
     if (A.sema < 0 || A.th_mix < 0 || A.th_out < 0) {
         LOG("VITA snd: threads not created (sema %08x, mixer %08x, output %08x): off\n", (unsigned)A.sema,
             (unsigned)A.th_mix, (unsigned)A.th_out);
+        if (A.th_mix >= 0) sceKernelDeleteThread(A.th_mix);
+        if (A.th_out >= 0) sceKernelDeleteThread(A.th_out);
+        if (A.sema >= 0) sceKernelDeleteSema(A.sema);
+        A.th_mix = A.th_out = A.sema = -1;
         sceAudioOutReleasePort(A.port);
         A.port = -1;
         return;
