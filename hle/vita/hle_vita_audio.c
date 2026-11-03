@@ -138,6 +138,11 @@ int hle_vita_snd_arg(int argc, char **argv, int *i)
     else if (!strcmp(a, "--sndlat")) hle_vita_snd_lat_ms = atoi(argv[++*i]);
     else if (!strcmp(a, "--sndvol")) hle_vita_snd_vol = atoi(argv[++*i]);
     else if (!strcmp(a, "--sndprio")) hle_vita_snd_prio = (int)strtol(argv[++*i], NULL, 0);
+    else if (!strcmp(a, "--ioptick")) {                       /* core hle_iop_rt.c x_ioptick: 0 = the old batched IOP timers
+                                                                  (goldens recorded before 2026-11-03 replay in step) */
+        extern int hle_x_set(const char *, int);
+        hle_x_set("ioptick", atoi(argv[++*i]));
+    }
     else if (!strcmp(a, "--sndback")) hle_vita_snd_back = (uint32_t)atoi(argv[++*i]);
     else if (!strcmp(a, "--sndboost")) hle_vita_snd_boost = (int)strtol(argv[++*i], NULL, 0);
     else return 0;
