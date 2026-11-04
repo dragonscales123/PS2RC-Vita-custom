@@ -47,16 +47,17 @@ HEAP_WRAP = -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=memalign,--wra
 
 # vita-elf-create appends its SCE data to the text segment, and the linker script starts the data segment at the next
 # 64 KB boundary: when the text ends less than 8 KB before it, the link is redone with an 8 KB pad at the end of the
-# text, which moves the data segment one boundary further
+# text, which moves the data segment one boundary further (the pad's symbol is kept with -u: --gc-sections in
+# PACK_LDFLAGS dropped the unreferenced pad, the relink changed nothing and vita-elf-create failed - fmvfreeze 1103)
 ps2rc.elf: $(OBJS)
 	$(CC) $(ARCH) -Wl,-q $(HEAP_WRAP) -o $@ $(OBJS) $(PACK_LDFLAGS) $(LIBS)
 	@set -- $$(arm-vita-eabi-readelf -lW $@ | awk '$$1 == "LOAD" { print $$3, $$5 }' | head -n 2); \
 	gap=$$(( $$3 - ($$1 + $$2) )); \
 	if [ "$$gap" -lt 8192 ]; then \
 	  echo "text ends $$gap bytes before the data segment: relinking with a pad"; \
-	  printf '\t.section .text.zz_vita_pad,"ax"\n\t.space 8192\n' > obj/vita_pad.S; \
+	  printf '\t.section .text.zz_vita_pad,"ax"\n\t.globl ps2rc_vita_pad\nps2rc_vita_pad:\n\t.space 8192\n' > obj/vita_pad.S; \
 	  $(CC) $(ARCH) -c obj/vita_pad.S -o obj/vita_pad.o; \
-	  $(CC) $(ARCH) -Wl,-q $(HEAP_WRAP) -o $@ $(OBJS) obj/vita_pad.o $(PACK_LDFLAGS) $(LIBS); \
+	  $(CC) $(ARCH) -Wl,-q $(HEAP_WRAP) -Wl,-u,ps2rc_vita_pad -o $@ $(OBJS) obj/vita_pad.o $(PACK_LDFLAGS) $(LIBS); \
 	fi
 
 eboot.bin: ps2rc.elf
