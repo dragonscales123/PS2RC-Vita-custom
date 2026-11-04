@@ -396,6 +396,7 @@ void hle_vita_netlog_start(const char *build_id)
     fq_mtx = sceKernelCreateMutex("ps2rc_netlog_q", 0, 0, NULL);
     SceUID th = sceKernelCreateThread("ps2rc_netlog", netlog_thread, NETLOG_PRIO, NETLOG_STACK, 0,
                                       SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2, NULL);
+    { void hle_vita_thr_note(const char *, SceUID); hle_vita_thr_note("netlog", th); }
     if (fq_mtx < 0 || th < 0) {
         LOG("netlog: thread / mutex not created (%08x %08x); off\n", (unsigned)th, (unsigned)fq_mtx);
         return;

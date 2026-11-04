@@ -723,6 +723,7 @@ HLE_SCE(sceMcRead)                                                 /* sceMcRead(
     if (want) {
         char hp[400];
         host_path(h->node, h->staged ? MC_TMP_SUFFIX : NULL, hp, sizeof hp);
+        hle_ram_writing(gptr(buf, want), want);
         int64_t got = hle_plat_mc_read(hp, h->pos, gptr(buf, want), want);
         if (got < 0) { LOG("memcard: read error on %s\n", ps2_path(h->node)); r = MC_DENIED; h->used = 0; }
         else { r = (int)got; h->pos += (uint32_t)got; h->bytes += (uint64_t)got; hle_ram_wrote(gptr(buf, want), (uint32_t)got); }

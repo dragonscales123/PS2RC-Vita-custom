@@ -138,6 +138,9 @@ static int out_main(SceSize args, void *argp)
 
 static void idle_mark(void);
 
+/* --sndoutmask M: the output thread's cores (priority 0x40, above every emulator thread) apart from the mixer's; 0 = the
+   mixer's mask (as before) */
+static int snd_out_mask;
 int hle_vita_snd_arg(int argc, char **argv, int *i)
 {
     const char *a = argv[*i];
@@ -156,6 +159,7 @@ int hle_vita_snd_arg(int argc, char **argv, int *i)
     else if (!strcmp(a, "--sndmask")) hle_vita_snd_mask = (int)strtol(argv[++*i], NULL, 0);
     else if (!strcmp(a, "--sndback")) hle_vita_snd_back = (uint32_t)atoi(argv[++*i]);
     else if (!strcmp(a, "--sndboost")) hle_vita_snd_boost = (int)strtol(argv[++*i], NULL, 0);
+    else if (!strcmp(a, "--sndoutmask")) snd_out_mask = (int)strtol(argv[++*i], NULL, 0);
     else return 0;
     return 1;
 }
@@ -195,7 +199,9 @@ void hle_vita_audio_init(void)
         hle_vita_snd_core = 1;
         A.th_mix = sceKernelCreateThread("ps2rc_sndmix", mix_main, hle_vita_snd_prio, 0x8000, 0, mask, NULL);
     }
-    A.th_out = sceKernelCreateThread("ps2rc_sndout", out_main, 0x40, 0x4000, 0, mask, NULL);
+    A.th_out = sceKernelCreateThread("ps2rc_sndout", out_main, 0x40, 0x4000, 0, snd_out_mask ? snd_out_mask : mask, NULL);
+    if (snd_out_mask) LOG("VITA snd: --sndoutmask %#x: the output thread's cores\n", (unsigned)snd_out_mask);
+    { void hle_vita_thr_note(const char *, SceUID); hle_vita_thr_note("sndmix", A.th_mix); hle_vita_thr_note("sndout", A.th_out); }
     if (A.sema < 0 || A.th_mix < 0 || A.th_out < 0) {
         LOG("VITA snd: threads not created (sema %08x, mixer %08x, output %08x): off\n", (unsigned)A.sema,
             (unsigned)A.th_mix, (unsigned)A.th_out);

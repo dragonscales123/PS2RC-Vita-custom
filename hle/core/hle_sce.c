@@ -388,6 +388,7 @@ HLE_SCE(sceRead)                                                 /* sceRead(fd, 
     uint32_t buf = ARG(1), n = ARG(2);
     if (!fd_ok(fd)) { RET(-9); return; }
     hle_safe_point(c, 1000 + n / 8);
+    hle_ram_writing(gptr(buf, n), n);
     int64_t r = hle_disc_read_fd(fds[fd].disc, fds[fd].pos, gptr(buf, n), n);
     if (r > 0) { fds[fd].pos += (uint64_t)r; hle_ram_wrote(gptr(buf, n), (uint32_t)r); }
     VLOG("sceRead(%d \"%s\", %08x, %u) = %lld\n", fd, fds[fd].name, buf, n, (long long)r);
@@ -448,6 +449,7 @@ HLE_SCE(sceCdRead)
         RET(0);
         return;
     }
+    hle_ram_writing(gptr(buf, n * 2048u), n * 2048u);
     if (hle_disc_read_lsn(lsn, n, gptr(buf, n * 2048u)) != 0) {
         LOG("sceCdRead(lsn %u, %u sectors) outside the disc map\n", lsn, n);
         RET(0);
@@ -618,6 +620,7 @@ static void memset_(R5900Ctx *c);
 HLE_SCE(memcpy)                                              /* memcpy(dst, src, n) -> dst */
 {
     uint32_t d = ARG(0), n = ARG(2);             /* (before the call: the guest's own memcpy may move a0-a2) */
+    if (hle_ram_writing_hook && n) { uint8_t *hd = plain_ram(d, n); if (hd) hle_ram_writing(hd, n); }
     memcpy_(c);
     if (hle_ram_written_hook && n) {           /* (a pack's write watch: told after the write, whichever way it went) */
         uint8_t *hd = plain_ram(d, n);
@@ -627,6 +630,7 @@ HLE_SCE(memcpy)                                              /* memcpy(dst, src,
 HLE_SCE(memset)                                              /* memset(dst, c, n) -> dst */
 {
     uint32_t d = ARG(0), n = ARG(2);             /* (before the call: the guest's own memset may move a0-a2) */
+    if (hle_ram_writing_hook && n) { uint8_t *hd = plain_ram(d, n); if (hd) hle_ram_writing(hd, n); }
     memset_(c);
     if (hle_ram_written_hook && n) {           /* (a pack's write watch: told after the write, whichever way it went) */
         uint8_t *hd = plain_ram(d, n);

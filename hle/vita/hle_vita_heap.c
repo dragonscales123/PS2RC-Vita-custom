@@ -9,6 +9,7 @@
 #include <psp2/kernel/sysmem.h>
 #include "hle.h"
 #include "hle_vita_heap.h"
+#include "hle_fast.h"
 #include "hle_vita_gxm.h"
 
 void *__real_malloc(size_t n);
@@ -267,8 +268,14 @@ void hle_heap_dropper_add(const char *name, hle_heap_dropper fn)
 }
 void hle_heap_check(void)
 {
-    static unsigned tick;
-    if (++tick & 7) return;                        /* (every 8th vblank: mallinfo walks the bins) */
+    static unsigned tick, mask;
+    if (!mask) {                                   /* (x_heapchk N, a power of 2: every Nth vblank; default 8) */
+        int p = hle_x_opt("heapchk", 8);
+        mask = p >= 1 && p <= 4096 && !(p & (p - 1)) ? (unsigned)p - 1u : 7u;
+        if (mask != 7u) LOG("VITA heap: low-heap guard every %u vblanks (x_heapchk)\n", mask + 1u);
+        mask |= 0x80000000u;                       /* (set) */
+    }
+    if (++tick & mask & 0x7FFFFFFFu) return;       /* (every 8th vblank: mallinfo walks the bins) */
     size_t fr = hle_heap_free_bytes();
     if (hle_heap_low && fr >= (size_t)hle_heap_high_kb << 10) {
         hle_heap_low = 0;

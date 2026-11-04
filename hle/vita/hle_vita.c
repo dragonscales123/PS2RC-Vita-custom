@@ -39,6 +39,7 @@
 #include "hle_vita_pad.h"
 #include "hle_vita_netlog.h"
 #include "hle_vita_heap.h"                       /* --heapacct, the low-heap guard */
+#include "hle_fast.h"                            /* x_statthread */
 
 #ifndef HLE_BUILD_ID
 #define HLE_BUILD_ID "DEV"                                    /* mk/build.sh vita sets it */
@@ -294,6 +295,17 @@ static void present(int game)
 #define ALERT_MAX 14
 /* once per real second (from the vblank hook): the status block, and every 10 s a timeline line in the log */
 static int milestone_line __attribute__((unused)) = 9;
+/* the threads this process made, for a pack's per-window CPU accounting (FF12 --eeprof's cpu line) */
+SceUID hle_vita_thr_id[16];
+const char *hle_vita_thr_name[16];
+int hle_vita_thr_n;
+void hle_vita_thr_note(const char *name, SceUID th)
+{
+    if (th >= 0 && hle_vita_thr_n < 16) { hle_vita_thr_id[hle_vita_thr_n] = th; hle_vita_thr_name[hle_vita_thr_n] = name; hle_vita_thr_n++; }
+}
+static volatile int log_bon;                                  /* (the log buffered: set by --statthread) */
+static uint64_t su_t[6], su_n;                             /* (the once-a-second update's parts, us: text + heap, the
+                                                              10 s log, netlog poll, text publish, log flush, the rest) */
 static void status_update(int final)
 {
     static uint64_t last_us, win_us, win_vt, win_fr;
@@ -301,6 +313,7 @@ static void status_update(int final)
     uint64_t us = now_us();
     if (!final && us - last_us < 1000000u) return;
     last_us = us;
+    uint64_t q0 = sceKernelGetProcessTimeWide(), q1 = q0;
     double real = us / 1e6, game = (double)hle_vtime / EE_HZ;
     double wr = (us - win_us) / 1e6, wg = (double)(hle_vtime - win_vt) / EE_HZ;
     uint64_t wf = hle_frame - win_fr;
@@ -347,6 +360,7 @@ static void status_update(int final)
         for (int k = n; k < shown; k++) fb_text(ALERT_LINE + k, WHITE, "");
         shown = n;
     }
+    q1 = sceKernelGetProcessTimeWide();
     if (real >= next_log || final) {
         extern unsigned hle_vita_pad_reads;                   /* where the game is: a hang shows as one loop, no reads */
         static unsigned reads0;
@@ -361,25 +375,101 @@ static void status_update(int final)
         if (paced && (final || nlog % 6 == 0)) LOG("VITA: --paced, lag forgiven %.1f s (--pacelag %d ms)\n",
                                                    pace_forgiven_us / 1e6, pace_lag_ms);
     }
+    uint64_t q2 = sceKernelGetProcessTimeWide();
     hle_vita_netlog_poll();                                   /* --netlog: the sender's news */
+    uint64_t q3 = sceKernelGetProcessTimeWide();
     text_publish();
+    uint64_t q4 = sceKernelGetProcessTimeWide();
     hle_plat_log_flush();                                     /* a crash loses at most a second of log */
+    uint64_t q5 = sceKernelGetProcessTimeWide();
     { extern void hle_vita_input_flush(void); hle_vita_input_flush(); }   /* --record-input likewise */
     sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);   /* no dimming or auto-sleep during a run */
+    uint64_t q6 = sceKernelGetProcessTimeWide();
+    su_t[0] += q1 - q0; su_t[1] += q2 - q1; su_t[2] += q3 - q2; su_t[3] += q4 - q3; su_t[4] += q5 - q4; su_t[5] += q6 - q5;
+    if (++su_n % 30 == 0 || final) {
+        LOG("VITA status (%llu updates): text + heap %.0f us, 10 s log %.0f, netlog poll %.0f, text publish %.0f, log flush %.0f, "
+            "rest %.0f us an update\n", (unsigned long long)su_n, su_t[0] / 30.0, su_t[1] / 30.0, su_t[2] / 30.0, su_t[3] / 30.0,
+            su_t[4] / 30.0, su_t[5] / 30.0);
+        memset(su_t, 0, sizeof su_t);
+    }
+}
+/* x_statthread 1 (--statthread 1): the once-a-second status update (text, heap figures, log flush) on a thread of its own
+   (cores 1-2, below every emulator thread) instead of the emulator thread's vblank: display / log only, no guest state */
+static volatile int st_lock_, st_stop;
+static SceUID st_th = -1;
+static void st_lock(void) { while (__atomic_test_and_set(&st_lock_, __ATOMIC_ACQUIRE)) sceKernelDelayThread(100); }
+static void st_unlock(void) { __atomic_clear(&st_lock_, __ATOMIC_RELEASE); }
+static int st_main(SceSize args, void *argp)
+{
+    (void)args; (void)argp;
+    while (!st_stop) {
+        sceKernelDelayThread(100000);
+        if (st_stop) break;
+        st_lock();
+        status_update(0);
+        st_unlock();
+    }
+    return 0;
+}
+static int st_thread(void)                                /* 1: the thread does the updates */
+{
+    static int mode = -1;
+    if (mode < 0) {
+        mode = hle_x_opt("statthread", 0) > 0;
+        if (mode) {
+            st_th = sceKernelCreateThread("ps2rc_status", st_main, 0x10000120, 0x10000, 0,
+                                          SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2, NULL);
+            hle_vita_thr_note("status", st_th);
+            if (st_th < 0 || sceKernelStartThread(st_th, 0, NULL) < 0) { LOG("VITA: --statthread: no thread (%08x)\n", (unsigned)st_th); mode = 0; }
+            else { LOG("VITA: --statthread 1: the status update on its own thread (cores 1-2, priority 0x10000120), the log buffered\n"); log_bon = 1; }
+        }
+    }
+    return mode;
 }
 
 /* ------------------------------------------------------------------ logging */
 static volatile int log_busy;
 static void log_lock(void) { while (__atomic_test_and_set(&log_busy, __ATOMIC_ACQUIRE)) __asm__ volatile("yield"); }
 static void log_unlock(void) { __atomic_clear(&log_busy, __ATOMIC_RELEASE); }
+/* x_statthread: the writers fill one of two memory buffers (a copy under the log lock); the flush swaps them under that
+   lock and writes the full one out under a file lock of its own, so the once-a-second write never holds a writer up.
+   Lock order: the file lock, then the log lock (a writer whose buffer is full lets go of the log lock and flushes) */
+#define LOGBUF (128u << 10)
+static char log_b[2][LOGBUF];
+static size_t log_bn;
+static int log_bk;
+static volatile int file_busy;
+static void file_lock(void) { while (__atomic_test_and_set(&file_busy, __ATOMIC_ACQUIRE)) sceKernelDelayThread(100); }
+static void file_unlock(void) { __atomic_clear(&file_busy, __ATOMIC_RELEASE); }
+void hle_plat_log_flush(void);
 void hle_plat_log_write(const char *s, size_t n)
 {
-    log_lock();
-    if (logf_) fwrite(s, 1, n, logf_);
+    if (n > LOGBUF) n = LOGBUF;
+    for (;;) {
+        log_lock();
+        if (!log_bon || log_bn + n <= LOGBUF) break;
+        log_unlock();
+        hle_plat_log_flush();                                 /* (the buffer full: written out here) */
+    }
+    if (log_bon) { memcpy(log_b[log_bk] + log_bn, s, n); log_bn += n; }
+    else if (logf_) fwrite(s, 1, n, logf_);
     if (hle_vita_netlog_on) hle_vita_netlog_put(s, n);       /* --netlog: a copy for the PC */
     log_unlock();
 }
-void hle_plat_log_flush(void) { log_lock(); if (logf_) fflush(logf_); log_unlock(); }
+void hle_plat_log_flush(void)
+{
+    if (!log_bon) { log_lock(); if (logf_) fflush(logf_); log_unlock(); return; }
+    file_lock();
+    log_lock();
+    int k = log_bk;
+    size_t m = log_bn;
+    log_bk ^= 1;
+    log_bn = 0;
+    log_unlock();
+    if (logf_ && m) fwrite(log_b[k], 1, m, logf_);
+    if (logf_) fflush(logf_);
+    file_unlock();
+}
 
 /* newlib's assert (it aborts, and the crash screen hides everything): no printf here, the heap may be gone */
 void __assert_func(const char *file, int line, const char *func, const char *expr)
@@ -388,6 +478,8 @@ void __assert_func(const char *file, int line, const char *func, const char *exp
     *q = 0;
     do { *--q = (char)('0' + line % 10); line /= 10; } while (line && q > num);
     const char *parts[] = { "ASSERT FAILED: ", expr, " IN ", func ? func : "?", " (", file, ":", q, ")\n" };
+    hle_plat_log_flush();                                     /* (--statthread: the buffered lines first) */
+    log_bon = 0;
     if (logf_) {
         for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) fputs(parts[i], logf_);
         fflush(logf_);
@@ -576,13 +668,27 @@ static void guard_check(const char *when);
 void hle_plat_frame(void)
 {
     static unsigned n;
+    static uint64_t tp[4], tmax[4];                           /* (the parts' us: overlay, status, heap guard, present) */
+    uint64_t t0 = sceKernelGetProcessTimeWide(), t1, t2, t3, t4;
     extern void hle_vita_overlay_poll(void);
     hle_vita_overlay_poll();
-    status_update(0);
+    t1 = sceKernelGetProcessTimeWide();
+    if (!st_thread()) status_update(0);
+    t2 = sceKernelGetProcessTimeWide();
     hle_heap_check();                                         /* the low-heap guard (the pack's droppers) */
+    t3 = sceKernelGetProcessTimeWide();
     if (n % 3000 == 2999) guard_check("periodic");
     if (++n & 1) {                                            /* the game picture every second vblank */
         if (!(hle_pack_present_async && hle_pack_present_async(present_game))) present(1);
+    }
+    t4 = sceKernelGetProcessTimeWide();
+    uint64_t d[4] = {t1 - t0, t2 - t1, t3 - t2, t4 - t3};
+    for (int k = 0; k < 4; k++) { tp[k] += d[k]; if (d[k] > tmax[k]) tmax[k] = d[k]; }
+    if (n % 1800 == 0) {
+        LOG("VITA plat frame (1800 vblanks): overlay %.1f us, status %.1f us, heap guard %.1f us, present %.1f us a vblank; "
+            "max %llu / %llu / %llu / %llu us\n", tp[0] / 1800.0, tp[1] / 1800.0, tp[2] / 1800.0, tp[3] / 1800.0,
+            (unsigned long long)tmax[0], (unsigned long long)tmax[1], (unsigned long long)tmax[2], (unsigned long long)tmax[3]);
+        memset(tp, 0, sizeof tp); memset(tmax, 0, sizeof tmax);
     }
 }
 
@@ -620,6 +726,8 @@ void hle_plat_exit(int code)
 {
     if (hle_pack_gfx_quiesce) hle_pack_gfx_quiesce();       /* the pack's graphics thread done (the GPU is ours) */
     hle_vita_audio_stop();                                    /* --snd: the mixer / output threads, the port */
+    st_stop = 1;
+    if (st_th >= 0) st_lock();                                /* (--statthread: its update done) */
     status_update(1);
     hle_heap_acct_final();                                    /* --heapacct: every caller's high-water mark */
     hole_check();
@@ -777,6 +885,7 @@ int main(void)
     SceUID th = -1;
     for (unsigned mb = APP_STACK_BYTES >> 20; th < 0 && mb >= 8; mb -= 4)
         th = sceKernelCreateThread("ps2rc", app_thread, 0x10000100, mb << 20, 0, SCE_KERNEL_CPU_MASK_USER_0, NULL);
+        { void hle_vita_thr_note(const char *, SceUID); hle_vita_thr_note("emu", th); }
     if (th < 0) return app_main();                            /* no big stack: the old way (crashes on syscalls) */
     sceKernelStartThread(th, 0, NULL);
     sceKernelWaitThreadEnd(th, NULL, NULL);

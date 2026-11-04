@@ -133,13 +133,13 @@ static void x_spr_copy(uint32_t sadr, uint32_t madr, uint32_t qwc, int to_spr)
         uint8_t *spr = hle_spr + s;
         if (n > 1 && (ram + 16u * n <= spr || spr + 16u * n <= ram)) {
             if (to_spr) memcpy(spr, ram, 16u * n);
-            else { memcpy(ram, spr, 16u * n); hle_ram_wrote(ram, 16u * n); }
+            else { hle_ram_writing(ram, 16u * n); memcpy(ram, spr, 16u * n); hle_ram_wrote(ram, 16u * n); }
         } else {
             n = 1;
             uint8_t *q = dma_qw(madr);
             if (q) {
                 if (to_spr) memcpy(spr, q, 16);
-                else { memcpy(q, spr, 16); hle_ram_wrote(q, 16); }
+                else { hle_ram_writing(q, 16); memcpy(q, spr, 16); hle_ram_wrote(q, 16); }
             }
         }
         sadr += 16u * n;
@@ -175,7 +175,7 @@ static void spr_copy_from(uint32_t sadr, uint32_t madr, uint32_t qwc)      /* SP
     }
     for (uint32_t i = 0; i < qwc; i++) {
         uint8_t *dst = dma_qw(mf ? ring(madr + 16 * i) : madr + 16 * i);
-        if (dst) { memcpy(dst, hle_spr + ((sadr + 16 * i) & 0x3FF0u), 16); hle_ram_wrote(dst, 16); }
+        if (dst) { hle_ram_writing(dst, 16); memcpy(dst, hle_spr + ((sadr + 16 * i) & 0x3FF0u), 16); hle_ram_wrote(dst, 16); }
     }
 }
 

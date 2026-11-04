@@ -483,6 +483,7 @@ static void process_due_events(void)
     while (hle_vtime >= next_vblank_start || hle_vtime >= next_vblank_end) {
         if (next_vblank_start <= next_vblank_end) {
             hle_frame++;
+            if (hle_pack_vblank) hle_pack_vblank();
             hle_gs_csr |= 0x8;                              /* CSR.VSINT */
             hle_gs_csr ^= 0x2000;                           /* CSR.FIELD toggles every field */
             hle_intc_raise(2);

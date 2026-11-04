@@ -91,6 +91,16 @@ static inline void hle_ram_wrote(const void *p, uint32_t n)
         if (o < hle_ram_end) hle_ram_written_hook((uint32_t)o, n);
     }
 }
+/* the same paths before they write (a pack that hands guest RAM on by reference waits there until the reader is done
+   with the range, e.g. FF12 --dmaimg); NULL (the default): nobody listens */
+extern void (*hle_ram_writing_hook)(uint32_t pa, uint32_t n);
+static inline void hle_ram_writing(const void *p, uint32_t n)
+{
+    if (hle_ram_writing_hook && n) {
+        uintptr_t o = (uintptr_t)p - (uintptr_t)hle_ram;
+        if (o < hle_ram_end) hle_ram_writing_hook((uint32_t)o, n);
+    }
+}
 static inline void sw_(uint32_t a, uint32_t v) { memcpy(hle_ram + (a & (HLE_RAM_SIZE - 1)), &v, 4); }
 static inline void sh_(uint32_t a, uint16_t v) { memcpy(hle_ram + (a & (HLE_RAM_SIZE - 1)), &v, 2); }
 static inline void sb_(uint32_t a, uint8_t v) { hle_ram[a & (HLE_RAM_SIZE - 1)] = v; }
@@ -311,6 +321,8 @@ extern int hle_pack_gfx_ref;             /* during a data call of hle_pack_gfx: 
                                             (guest memory in place), 0 = inline in the packet (CNT / NEXT / CALL / RET /
                                             END, the MFIFO ring) or a normal-mode transfer */
 void hle_pack_frame_tick(void) __attribute__((weak));      /* a main-loop iteration starts */
+void hle_pack_vblank(void) __attribute__((weak));          /* a VBlank starts (hle_frame just counted, before its handlers;
+                                                              the game thread, at a time charge) */
 void hle_pack_timing_report(void) __attribute__((weak));  /* end of run: after the main-loop timing lines */
 /* real-time pacing of the main loop (the pack's frame cap / game-time modes): the core counts time charges while
    hle_rtpace_mode == 2 and calls hle_pack_rt_sync every hle_rtpace_per of them; hle_pack_pace runs at idle points
