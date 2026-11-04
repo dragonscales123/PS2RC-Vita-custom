@@ -133,7 +133,8 @@ typedef struct {
     int lsa_set, on, phase;
     int32_t env;
     uint32_t env_cnt, frac;
-    int16_t buf[28];
+    int16_t w[29];                                 /* w[1..28] the decoded block, w[0] the previous block's last sample
+                                                      (w[bpos] = cur, w[bpos - 1] = prev while bpos >= 1) */
     int bpos;
     int32_t s1, s2;
     int16_t cur, prev;
@@ -144,7 +145,7 @@ static uint8_t *ram;
 static uint32_t ram_mask;
 static uint32_t creg[2][SND_CR_N];
 static int32_t mvol_lvl[2][2];
-static uint64_t st_frames, st_voice_ticks, st_clip, st_blocks, st_silent;
+static uint64_t st_frames, st_voice_ticks, st_clip, st_blocks, st_silent, st_span, st_nomask, st_tiny, st_spans;
 static int32_t st_peak;
 
 static const int32_t f0[5] = {0, 60, 115, 98, 122}, f1[5] = {0, 0, -52, -55, -60};
@@ -159,6 +160,7 @@ static void fetch(MVoice *x)
     if (filt > 4) filt = 4;
     if ((flags & 4) && !x->lsa_set) x->lsa = a;
     int32_t s1 = x->s1, s2 = x->s2, k0 = f0[filt], k1 = f1[filt];
+    x->w[0] = x->w[28];
     for (int i = 0; i < 28; i++) {
         int nib = (b[2 + i / 2] >> ((i & 1) * 4)) & 15;
         int32_t s = (int32_t)((int16_t)(nib << 12)) >> shift;
@@ -167,7 +169,7 @@ static void fetch(MVoice *x)
         if (s < -32768) s = -32768;
         s2 = s1;
         s1 = s;
-        x->buf[i] = (int16_t)s;
+        x->w[i + 1] = (int16_t)s;
     }
     x->s1 = s1;
     x->s2 = s2;
@@ -289,6 +291,7 @@ static void key_on(unsigned core, uint32_t mask)
             x->bpos = 28;
             x->s1 = x->s2 = 0;
             x->cur = x->prev = 0;
+            x->w[27] = x->w[28] = 0;
         }
 }
 
@@ -310,6 +313,7 @@ static void voice_render(MVoice *x, unsigned k, int32_t *restrict dry, int32_t *
                          int wr)
 {
     const uint32_t pitch = x->pitch > 0x3FFF ? 0x3FFF : x->pitch;
+    const uint32_t inv = pitch ? 0xFFFFFFFFu / pitch : 0;   /* (once per block of up to 256 samples) */
     const int sw0 = x->volreg[0] & 0x8000, sw1 = x->volreg[1] & 0x8000;
     const uint16_t adsr1 = x->adsr1, adsr2 = x->adsr2;
     const int32_t sus = (int32_t)(((adsr1 & 15) + 1) * 0x800);
@@ -321,7 +325,6 @@ static void voice_render(MVoice *x, unsigned k, int32_t *restrict dry, int32_t *
     uint32_t cycles = 0;
     unsigned s;
     int on = 1, ended = 0;
-    const int16_t *buf = x->buf;
     for (s = 0; s < k; s++) {
         /* a span of plain samples first: up to (not incl.) the next block fetch and the next envelope step, with no
            sweep - the level and the volumes are constant there, the position moves inside the decoded block */
@@ -342,32 +345,48 @@ static void voice_render(MVoice *x, unsigned k, int32_t *restrict dry, int32_t *
             uint32_t kf = 0xFFFFFFFFu;
             if (pitch) {
                 uint32_t j = bpos >= 28 ? 1u : 29u - (uint32_t)bpos, need = j * 0x1000u - frac;
-                kf = (need + pitch - 1u) / pitch;
+                uint32_t nm = need + pitch - 1u;      /* kf = nm / pitch: a multiply (the A9 has no divide) */
+                kf = (uint32_t)(((uint64_t)nm * inv) >> 32);
+                while ((kf + 1u) * pitch <= nm) kf++;
             }
             uint32_t span = (ke < kf ? ke : kf) - 1u;
             if (span > k - s) span = k - s;
             if (span) {
+                st_span += span; st_spans++;
+                if (!(dl | dr | wl | wr)) st_nomask += span;
+                else if (env * (int64_t)(v0 < 0 ? -v0 : v0) < 32768 && env * (int64_t)(v1 < 0 ? -v1 : v1) < 32768) st_tiny += span;
                 if (rate >= 0) env_cnt += span;
+                /* the span, branch-free: w[] = the samples the position can reach (w[b] = cur, w[b - 1] = prev at
+                   the start; the rest the block's next ones), index and fraction from one running position */
+                const int16_t *w = x->w;
+                uint32_t pos = frac, b0 = (uint32_t)bpos;
                 unsigned e = s + span;
-                if (!env) {
-                    st_silent += span;
-                    for (; s < e; s++) {
-                        frac += pitch;
-                        while (frac >= 0x1000) { frac -= 0x1000; prev = cur; cur = buf[bpos++]; }
+                if (!env) st_silent += span;
+                else {
+                    int32_t *d = dry + 2 * s, *wt = wet + 2 * s;
+                    unsigned nn = span;
+#define SPAN_LOOP(BODY) \
+                    for (unsigned q = 0; q < nn; q++) { \
+                        pos += pitch; \
+                        uint32_t ix = b0 + (pos >> 12); \
+                        int32_t pv = w[ix - 1], cv = w[ix]; \
+                        int32_t smp = pv + (((cv - pv) * (int32_t)(pos & 0xFFF)) >> 12); \
+                        smp = (smp * env) >> 15; \
+                        int32_t l = (smp * v0) >> 15, r = (smp * v1) >> 15; \
+                        BODY \
                     }
-                } else {
-                    for (; s < e; s++) {
-                        frac += pitch;
-                        while (frac >= 0x1000) { frac -= 0x1000; prev = cur; cur = buf[bpos++]; }
-                        int32_t smp = prev + (((cur - prev) * (int32_t)(frac & 0xFFF)) >> 12);
-                        smp = (smp * env) >> 15;
-                        int32_t l = (smp * v0) >> 15, r = (smp * v1) >> 15;
-                        if (dl) dry[2 * s] += l;
-                        if (dr) dry[2 * s + 1] += r;
-                        if (wl) wet[2 * s] += l;
-                        if (wr) wet[2 * s + 1] += r;
-                    }
+                    if (dl & dr & wl & wr) { SPAN_LOOP(d[2 * q] += l; d[2 * q + 1] += r; wt[2 * q] += l; wt[2 * q + 1] += r;) }
+                    else if (dl & dr & !wl & !wr) { SPAN_LOOP(d[2 * q] += l; d[2 * q + 1] += r;) }
+                    else { SPAN_LOOP(if (dl) d[2 * q] += l; if (dr) d[2 * q + 1] += r; if (wl) wt[2 * q] += l; if (wr) wt[2 * q + 1] += r;) }
+#undef SPAN_LOOP
+                    pos -= nn * pitch;                  /* (rewound: the closed form below moves it once) */
                 }
+                pos += span * pitch;
+                bpos = (int)(b0 + (pos >> 12));
+                frac = pos & 0xFFF;
+                cur = w[bpos];
+                prev = w[bpos - 1];
+                s = e;
                 if (s >= k) break;
             }
         }
@@ -381,7 +400,7 @@ static void voice_render(MVoice *x, unsigned k, int32_t *restrict dry, int32_t *
                 ended = !x->on;
             }
             prev = cur;
-            cur = buf[bpos++];
+            cur = x->w[++bpos];
             if (ended) break;                            /* (the model's loop stops at the end; this sample's */
         }                                                /* envelope still runs: phase 3 at env 0 -> 4) */
         if (phase != ph || env != lev) {
@@ -752,6 +771,8 @@ void hle_snd_report(void)
     LOG("SND: mixer time (wall, us per 1000 frames): voices %.0f, reverb %.0f, core mix %.0f\n",
         st_frames ? st_us_voice * 1000.0 / st_frames : 0.0, st_frames ? st_us_rev * 1000.0 / st_frames : 0.0,
         st_frames ? st_us_mix * 1000.0 / st_frames : 0.0);
+    LOG("SND: span ticks %llu in %llu spans, no mix mask %llu, inaudible (ENVX x VOL < 1 LSB) %llu\n",
+        (unsigned long long)st_span, (unsigned long long)st_spans, (unsigned long long)st_nomask, (unsigned long long)st_tiny);
     LOG("SND: voice ticks %llu, silent (ENVX 0) %llu; reverb %s, %llu steps (24 kHz), presets c0 %d c1 %d\n",
         (unsigned long long)st_voice_ticks, (unsigned long long)st_silent, hle_snd_reverb ? "on" : "off",
         (unsigned long long)st_rev_steps, rev[0].mode, rev[1].mode);

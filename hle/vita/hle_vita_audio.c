@@ -23,7 +23,10 @@
 #include "hle_snd.h"
 #include "audio_stretch.h"
 
-int hle_vita_snd_mask = 0;                    /* --sndmask: the sound threads' CPU affinity (0: --sndcore's one core) */
+int hle_vita_snd_log = 0;                     /* --sndlog 1: SNDSEC lines (stretch, production, fill, backlog) each second */
+/* --sndmask: the sound threads' CPU affinity (0: --sndcore's one core). Default cores 0-2 (0x70000): pinned to core 1
+   the mixer took VIF1's time in VIF1-bound scenes (g5 dissolve 81.4 -> 71.2 %); floating, 81.2 % (placement A/B 2026-11-03) */
+int hle_vita_snd_mask = SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2;
 int hle_vita_snd_opt = 0, hle_vita_snd_core = 1, hle_vita_snd_lat_ms = 100, hle_vita_snd_vol = 32768;
 /* the mixer's priority: --sndprio (default below the game's threads: it takes core 1's idle time, VIF1 first) and
    --sndboost, taken while the output's fill is under half the target (0 = never; 0x40 is the highest a user thread
@@ -107,6 +110,11 @@ static int out_main(SceSize args, void *argp)
             }
             A.boost_hops += A.boosted;
         }
+        if (hle_vita_snd_log && A.out_blocks % 94u == 0) {     /* --sndlog 1: once a second (94 x 10.7 ms) */
+            LOG("SNDSEC f%u stretch %.2f prod %.2f fill %u back %u boost %d under %u drop %u\n", (unsigned)hle_frame,
+                A.st.s / 65536.0, A.st.p / 65536.0, as_fill(&A.st), hle_snd_backlog(), A.boosted, A.st.st.underruns,
+                A.st.st.drops);
+        }
         if (A.st.st.drops != A.last_drops || A.st.st.underruns != A.last_under) {   /* where they happen */
             if (A.nev < EV_MAX) {
                 A.ev[A.nev][0] = (uint32_t)hle_frame;
@@ -144,6 +152,7 @@ int hle_vita_snd_arg(int argc, char **argv, int *i)
         extern int hle_x_set(const char *, int);
         hle_x_set("ioptick", atoi(argv[++*i]));
     }
+    else if (!strcmp(a, "--sndlog")) hle_vita_snd_log = atoi(argv[++*i]);
     else if (!strcmp(a, "--sndmask")) hle_vita_snd_mask = (int)strtol(argv[++*i], NULL, 0);
     else if (!strcmp(a, "--sndback")) hle_vita_snd_back = (uint32_t)atoi(argv[++*i]);
     else if (!strcmp(a, "--sndboost")) hle_vita_snd_boost = (int)strtol(argv[++*i], NULL, 0);
