@@ -429,7 +429,15 @@ static int st_thread(void)                                /* 1: the thread does 
 
 /* ------------------------------------------------------------------ logging */
 static volatile int log_busy;
-static void log_lock(void) { while (__atomic_test_and_set(&log_busy, __ATOMIC_ACQUIRE)) __asm__ volatile("yield"); }
+/* spins briefly, then sleeps: a holder on a lower priority (e.g. an sceAvPlayer callback thread that logs) must get to run
+   again, or a higher-priority spinner on its core starves it and every thread that logs hangs (fmv2, 2026-11-05) */
+static void log_lock(void)
+{
+    for (int n = 0; __atomic_test_and_set(&log_busy, __ATOMIC_ACQUIRE); n++) {
+        if (n < 64) __asm__ volatile("yield");
+        else sceKernelDelayThread(50);
+    }
+}
 static void log_unlock(void) { __atomic_clear(&log_busy, __ATOMIC_RELEASE); }
 /* x_statthread: the writers fill one of two memory buffers (a copy under the log lock); the flush swaps them under that
    lock and writes the full one out under a file lock of its own, so the once-a-second write never holds a writer up.
