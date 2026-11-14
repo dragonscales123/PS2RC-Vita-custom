@@ -213,6 +213,20 @@ SceGxmShaderPatcherId hle_gxm_register(const SceGxmProgram *p)
     return id;
 }
 
+int hle_gxm_patcher_usage(char *buf, size_t n)
+{
+    if (!hle_gxm_patcher) { if (n) buf[0] = 0; return 0; }
+    unsigned b = sceGxmShaderPatcherGetBufferMemAllocated(hle_gxm_patcher);
+    unsigned v = sceGxmShaderPatcherGetVertexUsseMemAllocated(hle_gxm_patcher);
+    unsigned f = sceGxmShaderPatcherGetFragmentUsseMemAllocated(hle_gxm_patcher);
+    unsigned h = sceGxmShaderPatcherGetHostMemAllocated(hle_gxm_patcher);
+    snprintf(buf, n, "shader patcher KB used: buffer %u / %u, vertex USSE %u / %u, fragment USSE %u / %u, host %u",
+             b >> 10, HLE_GXM_PATCHER_BUF_KB, v >> 10, HLE_GXM_PATCHER_VUSSE_KB, f >> 10, HLE_GXM_PATCHER_FUSSE_KB, h >> 10);
+    unsigned pb = b * 100u / (HLE_GXM_PATCHER_BUF_KB * 1024u), pv = v * 100u / (HLE_GXM_PATCHER_VUSSE_KB * 1024u),
+             pf = f * 100u / (HLE_GXM_PATCHER_FUSSE_KB * 1024u);
+    return (int)(pb > pv ? (pb > pf ? pb : pf) : (pv > pf ? pv : pf));
+}
+
 static void *patcher_host_alloc(void *user, SceSize size) { (void)user; return malloc(size); }
 static void patcher_host_free(void *user, void *mem) { (void)user; free(mem); }
 
@@ -293,15 +307,19 @@ int hle_gxm_init(void)
     if ((e = sceGxmCreateContext(&cp, &hle_gxm_ctx)) < 0) FAIL("sceGxmCreateContext", e);
 
     /* the shader patcher */
-    enum { PB = 64 * 1024, PU = 64 * 1024 };
+    /* (2026-11-13: were 64 KB each. Programs are made as draws first need them and never released, so a long play
+       session ran the fragment USSE heap out: sceGxmShaderPatcherCreateFragmentProgram failed with 805b0024 from
+       ~142 fragment programs on, and those draws were dropped - ground, stairs, NPCs gone until a restart.
+       hle_gxm_patcher_usage gives the occupancy for the pack's stats line) */
+    enum { PB = HLE_GXM_PATCHER_BUF_KB * 1024, PUV = HLE_GXM_PATCHER_VUSSE_KB * 1024, PU = HLE_GXM_PATCHER_FUSSE_KB * 1024 };
     SceGxmShaderPatcherParams pp;
     memset(&pp, 0, sizeof pp);
     pp.hostAllocCallback = patcher_host_alloc;
     pp.hostFreeCallback = patcher_host_free;
     pp.bufferMem = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, PB, &uid);
     pp.bufferMemSize = PB;
-    pp.vertexUsseMem = usse_alloc(PU, 0, &pp.vertexUsseOffset);
-    pp.vertexUsseMemSize = PU;
+    pp.vertexUsseMem = usse_alloc(PUV, 0, &pp.vertexUsseOffset);
+    pp.vertexUsseMemSize = PUV;
     pp.fragmentUsseMem = usse_alloc(PU, 1, &pp.fragmentUsseOffset);
     pp.fragmentUsseMemSize = PU;
     if (!pp.bufferMem || !pp.vertexUsseMem || !pp.fragmentUsseMem) FAIL("shader patcher memory", 0);

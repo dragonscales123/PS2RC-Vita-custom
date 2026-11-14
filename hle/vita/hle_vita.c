@@ -943,7 +943,10 @@ static int app_main(void)
     sceIoMkdir("ux0:data/ps2rc", 0777);                       /* the data folder and its card, if missing */
     sceIoMkdir(VITA_DATA_DIR, 0777);
     sceIoMkdir(VITA_DATA_DIR "/memcard", 0777);
-    {   /* the log: first a plain sceIo write (its error code on screen), then the newlib stream */
+    {   /* the log: first a plain sceIo write (its error code on screen), then the newlib stream. The last run's log is
+           kept as run_prev.log (a tester who restarts after a problem has not lost its log yet) */
+        sceIoRemove(VITA_DATA_DIR "/run_prev.log");
+        sceIoRename(VITA_DATA_DIR "/run.log", VITA_DATA_DIR "/run_prev.log");
         SceUID t = sceIoOpen(VITA_DATA_DIR "/run.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
         if (t < 0) {
             fb_textf(2, RED, "CANNOT CREATE %s/RUN.LOG", VITA_DATA_DIR);

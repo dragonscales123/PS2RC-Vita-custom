@@ -41,6 +41,13 @@ SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what);
 void hle_gxm_shader_stats(void);                  /* the shader cache's line in the log */
 /* a program registered with the patcher (NULL on failure) */
 SceGxmShaderPatcherId hle_gxm_register(const SceGxmProgram *p);
+/* the shader patcher's fixed heaps (KB). Every program made with the patcher lives there until released; full heaps make
+   sceGxmShaderPatcherCreate*Program fail. hle_gxm_patcher_usage: their occupancy as one line of text (no newline);
+   returns the fullest heap's percentage */
+#define HLE_GXM_PATCHER_BUF_KB 256
+#define HLE_GXM_PATCHER_VUSSE_KB 256
+#define HLE_GXM_PATCHER_FUSSE_KB 512
+int hle_gxm_patcher_usage(char *buf, size_t n);
 
 void hle_gxm_scene_owner(void (*close)(void));
 void hle_gxm_close_scene(void);
