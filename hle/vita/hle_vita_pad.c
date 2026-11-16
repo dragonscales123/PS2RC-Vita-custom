@@ -22,6 +22,10 @@
  * --record-input FILE: every change of what the game reads (buttons, sticks) as a text line "read vtime buttons
  * rx ry lx ly" (read = the pad read's number, vtime in EE cycles) into FILE in the data folder; the host replays it with
  * --replay-input FILE, read for read (a host repro of a device session).
+ * --invert-rs N (default 0): the right stick inverted (the camera in most games): 1 vertical, 2 horizontal, 3 both.
+ * --rear-lr 1 (default 0): the four front-touch bar buttons move to the rear panel's corners (RTL RTR RBL RBR, each
+ * the outer 30 % of the width by 40 % of the height, so hands resting on the middle of the panel press nothing); the
+ * front bars then do nothing. --pad-map after it still changes any zone.
  * --deadzone N (stick dead zone, 0-100 of 128, default 24), --stick-mode wide|analog (sceCtrl sampling mode, default
  * wide = SCE_CTRL_MODE_ANALOG_WIDE).
  * Pressure-sensitive buttons: the IOP runtime's DualShock 2 model reports 0xFF for a pressed button in pressure mode
@@ -54,7 +58,7 @@
 #define PS2_SQUARE   0x8000u
 
 enum { IN_DEFAULT, IN_SCRIPT, IN_LIVE, IN_MIX };
-static int in_mode = IN_DEFAULT, dead = 24, wide = 1, live_on;
+static int in_mode = IN_DEFAULT, dead = 24, wide = 1, live_on, invert_rs, rear_lr;
 
 /* ------------------------------------------------------------------ the --pad script (as the host's) */
 #define MAX_PAD_EV 256
@@ -206,6 +210,9 @@ static unsigned touch_zones(void)
                 /* the picture is 4:3 at the screen height: 725 of 960 pixels, the bars 117 pixels each side */
                 if (x < 0.122f) z |= 1u << (lower ? 1 : 0);              /* FTL / FBL */
                 else if (x > 0.878f) z |= 1u << (lower ? 3 : 2);         /* FTR / FBR */
+            } else if (rear_lr) {                                         /* --rear-lr: the corners only */
+                if ((x < 0.3f || x > 0.7f) && (y < 0.4f || y > 0.6f))
+                    z |= 1u << (4 + (lower ? 2 : 0) + (x > 0.5f ? 1 : 0));
             } else {
                 int right = x >= 0.5f;
                 z |= 1u << (4 + (lower ? 2 : 0) + (right ? 1 : 0));     /* RTL RTR RBL RBR */
@@ -262,6 +269,8 @@ static uint16_t live_read(uint8_t sticks[4])
             for (int k = 0; k < S_FTL; k++)
                 if (held & src_vita[k]) m |= src_map[k];
             stick(d.rx, d.ry, &st[0], &st[1]);
+            if (invert_rs & 1) st[1] = (uint8_t)(256 - st[1] > 255 ? 255 : 256 - st[1]);   /* (0x80 stays 0x80) */
+            if (invert_rs & 2) st[0] = (uint8_t)(256 - st[0] > 255 ? 255 : 256 - st[0]);
             stick(d.lx, d.ly, &st[2], &st[3]);
         }
         unsigned z = touch_zones();
@@ -403,6 +412,15 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
     const char *a = argv[*i], *v = *i + 1 < argc ? argv[*i + 1] : NULL;
     if (!strcmp(a, "--no-live-pad")) { in_mode = IN_SCRIPT; return 1; }
     if (!v) return 0;
+    if (!strcmp(a, "--rear-lr")) {
+        if ((rear_lr = atoi(v) != 0)) {                 /* the front bars' buttons to the rear corners */
+            for (int k = 0; k < 4; k++) { src_map[S_RTL + k] = src_map[S_FTL + (k == 0 ? 0 : k == 1 ? 2 : k == 2 ? 1 : 3)]; }
+            src_map[S_FTL] = src_map[S_FBL] = src_map[S_FTR] = src_map[S_FBR] = 0;
+        }
+        (*i)++;
+        return 1;
+    }
+    if (!strcmp(a, "--invert-rs")) { invert_rs = atoi(v) & 3; (*i)++; return 1; }
     if (!strcmp(a, "--pad")) pad_script(v);
     else if (!strcmp(a, "--input")) {
         if (!strcmp(v, "script")) in_mode = IN_SCRIPT;
@@ -432,6 +450,7 @@ int hle_vita_pad_setup(void)
     if (in_mode == IN_LIVE && n_pad_ev) LOG("pad: --input live: the --pad script (%d presses) is ignored\n", n_pad_ev);
     live_on = in_mode != IN_SCRIPT;
     static const char *const mn[] = {"?", "script", "live", "mix"};
+    if (invert_rs || rear_lr) LOG("pad: --invert-rs %d, --rear-lr %d\n", invert_rs, rear_lr);
     LOG("pad: input %s (%d scripted presses%s)\n", mn[in_mode], n_pad_ev,
         in_mode == IN_MIX ? ", then the Vita's controls" : "");
     if (in_mode == IN_MIX) LOG("pad: mix: the script until %.3f s of game time, then the Vita's controls\n", script_end);
