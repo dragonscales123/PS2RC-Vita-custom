@@ -117,6 +117,30 @@ static void fb_fill(int y0, int h, int w, uint32_t abgr)
     for (int y = y0; y < y0 + h && y < FB_H; y++)
         for (int x = 0; x < FB_W; x++) fb[y * FB_W + x] = x >= osd_dx && x < osd_dx + w ? abgr : 0;
 }
+/* x_statlite (--statlite N, default 0), the once-a-second status update made cheaper without changing what the screen
+   shows: 1 = a line drawn again only when its text or colour changed, only the changed rows copied into the overlay
+   textures (non-cached memory: a full copy of the text block was ~2.5 ms), the heap figure (mallinfo walks the heap) taken
+   only while the overlay is shown, and every 10th update while it is hidden; 2 = also the heap figure every 5th update
+   and the log flushed every 5th update (a crash loses up to 5 s of run.log; --netlog has them) */
+static int args_done;
+static int statlite(void)
+{
+    static int m = -1;
+    if (m < 0 && args_done) m = hle_x_opt("statlite", 0);
+    return m > 0 ? m : 0;
+}
+static int dirty_lo[2] = {FB_H, FB_H}, dirty_hi[2];          /* per overlay texture: the rows it lacks (copied when it is next) */
+static char fbl_s[25][136];
+static uint32_t fbl_c[25];
+static unsigned char fbl_ok[25];
+static void fb_mark(int y0, int y1)
+{
+    if (y1 > FB_H) y1 = FB_H;
+    for (int k = 0; k < 2; k++) {
+        if (y0 < dirty_lo[k]) dirty_lo[k] = y0;
+        if (y1 > dirty_hi[k]) dirty_hi[k] = y1;
+    }
+}
 int hle_vita_overlay_on = 1;                                  /* the status text drawn (a tap on the picture toggles) */
 int hle_vita_overlay_h;                                       /* the rows the text reaches (the overlay drawn) */
 #define RED 0xFF4040FFu
@@ -125,8 +149,15 @@ int hle_vita_overlay_h;                                       /* the rows the te
 static void fb_text(int line, uint32_t abgr, const char *s)
 {
     if (!fb || line < 0 || line > 24) return;
+    if (statlite()) {
+        if (fbl_ok[line] && fbl_c[line] == abgr && !strncmp(fbl_s[line], s, sizeof fbl_s[0] - 1) && strlen(s) < sizeof fbl_s[0]) return;
+        snprintf(fbl_s[line], sizeof fbl_s[0], "%s", s);
+        fbl_c[line] = abgr;
+        fbl_ok[line] = 1;
+    }
     int y0 = MX + osd_dy + line * LH, n = (int)strlen(s), maxc = (FB_W - 2 * MX - osd_dx) / CW;
     if (n > maxc) n = maxc;
+    fb_mark(y0, y0 + LH);
     if (y0 + LH > hle_vita_overlay_h) hle_vita_overlay_h = y0 + LH;
     fb_fill(y0, LH, n ? 2 * MX + n * CW - SC : 0, 0xA0000000u);
     fb_dirty = 1;
@@ -176,7 +207,12 @@ static void text_publish(void)
 {
     if (!gpu_ok || !fb_dirty) return;
     int n = text_cur ^ 1, rows = hle_vita_overlay_h > 0 && hle_vita_overlay_h < FB_H ? hle_vita_overlay_h : FB_H;
-    memcpy(text_mem[n], fb, (size_t)rows * FB_W * 4);
+    if (statlite()) {
+        if (dirty_hi[n] > dirty_lo[n]) memcpy(text_mem[n] + (size_t)dirty_lo[n] * FB_W, fb + (size_t)dirty_lo[n] * FB_W,
+                                              (size_t)(dirty_hi[n] - dirty_lo[n]) * FB_W * 4);
+        dirty_lo[n] = FB_H, dirty_hi[n] = 0;
+    } else
+        memcpy(text_mem[n], fb, (size_t)rows * FB_W * 4);
     __sync_synchronize();
     text_cur = n;
     fb_dirty = 0;
@@ -325,8 +361,17 @@ static void status_update(int final)
     else
         fb_textf(1, WHITE, "RUN: %.0fs / %ds  GAME: %.1fs  FRAME: %llu", real, hle_max_seconds, game,
                  (unsigned long long)hle_frame);
-    struct mallinfo mi = mallinfo();
-    unsigned heap_kb = (unsigned)(mi.uordblks >> 10), heap_max_kb = (unsigned)(_newlib_heap_size_user >> 10);
+    static unsigned heap_kb_last;
+    static unsigned upd_n;
+    unsigned heap_kb;
+    int lite = statlite();
+    upd_n++;
+    if (!lite || final || real >= next_log || (hle_vita_overlay_on ? upd_n % (lite >= 2 ? 5u : 1u) == 0 : upd_n % 10u == 0)) {
+        struct mallinfo mi = mallinfo();                      /* (walks the heap: x_statlite takes it less often) */
+        heap_kb = (unsigned)(mi.uordblks >> 10);
+        heap_kb_last = heap_kb;
+    } else heap_kb = heap_kb_last;
+    unsigned heap_max_kb = (unsigned)(_newlib_heap_size_user >> 10);
     hle_vita_heap_kb = heap_kb;                               /* (the --netlog heartbeat) */
     fb_textf(2, heap_kb > heap_max_kb - heap_max_kb / 16 ? RED : GREEN, "SPEED: %.1f%% / %.1f%% / %.1f  HEAP: %.1f%%",
              wr > 0 ? 100.0 * wg / wr : 0.0, real > 0 ? 100.0 * game / real : 0.0, wr > 0 ? wf / wr : 0.0,
@@ -380,7 +425,7 @@ static void status_update(int final)
     uint64_t q3 = sceKernelGetProcessTimeWide();
     text_publish();
     uint64_t q4 = sceKernelGetProcessTimeWide();
-    hle_plat_log_flush();                                     /* a crash loses at most a second of log */
+    if (lite < 2 || final || upd_n % 5 == 0) hle_plat_log_flush();   /* a crash loses at most a second of log (x_statlite 2: 5 s) */
     uint64_t q5 = sceKernelGetProcessTimeWide();
     { extern void hle_vita_input_flush(void); hle_vita_input_flush(); }   /* --record-input likewise */
     sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);   /* no dimming or auto-sleep during a run */
@@ -838,6 +883,7 @@ static void read_args(void)
         else if (hle_vita_pad_arg(argc, argv, &i)) ;              /* --pad, --input, --pad-map, ... */
         else if (hle_vita_netlog_arg(argc, argv, &i)) ;           /* --netlog IP:PORT */
         else if (hle_vita_snd_arg(argc, argv, &i)) ;              /* --snd, --sndcore, --sndlat, --sndvol */
+        else if (!strcmp(a, "--statlite") && v) hle_x_set("statlite", atoi(argv[++i]));   /* x_statlite: see statlite() */
         else if (!strcmp(a, "--paced"))                   /* --paced, --paced 1: on; --paced 0: off */
             paced = v && (!strcmp(v, "0") || !strcmp(v, "1")) ? atoi(argv[++i]) : 1;
         else if (!strcmp(a, "--pacelag") && v) pace_lag_ms = atoi(argv[++i]), pacelag_set = 1;
@@ -865,6 +911,8 @@ static void read_args(void)
         else if (hle_pack_host_arg && hle_pack_host_arg(argc, argv, &i)) ;
         else LOG("args.txt: unknown option %s\n", a);
     }
+    args_done = 1;
+    memset(fbl_ok, 0, sizeof fbl_ok);                         /* (x_statlite: every line drawn again once) */
     /* --rtclock: the idle points forgive no lag the catch-up still takes (--pacelag at least --rtclockmax) */
     if (hle_rtclock_on && !pacelag_set && pace_lag_ms < hle_rtclock_max_ms) pace_lag_ms = hle_rtclock_max_ms;
     LOG("CONFIG core: verbose=%d paced=%d aspect=%s rtclock=%d rtclockmax=%d pacelag=%d\n", hle_verbose, paced,
@@ -920,6 +968,7 @@ static void osd_setup(void)
         s *= 2654435761u;                                     /* (a new offset each run: from the clock's seconds) */
         osd_dx = (int)(s >> 24) % 13, osd_dy = (int)(s >> 16 & 0xFF) % 8;
         memset(fb, 0, FB_W * FB_H * 4);                       /* (the boot lines again, moved) */
+        memset(fbl_ok, 0, sizeof fbl_ok);
         hle_vita_overlay_h = 0;
         osd_static();
     }
