@@ -248,4 +248,10 @@ typedef struct IopRtStats {
 const IopRtStats *iop_rt_stats(IopRt *rt);
 void iop_rt_report_threads(IopRt *rt);       /* one log line per thread (level 1) */
 
+/* x_ioprof: a microsecond clock turns on per-thread run times (iop_rt_report_threads) and per-handler times */
+extern uint64_t (*iop_rt_prof_clock)(void);
+#define IOP_PROF_HANDLERS 12
+typedef struct { uint32_t fn; uint64_t n, us; } IopHandlerProf;
+extern IopHandlerProf iop_rt_hprof[IOP_PROF_HANDLERS];
+
 #endif /* IOP_RT_H */

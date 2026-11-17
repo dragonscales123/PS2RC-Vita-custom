@@ -164,6 +164,10 @@ static void snd_check(void)
     }
 }
 
+/* x_ioprof 1: where the IOP runtime's time goes (clock reads: a research switch, a little slower itself) */
+static int ioprof;
+static uint64_t pf_vbl, pf_vbl_n, pf_adv, pf_run, pf_spu, pf_cregs, pf_sndrun, pf_spu2, pf_tick, pf_expire, pf_spu_n;
+#define PT(var, stmt) do { if (ioprof) { uint64_t t_ = hle_plat_pace_now_us(); stmt; var += hle_plat_pace_now_us() - t_; } else { stmt; } } while (0)
 static void spu_play(void)
 {
     if (iop_us <= spu_us) return;
@@ -172,17 +176,20 @@ static void spu_play(void)
     unsigned n = (unsigned)(spu_frac / 1000000ull);
     spu_frac -= (uint64_t)n * 1000000ull;
     if (!n) return;
+    pf_spu_n++;
     if (hle_snd_on) {                                 /* the mixer plays the same n samples (its own thread) */
-        snd_cregs();
-        hle_snd_run(n);
+        PT(pf_cregs, snd_cregs());
+        PT(pf_sndrun, hle_snd_run(n));
     }
-    if (hle_spu2_run(n, NULL)) iop_rt_spu_irq(rt, 1);
+    int irq_ = 0;
+    PT(pf_spu2, irq_ = hle_spu2_run(n, NULL));
+    if (irq_) iop_rt_spu_irq(rt, 1);
     if (hle_snd_on) {
         static int chk = -1;
         if (chk < 0) { const char *e = getenv("PS2RC_SND_CHECK"); chk = e && *e == '1'; }
         if (chk) snd_check();
     }
-    iop_rt_sd_tick(rt, n);
+    PT(pf_tick, iop_rt_sd_tick(rt, n));
 }
 
 /* ------------------------------------------------------------------ EE memory and controllers */
@@ -383,9 +390,24 @@ static void iop_advance(uint64_t to_us)
     iop_us = to_us;
 }
 
+static void iop_rt_vblank_(void);
 void hle_iop_rt_vblank(void)
 {
     if (!rt) return;
+    static int pinit;
+    if (!pinit) {
+        pinit = 1;
+        ioprof = hle_x_opt("ioprof", 0) > 0;
+        if (ioprof) iop_rt_prof_clock = hle_plat_pace_now_us;
+    }
+    if (!ioprof) { iop_rt_vblank_(); return; }
+    uint64_t t0 = hle_plat_pace_now_us();
+    iop_rt_vblank_();
+    pf_vbl += hle_plat_pace_now_us() - t0;
+    pf_vbl_n++;
+}
+static void iop_rt_vblank_(void)
+{
     static int tick_mode = -1;
     if (tick_mode < 0) tick_mode = hle_x_opt("ioptick", 1);
     uint64_t before = iop_us;
@@ -407,7 +429,7 @@ void hle_iop_rt_vblank(void)
             timer_expiries += (uint64_t)n;
             if (n == IOP_MAX_EXPIRE) { timer_dropped += timer_acc_ns[k] / period; timer_acc_ns[k] = 0; }
         }
-        iop_rt_run(rt);                               /* (the runtime delivered the vblanks on its clock) */
+        PT(pf_run, iop_rt_run(rt));                   /* (the runtime delivered the vblanks on its clock) */
         return;
     }
     iop_rt_set_vblank_hz(rt, hle_vblank_hz);
@@ -426,24 +448,24 @@ void hle_iop_rt_vblank(void)
         }
         if (kk < 0 || due > target) break;
         uint64_t from = iop_us;
-        iop_advance(due);
-        { PZ_SCOPE_G(iopspu); spu_play(); }
+        PT(pf_adv, iop_advance(due));
+        { PZ_SCOPE_G(iopspu); PT(pf_spu, spu_play()); }
         uint64_t dns = (iop_us - from) * 1000ull;
         for (int k = 0; k < nt && k < IOP_MAX_TIMERS; k++) timer_acc_ns[k] += dns;
         uint64_t period = iop_rt_timer_period_ns(rt, kk);
-        iop_rt_timer_expire(rt, kk);
+        PT(pf_expire, iop_rt_timer_expire(rt, kk));
         timer_acc_ns[kk] = timer_acc_ns[kk] >= period ? timer_acc_ns[kk] - period : 0;
         timer_expiries++;
         n++;
-        iop_rt_run(rt);                               /* the threads the handler woke, at the expiry's time */
+        PT(pf_run, iop_rt_run(rt));                   /* the threads the handler woke, at the expiry's time */
     }
     if (n == IOP_MAX_EXPIRE) timer_dropped++;
     uint64_t from = iop_us;
-    iop_advance(target);
-    { PZ_SCOPE_G(iopspu); spu_play(); }
+    PT(pf_adv, iop_advance(target));
+    { PZ_SCOPE_G(iopspu); PT(pf_spu, spu_play()); }
     uint64_t dns = (iop_us - from) * 1000ull;
     for (int k = 0; k < IOP_MAX_TIMERS; k++) timer_acc_ns[k] += dns;
-    iop_rt_run(rt);
+    PT(pf_run, iop_rt_run(rt));
 }
 
 void hle_iop_rt_report(void)
@@ -500,6 +522,18 @@ void hle_iop_rt_report(void)
         extern uint64_t iop_sema_overflows;
         LOG("IOP runtime: semaphore signals refused at the maximum (lost): %llu; timer mode x_ioptick %d\n",
             (unsigned long long)iop_sema_overflows, hle_x_opt("ioptick", 1));
+    }
+    if (ioprof && pf_vbl_n) {
+        double nv = (double)pf_vbl_n;
+        LOG("IOP prof: %llu vblanks, runtime %.1f us a vblank = timer advance (thread-less) %.1f + spu_play %.1f (cregs %.1f, "
+            "mixer push %.1f, model run %.1f, sd tick %.1f; %.2f plays a vblank) + timer handlers %.1f + threads %.1f "
+            "(clock reads included: ~2 per measured item)\n", (unsigned long long)pf_vbl_n, pf_vbl / nv, pf_adv / nv, pf_spu / nv,
+            pf_cregs / nv, pf_sndrun / nv, pf_spu2 / nv, pf_tick / nv, pf_spu_n / nv, pf_expire / nv, pf_run / nv);
+        for (int k = 0; k < IOP_PROF_HANDLERS; k++)
+            if (iop_rt_hprof[k].n)
+                LOG("IOP prof: handler 0x%08x: %llu calls, %.2f us a call, %.1f us a vblank\n", iop_rt_hprof[k].fn,
+                    (unsigned long long)iop_rt_hprof[k].n, (double)iop_rt_hprof[k].us / iop_rt_hprof[k].n,
+                    iop_rt_hprof[k].us / nv);
     }
     hle_snd_report();
     if (snd_check_runs) LOG("SND check: %llu runs compared, %llu with a voice differing\n",

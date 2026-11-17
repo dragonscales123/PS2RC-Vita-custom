@@ -52,6 +52,7 @@ typedef struct IopThread {
     int result;                              /* return value of the wait */
     uint32_t rpc_queue;                      /* W_RPC: queue address */
     uint32_t runs;                           /* times the scheduler switched to it */
+    uint64_t us;                             /* its run time (iop_rt_prof_clock set: x_ioprof) */
 } IopThread;
 
 typedef struct IopSema {

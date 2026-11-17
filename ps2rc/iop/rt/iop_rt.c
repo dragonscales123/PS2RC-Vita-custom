@@ -269,6 +269,8 @@ static int pick(IopRt *rt)
     return best;
 }
 
+uint64_t (*iop_rt_prof_clock)(void);                         /* x_ioprof: a microsecond clock; thread run times counted */
+IopHandlerProf iop_rt_hprof[IOP_PROF_HANDLERS];              /* interrupt handlers (timers, vblank, DMA) by function */
 void iop_rt_run(IopRt *rt)
 {
     if (rt->cur >= 0) return;                                 /* called from an IOP thread: nothing to do */
@@ -298,7 +300,12 @@ void iop_rt_run(IopRt *rt)
         rt->st.switches++;
         T->runs++;
         iop_rt_current = rt;
-        rt->cfg.coro.swap(rt->cfg.coro.user, rt->main, T->coro);
+        if (iop_rt_prof_clock) {
+            uint64_t t0 = iop_rt_prof_clock();
+            rt->cfg.coro.swap(rt->cfg.coro.user, rt->main, T->coro);
+            T->us += iop_rt_prof_clock() - t0;
+        } else
+            rt->cfg.coro.swap(rt->cfg.coro.user, rt->main, T->coro);
         rt->cur = -1;
     }
 }
@@ -359,7 +366,17 @@ uint32_t iop_rt_call_handler(IopRt *rt, uint32_t fn, uint32_t gp, uint32_t a0, u
     c.r[29] = rt->heap_hi + (uint32_t)(rt->intr_level + 1) * IOP_INTR_STACK - 16u;
     rt->intr_level++;
     rt->st.intr_calls++;
-    f(&c);
+    if (iop_rt_prof_clock) {
+        uint64_t t0 = iop_rt_prof_clock();
+        f(&c);
+        uint64_t dt = iop_rt_prof_clock() - t0;
+        int k = 0;
+        while (k < IOP_PROF_HANDLERS - 1 && iop_rt_hprof[k].n && iop_rt_hprof[k].fn != fn) k++;
+        iop_rt_hprof[k].fn = fn;
+        iop_rt_hprof[k].n++;
+        iop_rt_hprof[k].us += dt;
+    } else
+        f(&c);
     rt->intr_level--;
     return c.r[2];
 }
@@ -1232,6 +1249,8 @@ void iop_rt_report_threads(IopRt *rt)
         iop_rt_log(rt, 1, "IOP thread %2d entry 0x%08x prio %3d %-7s wait %-10s id %d bits %08x runs %u\n", t + 1,
                    T->entry, T->prio, st[T->state], T->state == TS_WAIT ? wk[T->wait] : "-", T->wait_id,
                    T->wait_bits, T->runs);
+        if (iop_rt_prof_clock && T->runs)
+            iop_rt_log(rt, 1, "IOP thread %2d: %.3f s run time, %.1f us a run\n", t + 1, T->us / 1e6, (double)T->us / T->runs);
     }
 }
 
