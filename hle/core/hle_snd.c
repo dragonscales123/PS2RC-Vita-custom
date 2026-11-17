@@ -29,6 +29,7 @@
 #include "hle.h"
 #include "hle_snd.h"
 #include "hle_plat.h"                                  /* hle_plat_pace_now_us: the stage timing */
+#include "hle_fast.h"                                  /* x_sndsimd, x_sndcull */
 
 int hle_snd_opt = -1;
 int hle_snd_on;
@@ -133,8 +134,9 @@ typedef struct {
     int lsa_set, on, phase;
     int32_t env;
     uint32_t env_cnt, frac;
-    int16_t w[29];                                 /* w[1..28] the decoded block, w[0] the previous block's last sample
-                                                      (w[bpos] = cur, w[bpos - 1] = prev while bpos >= 1) */
+    int16_t w[40];                                 /* w[1..28] the decoded block, w[0] the previous block's last sample
+                                                      (w[bpos] = cur, w[bpos - 1] = prev while bpos >= 1); w[29..39] padding:
+                                                      x_sndsimd's 8-sample window reads up to w[bpos + 6] */
     int bpos;
     int32_t s1, s2;
     int16_t cur, prev;
@@ -303,8 +305,75 @@ static void key_off(unsigned core, uint32_t mask)
 
 /* ------------------------------------------------------------------ rendering */
 #define BLK 256u
-static int32_t acc[2][2][2 * BLK];                     /* [core][0 dry, 1 wet][L/R interleaved] */
-static int16_t outbuf[2 * BLK];
+static int32_t acc[2][2][2 * BLK + 16];                /* [core][0 dry, 1 wet][L/R interleaved] (+16: x_sndsimd's last group of 4
+                                                          frames may reach 3 past the span; it adds zeros there) */
+static int16_t outbuf[2 * BLK + 8];
+
+
+/* x_sndsimd 1: a span of plain samples 4 at a time (GCC vector extensions: NEON on the Vita, SSE on the host - the same
+   source, bit for bit the scalar span loop's arithmetic). For pitch <= 0x1000 the positions of 4 outputs lie in the 6
+   samples w[b0 - 1 .. b0 + 4], so one 16-byte window load and a byte table look-up (vtbl) fetch every previous / current
+   sample pair; positions, fractions and the interpolation, envelope and volume steps are 32-bit lane arithmetic. The last
+   group of a span is masked (zeros added to the frames past it). */
+typedef int32_t v4i __attribute__((vector_size(16)));
+typedef int32_t v4iu __attribute__((vector_size(16), aligned(4)));
+typedef int16_t v8h __attribute__((vector_size(16)));
+typedef int16_t v8hu __attribute__((vector_size(16), aligned(2)));
+typedef uint16_t v8u __attribute__((vector_size(16)));
+typedef int16_t v4h __attribute__((vector_size(8)));
+typedef int16_t v4hu __attribute__((vector_size(8), aligned(2)));
+typedef uint8_t v16u __attribute__((vector_size(16)));
+static inline void span_vec(const int16_t *w, uint32_t pos, uint32_t b0, uint32_t pitch, unsigned nn, int32_t env,
+                            int32_t v0, int32_t v1, int32_t *restrict d, int32_t *restrict wt, int dm, int wm)
+{
+    const v8u steps = {1, 2, 3, 4, 1, 2, 3, 4};
+    const v8u pit8 = steps * (uint16_t)pitch;
+    const v8u base8 = {0x100, 0x100, 0x100, 0x100, 0x302, 0x302, 0x302, 0x302};
+    const v4i dmv = {-(dm & 1), -(dm >> 1 & 1), -(dm & 1), -(dm >> 1 & 1)};
+    const v4i wmv = {-(wm & 1), -(wm >> 1 & 1), -(wm & 1), -(wm >> 1 & 1)};
+    const v4i lane = {0, 1, 2, 3};
+    for (unsigned q = 0; q < nn; q += 4) {
+        v8hu wv = *(const v8hu *)(const void *)(w + b0 - 1);
+        v8u ps = pit8 + (uint16_t)pos;
+        v8u ixx = (ps >> 12) * (uint16_t)0x202 + base8;
+        v16u idxp = (v16u)ixx, idxc = (v16u)__builtin_shufflevector(ixx, ixx, 4, 5, 6, 7, 4, 5, 6, 7);
+        v8h tp = (v8h)__builtin_shuffle((v16u)wv, idxp), tc = (v8h)__builtin_shuffle((v16u)wv, idxc);
+        v4i pv = __builtin_convertvector(__builtin_shufflevector(tp, tp, 0, 1, 2, 3), v4i);
+        v4i cv = __builtin_convertvector(__builtin_shufflevector(tc, tc, 0, 1, 2, 3), v4i);
+        v4i fr = __builtin_convertvector(__builtin_shufflevector(ps, ps, 0, 1, 2, 3), v4i) & 0xFFF;
+        v4i smp = pv + (((cv - pv) * fr) >> 12);
+        smp = (smp * env) >> 15;
+        v4i l = (smp * v0) >> 15, r = (smp * v1) >> 15;
+        unsigned rem = nn - q;
+        if (rem < 4) { v4i m = lane < (int32_t)rem; l &= m; r &= m; }
+        v4i a = __builtin_shufflevector(l, r, 0, 4, 1, 5), b = __builtin_shufflevector(l, r, 2, 6, 3, 7);
+        v4iu *dp = (v4iu *)(void *)(d + 2 * q);
+        dp[0] += a & dmv;
+        dp[1] += b & dmv;
+        if (wm) {
+            v4iu *wp = (v4iu *)(void *)(wt + 2 * q);
+            wp[0] += a & wmv;
+            wp[1] += b & wmv;
+        }
+        pos += 4 * pitch;
+        b0 += pos >> 12;
+        pos &= 0xFFF;
+    }
+}
+/* x_sndsimd 2: the core mix stages (the sums' masks and clamps, core 0 -> core 1, master volume, the 16-bit output) in groups
+   of 4 samples (2 frames; the last group may run 3 samples past k into the buffers' padding, which stays unused). Same
+   arithmetic as the scalar loops below. */
+static inline v4i vsat16(v4i x)
+{
+    v4i hi = x > 32767, lo = x < -32768;
+    return (hi & 32767) | (lo & -32768) | (~(hi | lo) & x);
+}
+static inline v4i vmask(int b) { return (v4i){-(b & 1), -(b >> 1 & 1), -(b & 1), -(b >> 1 & 1)}; }
+static int snd_simd = -1, snd_cull;                    /* x_sndsimd (1: the vector span), x_sndcull (1: spans that add
+                                                          nothing skipped, exact; 2: + spans under 1 LSB, see below) */
+static uint64_t st_vec, st_culled, st_pb[4];
+static int snd_sum;                                    /* x_sndsum 1: the output's running hash in the log */
+static uint32_t sum_hash = 2166136261u;
 
 /* voice x's k samples (the model's per-sample order: position, fetch, envelope) into the core's dry / wet sums */
 /* the voice's hot state in locals (the stores into the sums would otherwise force every field back to memory each
@@ -353,8 +422,13 @@ static void voice_render(MVoice *x, unsigned k, int32_t *restrict dry, int32_t *
             if (span > k - s) span = k - s;
             if (span) {
                 st_span += span; st_spans++;
+                int tiny = 0;
+                if (snd_cull >= 2 || !(snd_simd | snd_cull))      /* (the statistic, or x_sndcull 2's test: |sample x ENVX >> 15 x
+                                                                     VOL >> 15| is then 0 or -1 per frame, never more) */
+                    tiny = env * (int64_t)(v0 < 0 ? -v0 : v0) < 32768 && env * (int64_t)(v1 < 0 ? -v1 : v1) < 32768;
                 if (!(dl | dr | wl | wr)) st_nomask += span;
-                else if (env * (int64_t)(v0 < 0 ? -v0 : v0) < 32768 && env * (int64_t)(v1 < 0 ? -v1 : v1) < 32768) st_tiny += span;
+                else if (tiny) st_tiny += span;
+                st_pb[pitch <= 0x1000 ? 0 : pitch <= 0x2000 ? 1 : pitch <= 0x3000 ? 2 : 3] += span;
                 if (rate >= 0) env_cnt += span;
                 /* the span, branch-free: w[] = the samples the position can reach (w[b] = cur, w[b - 1] = prev at
                    the start; the rest the block's next ones), index and fraction from one running position */
@@ -362,7 +436,11 @@ static void voice_render(MVoice *x, unsigned k, int32_t *restrict dry, int32_t *
                 uint32_t pos = frac, b0 = (uint32_t)bpos;
                 unsigned e = s + span;
                 if (!env) st_silent += span;
-                else {
+                else if (snd_cull && (!(dl | dr | wl | wr) || (!v0 && !v1) || (snd_cull >= 2 && tiny))) st_culled += span;
+                else if (snd_simd && pitch <= 0x1000 && b0 >= 1) {
+                    span_vec(w, pos, b0, pitch, span, env, v0, v1, dry + 2 * s, wet + 2 * s, dl | dr << 1, wl | wr << 1);
+                    st_vec += span;
+                } else {
                     int32_t *d = dry + 2 * s, *wt = wet + 2 * s;
                     unsigned nn = span;
 #define SPAN_LOOP(BODY) \
@@ -592,6 +670,21 @@ static void render(unsigned k)
         int exdl = mm >> 3 & 1, exdr = mm >> 2 & 1, exwl = mm >> 1 & 1, exwr = mm & 1;
         int32_t *dry = acc[c][0], *wet = acc[c][1];
         int32_t xvl = (int16_t)cr(c, SND_CR_AVOLL), xvr = (int16_t)cr(c, SND_CR_AVOLR);   /* (AVOL: Ext, BVOL: input) */
+        if (snd_simd & 2) {
+            const v4i dm = vmask(sdl | sdr << 1), wm = vmask(swl | swr << 1), edm = vmask(exdl | exdr << 1),
+                      ewm = vmask(exwl | exwr << 1), xv = {xvl, xvr, xvl, xvr};
+            for (unsigned i = 0; i < 2 * k; i += 4) {
+                v4iu *dp = (v4iu *)(void *)(dry + i), *wp = (v4iu *)(void *)(wet + i);
+                v4i dv = vsat16(*dp) & dm, wv = vsat16(*wp) & wm;
+                if (c == 1) {
+                    v4i e = (*(const v4iu *)(const void *)(o0 + i) * xv) >> 15;
+                    dv += e & edm;
+                    wv += e & ewm;
+                }
+                *dp = dv;
+                *wp = wv;
+            }
+        } else
         for (unsigned s = 0; s < k; s++) {
             int32_t dl = sdl ? sat16(dry[2 * s]) : 0, dr = sdr ? sat16(dry[2 * s + 1]) : 0;
             int32_t wl = swl ? sat16(wet[2 * s]) : 0, wr = swr ? sat16(wet[2 * s + 1]) : 0;
@@ -618,11 +711,33 @@ static void render(unsigned k)
         if (!(mrl & 0x8000)) mvol_lvl[c][0] = vol_fixed(mrl);
         if (!(mrr & 0x8000)) mvol_lvl[c][1] = vol_fixed(mrr);
         int32_t ml = mvol_lvl[c][0], mr = mvol_lvl[c][1];
+        if (snd_simd & 2) {
+            const v4i mv4 = {ml, mr, ml, mr};
+            for (unsigned i = 0; i < 2 * k; i += 4) {
+                v4iu *dp = (v4iu *)(void *)(dry + i);
+                *dp = (vsat16(*dp) * mv4) >> 15;
+            }
+        } else
         for (unsigned s = 0; s < k; s++) {
             dry[2 * s] = MUL(sat16(dry[2 * s]), ml);
             dry[2 * s + 1] = MUL(sat16(dry[2 * s + 1]), mr);
         }
     }
+    if (snd_simd & 2) {
+        v4i clipn = {0, 0, 0, 0}, peak = {0, 0, 0, 0};
+        const v4i lane = {0, 1, 2, 3};
+        for (unsigned i = 0; i < 2 * k; i += 4) {
+            v4i x = *(const v4iu *)(const void *)(o1 + i);
+            if (2 * k - i < 4) x &= lane < (int32_t)(2 * k - i);      /* (the padding past the last frame counts nothing) */
+            v4i bad = (x > 32767) | (x < -32768);
+            clipn += (bad | __builtin_shufflevector(bad, bad, 1, 0, 3, 2)) & 1;   /* a frame once, in its left lane */
+            v4i sx = vsat16(x), neg = sx < 0, ax = (neg & -sx) | (~neg & sx), gt = ax > peak;
+            peak = (gt & ax) | (~gt & peak);
+            *(v4hu *)(void *)(outbuf + i) = __builtin_convertvector(sx, v4h);
+        }
+        st_clip += (uint64_t)(clipn[0] + clipn[2]);
+        for (int q = 0; q < 4; q++) if (peak[q] > st_peak) st_peak = peak[q];
+    } else
     for (unsigned s = 0; s < k; s++) {
         int32_t l = o1[2 * s], r = o1[2 * s + 1];
         if (l > 32767 || l < -32768 || r > 32767 || r < -32768) st_clip++;
@@ -633,6 +748,15 @@ static void render(unsigned k)
         if (ar > st_peak) st_peak = ar;
         outbuf[2 * s] = (int16_t)l;
         outbuf[2 * s + 1] = (int16_t)r;
+    }
+    if (snd_sum) {                                     /* x_sndsum: the output's FNV-1a over its 32-bit frames, logged every
+                                                          10 s of sound (equal runs print equal lines) */
+        const uint32_t *o = (const uint32_t *)(const void *)outbuf;
+        uint32_t h = sum_hash;
+        for (unsigned s = 0; s < k; s++) h = (h ^ o[s]) * 16777619u;
+        sum_hash = h;
+        if ((st_frames + k) / 480000u != st_frames / 480000u)
+            LOG("SND sum: %llu frames %08x\n", (unsigned long long)(st_frames + k), (unsigned)h);
     }
     st_frames += k;
     st_us_rev += t_rev;
@@ -730,6 +854,9 @@ int hle_snd_init(uint8_t *spu_ram, uint32_t ram_size)
         cmd = NULL, dring = NULL, ram = NULL;
         return 0;
     }
+    snd_simd = hle_x_opt("sndsimd", 0);                 /* read once: a run's switches do not change */
+    snd_cull = hle_x_opt("sndcull", 0);
+    snd_sum = hle_x_opt("sndsum", 0);
     src_ram = spu_ram;
     memcpy(ram, spu_ram, ram_size);
     ram_mask = ram_size - 1u;
@@ -773,6 +900,10 @@ void hle_snd_report(void)
         st_frames ? st_us_mix * 1000.0 / st_frames : 0.0);
     LOG("SND: span ticks %llu in %llu spans, no mix mask %llu, inaudible (ENVX x VOL < 1 LSB) %llu\n",
         (unsigned long long)st_span, (unsigned long long)st_spans, (unsigned long long)st_nomask, (unsigned long long)st_tiny);
+    LOG("SND: x_sndsimd %d, x_sndcull %d: %llu span ticks in the vector loop, %llu culled; span ticks by pitch <= 0x1000 / "
+        "0x2000 / 0x3000 / above: %llu / %llu / %llu / %llu\n", snd_simd, snd_cull, (unsigned long long)st_vec,
+        (unsigned long long)st_culled, (unsigned long long)st_pb[0], (unsigned long long)st_pb[1],
+        (unsigned long long)st_pb[2], (unsigned long long)st_pb[3]);
     LOG("SND: voice ticks %llu, silent (ENVX 0) %llu; reverb %s, %llu steps (24 kHz), presets c0 %d c1 %d\n",
         (unsigned long long)st_voice_ticks, (unsigned long long)st_silent, hle_snd_reverb ? "on" : "off",
         (unsigned long long)st_rev_steps, rev[0].mode, rev[1].mode);

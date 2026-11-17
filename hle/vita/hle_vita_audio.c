@@ -155,6 +155,10 @@ int hle_vita_snd_arg(int argc, char **argv, int *i)
         extern int hle_x_set(const char *, int);
         hle_x_set("ioptick", atoi(argv[++*i]));
     }
+    else if (!strcmp(a, "--sndsimd") || !strcmp(a, "--sndcull") || !strcmp(a, "--sndsum") || !strcmp(a, "--ioprof")) {   /* core hle_snd.c x_sndsimd / x_sndcull (default 0) */
+        extern int hle_x_set(const char *, int);
+        hle_x_set(a + 2, atoi(argv[++*i]));
+    }
     else if (!strcmp(a, "--sndlog")) hle_vita_snd_log = atoi(argv[++*i]);
     else if (!strcmp(a, "--sndmask")) hle_vita_snd_mask = (int)strtol(argv[++*i], NULL, 0);
     else if (!strcmp(a, "--sndback")) hle_vita_snd_back = (uint32_t)atoi(argv[++*i]);
