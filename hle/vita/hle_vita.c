@@ -126,7 +126,7 @@ static int args_done;
 static int statlite(void)
 {
     static int m = -1;
-    if (m < 0 && args_done) m = hle_x_opt("statlite", 0);
+    if (m < 0 && args_done) m = hle_x_opt("statlite", 1);   /* (default 1 since 2026-11-17, batch 2: lines redrawn when changed; 2 not default: it delays the log flush) */
     return m > 0 ? m : 0;
 }
 static int dirty_lo[2] = {FB_H, FB_H}, dirty_hi[2];          /* per overlay texture: the rows it lacks (copied when it is next) */

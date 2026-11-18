@@ -855,7 +855,11 @@ int hle_snd_init(uint8_t *spu_ram, uint32_t ram_size)
         return 0;
     }
     snd_simd = hle_x_opt("sndsimd", 0);                 /* read once: a run's switches do not change */
+#ifdef HLE_VITA
+    snd_cull = hle_x_opt("sndcull", 1);                 /* (Vita default 1 since 2026-11-17, batch 2: exact - host WAVs byte-identical; core mix -12 %) */
+#else
     snd_cull = hle_x_opt("sndcull", 0);
+#endif
     snd_sum = hle_x_opt("sndsum", 0);
     src_ram = spu_ram;
     memcpy(ram, spu_ram, ram_size);
