@@ -305,3 +305,90 @@ def test_runaway_guard_off_keeps_the_old_output():
             (LOWER_NOP, up("NOP", e=True)), (LOWER_NOP, up("NOP"))]
     src, _ = G.translate(to_bytes(prog), [0], "tprog", vu=1, backedge_limit=0)
     assert "MG_BACK" not in src and "vu_backedges" not in src and "hop < 65536" in src
+
+
+# ---------------------------------------------------------------------------------------------- JR targets
+JR_DRIVER = r"""
+#include <stdio.h>
+#include <string.h>
+#include "r5900_rt.h"
+int tprog(R5900Ctx *c, uint32_t addr);
+uint8_t *rt_vu0_mem, *rt_vu1_mem;
+uint32_t rt_vu1_top, rt_vu1_itop, rt_vu0_itop;
+void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw) { (void)c; (void)qw; }
+void rt_fatal(R5900Ctx *c, const char *what, uint32_t pc, uint32_t value)
+{
+    (void)c; printf("fatal %s %x %x\n", what, pc, value);
+}
+int main(void)
+{
+    static R5900Ctx c;
+    static uint8_t mem[16384];
+    rt_vu0_mem = rt_vu1_mem = mem;
+    for (unsigned t = 4; t <= 6; t += 2) {            /* the word the program jumps through: 4 (no translation), 6 */
+        memset(&c.vu0, 0, sizeof c.vu0);
+        memcpy(mem + 27 * 16, &t, 4);
+        int r = tprog(&c, 0);
+        printf("r=%d vi1=%x tpc=%x\n", r, c.vu0.vi[1] & 0xFFFFu, c.vu0.vi[26]);
+    }
+    return 0;
+}
+"""
+
+
+def _jr_spill_prog():
+    # 0: ilw.x vi07, 27(vi00)   2: jr vi07   4: vi01 = 0x11, E   6: vi01 = 0x22, E
+    # 8: iaddiu vi12, vi00, 6 / 9: isw.x vi12, 27(vi00) - never run: the only source of vi07's value 6 (a spill)
+    return [(lo("ILW", it=7, is_=0, imm=27, dest=8), up("NOP")), (LOWER_NOP, up("NOP")),
+            (lo("JR", is_=7), up("NOP")), (LOWER_NOP, up("NOP")),
+            (lo("IADDIU", it=1, is_=0, imm=0x11), up("NOP", e=True)), (LOWER_NOP, up("NOP")),
+            (lo("IADDIU", it=1, is_=0, imm=0x22), up("NOP", e=True)), (LOWER_NOP, up("NOP")),
+            (lo("IADDIU", it=12, is_=0, imm=6), up("NOP")), (lo("ISW", it=12, is_=0, imm=27, dest=8), up("NOP")),
+            (LOWER_NOP, up("NOP", e=True)), (LOWER_NOP, up("NOP"))]
+
+
+def test_jr_candidates_follow_moves_and_spills():
+    prog = decode_program(to_bytes(_jr_spill_prog()))
+    assert G.jr_candidates(prog)[7] == {6}
+    p2 = decode_program(to_bytes([(lo("IADDIU", it=3, is_=0, imm=2), up("NOP")),
+                                  (lo("IADD", id_=5, is_=3, it=0), up("NOP")),
+                                  (lo("IOR", id_=6, is_=0, it=5), up("NOP")),
+                                  (lo("IADDIU", it=7, is_=6, imm=0), up("NOP")),
+                                  (lo("JR", is_=7), up("NOP")), (LOWER_NOP, up("NOP", e=True)),
+                                  (LOWER_NOP, up("NOP"))]))
+    c = G.jr_candidates(p2)
+    assert c[5] == c[6] == c[7] == {2}
+
+
+@pytest.mark.wsl
+@pytest.mark.parametrize("mode", ["memory", "locals", "dynamic"])
+def test_jr_through_a_spilled_target(tmp_path, mode):
+    # the target stored to data memory and loaded back (a routine picked by set-up flags, called from the vertex loop):
+    # translated; a value with no translation ends the program (guard on: result 3, TPC = the value)
+    src, runs = _guard_run_jr(tmp_path, _jr_spill_prog(), mode, 1000)
+    assert "case 0x6:" in src and "fatal" not in "".join(str(r) for r in runs)
+    assert runs[0] == {"r": "3", "vi1": "0", "tpc": "4"}
+    assert runs[1]["r"] == "0" and runs[1]["vi1"] == "22"
+    src, runs = _guard_run_jr(tmp_path, _jr_spill_prog(), mode, 0)    # guard off: the old fatal
+    assert "rt_fatal(c, \"vu jr target\"" in src and runs[0] == {"fatal": "vu jr target 0 4"}
+    assert runs[-1]["r"] == "0" and runs[-1]["vi1"] == "22"
+
+
+def _guard_run_jr(tmp_path, prog, mode, limit):
+    src, _ = G.translate(to_bytes(prog), [0], "tprog", "memory" if mode == "dynamic" else mode, vu=1,
+                         timing="dynamic" if mode == "dynamic" else "static", backedge_limit=limit)
+    d = tmp_path
+    (d / "tprog.c").write_text(src, newline="\n")
+    (d / "driver.c").write_text(JR_DRIVER, newline="\n")
+    rt = wsl_path(os.path.join(ROOT, "runtime"))
+    script = ("set -e\ncd %s\ngcc -O2 -std=gnu11 -ffp-contract=off -Wall -Wno-unused-label -I%s -I. -o t driver.c "
+              "tprog.c -lm\ntimeout 20 ./t\n" % (wsl_path(str(d)), rt))
+    (d / "run.sh").write_text(script, newline="\n")
+    p = subprocess.run(config.bash_argv(str(d / "run.sh")), env=dict(os.environ, MSYS_NO_PATHCONV="1"),
+                       capture_output=True)
+    assert p.returncode == 0, (p.stdout + p.stderr).decode(errors="replace")[-3000:]
+    out = p.stdout.decode()
+    runs = [dict(f.split("=") for f in l.split()) for l in out.splitlines() if l.startswith("r=")]
+    if "fatal" in out:
+        runs.insert(0, {"fatal": out.split("fatal", 1)[1].split("\n")[0].strip()})
+    return src, runs

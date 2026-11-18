@@ -45,7 +45,10 @@ How (all decided at translation time, nothing interpreted at run time):
   its delay slot: the registers and the visible flags / Q / P are stored as at an E-bit exit and the dispatcher
   continues at the VI's value; every possible target (each BAL / JALR return point writing that VI, each constant
   loaded into it) is translated as an entry of its own (pipeline drained there: results in flight at the jump count
-  as retired - an approximation). A value without a translation is rt_fatal("vu jr target", byte pc, value).
+  as retired - an approximation). The possible values (jr_candidates) also follow moves between VIs and spills to a
+  fixed data-memory word (ISW ... ILW off VI00). A value without a translation is rt_fatal("vu jr target", 0, the
+  instruction index) - with the runaway guard on (in a program that has such jumps), the program ends there instead
+  (the registers as stored by the jump, TPC = that value) and the dispatcher returns 3, for the caller to log.
   Timing: a function whose timing expansion exceeds STATIC_NODES instances (timing="auto") is generated with the
   pipeline timed at run time instead (timing="dynamic"): one node per instruction; a cycle counter and the ready
   cycle of each VF lane the function writes give the stalls, 4-entry histories (issue cycle, value) give the
@@ -55,10 +58,12 @@ How (all decided at translation time, nothing interpreted at run time):
   dispatcher starts); above the limit (MG_BACKEDGE_LIMIT, a -D can change it) the program ends there as at an E-bit
   (the registers stored, TPC = the jump's target, flags / Q / P as at the entry) and the dispatcher returns 2, so a
   program that would loop forever on unexpected data cannot hang its caller. c->vu_backedges after a call = its count.
+  Dispatcher results: 0 ended, 1 entry not translated, 2 runaway, 3 JR / JALR to a value with no translation (guard on).
   Not supported (refused with a message, never guessed): a branch in a delay slot, D/T bits,
   programs whose expansion does not converge; XGKICK / XTOP on VU0 (VU0 has neither).
 The output is code translated from the microcode it was generated from: generate it on the user's machine.
 """
+import collections
 import io
 import os
 from dataclasses import dataclass, field
@@ -146,6 +151,55 @@ def _age(fmac, d):
     return tuple((e[0] + d,) + e[1:] for e in fmac)
 
 
+def jr_candidates(prog):
+    """VI -> the values a JR / JALR through it may jump to: each BAL / JALR return point written into it, each constant
+    loaded into it (IADDIU / IADDI / ISUBIU from VI00), and - flow-insensitively, to a fixed point - those values moved
+    into it through another VI (IADD / IOR with VI00, IADDIU / IADDI / ISUBIU of 0) or spilled to and reloaded from a
+    fixed data-memory word (ISW / ISWR to an address off VI00, ILW / ILWR of the same address and lane): a program that
+    picks a routine by its set-up flags, stores the routine's address in data memory and jumps to it from its vertex loop
+    (iaddiu vi12, vi00, 0x150 / isw.x vi12, 27(vi00) ... ilw.x vi07, 27(vi00) / jr vi07). Only values inside the
+    program are kept."""
+    vals = collections.defaultdict(set)
+    moves = []                                            # (destination VI, source VI)
+    stores, loads = [], []                                # (VI, (address, lane)) of ISW(R) / ILW(R) off VI00
+    for m in prog:
+        lo = m.lo
+        if lo is None:
+            continue
+        nm = lo.name
+        if nm in ("BAL", "JALR") and lo.it:
+            vals[lo.it].add(m.index + 2)
+        elif nm in ("IADDIU", "IADDI", "ISUBIU") and lo.it:
+            if lo.is_ == 0:
+                vals[lo.it].add((-lo.imm if nm == "ISUBIU" else lo.imm) & 0xFFFF)
+            elif lo.imm == 0:
+                moves.append((lo.it, lo.is_))
+        elif nm in ("IADD", "IOR") and lo.id_ and (lo.is_ == 0 or lo.it == 0):
+            moves.append((lo.id_, lo.is_ or lo.it))
+        elif nm in ("ISW", "ISWR", "ILW", "ILWR") and lo.is_ == 0 and lo.it:
+            addr = (lo.imm if nm in ("ISW", "ILW") else 0) & 0x3FF
+            for lane in range(4):
+                if lo.dest & (8 >> lane):
+                    (stores if nm in ("ISW", "ISWR") else loads).append((lo.it, (addr, lane)))
+    mem = collections.defaultdict(set)
+    changed = True
+    while changed:
+        changed = False
+        for r, a in stores:
+            if not vals[r] <= mem[a]:
+                mem[a] |= vals[r]
+                changed = True
+        for r, a in loads:
+            if not mem[a] <= vals[r]:
+                vals[r] |= mem[a]
+                changed = True
+        for d, r in moves:
+            if not vals[r] <= vals[d]:
+                vals[d] |= vals[r]
+                changed = True
+    return {r: {t for t in v if 0 <= t < len(prog)} for r, v in vals.items() if r}
+
+
 STATUS_OK = 0xC3                     # status bits modelled: Z, S, ZS, SS
 
 
@@ -159,17 +213,7 @@ class Expander:
         self.dyn_targets = set()
         self.uses_status = any(m.lo is not None and m.lo.name in ("FSSET", "FSAND", "FSOR", "FSEQ") for m in prog)
         self.jr_regs = {m.lo.is_ for m in prog if m.lo is not None and m.lo.name in ("JR", "JALR")}
-        self.jr_cands = {}                                # VI -> possible JR targets (return points, constants)
-        for m in prog:
-            lo = m.lo
-            if lo is None:
-                continue
-            if lo.name in ("BAL", "JALR") and lo.it:
-                self.jr_cands.setdefault(lo.it, set()).add(m.index + 2)
-            elif lo.name in ("IADDIU", "IADDI") and lo.is_ == 0 and lo.it:
-                self.jr_cands.setdefault(lo.it, set()).add(lo.imm & 0xFFFF)
-        for r in self.jr_cands:
-            self.jr_cands[r] = {t for t in self.jr_cands[r] if 0 <= t < len(prog)}
+        self.jr_cands = jr_candidates(prog)               # VI -> possible JR targets (return points, constants)
 
     def node(self, st):
         n = self.key.get(st)
@@ -1252,7 +1296,10 @@ class Emit:
         for e, name in sorted(fns):
             w("        case 0x%x: r = %s(c); break;\n" % (e, name))
         w("        default:\n            if (!hop) return 1;\n")
-        w("            rt_fatal(c, \"vu jr target\", 0, (uint32_t)pc);\n            return 0;\n        }\n")
+        if self.backedge_limit and self.dyn_targets:      # guarded: a target with no translation ends the program
+            w("            c->vu0.vi[26] = (uint32_t)pc;\n            return 3;\n        }\n")
+        else:
+            w("            rt_fatal(c, \"vu jr target\", 0, (uint32_t)pc);\n            return 0;\n        }\n")
         if self.backedge_limit:
             w("        if (r == -2) return 2;\n        if (r < 0) return 0;\n        pc = r;\n")
             w("        if (++c->vu_backedges > MG_BACKEDGE_LIMIT) { c->vu0.vi[26] = (uint32_t)pc; return 2; }\n"

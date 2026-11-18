@@ -43,6 +43,7 @@ while [ $# -gt 0 ]; do
 done
 eval "$(python3 "$SRC/ps2rc/pack.py" shell ${PACK:+"$PACK"} --posix)"
 TRANS=${TRANS:-$PACK_TRANS}
+PACK_PATCH_DIR=${PATCH_DIR:-$PACK_PATCH_DIR}      # PATCH_DIR=<dir>: another generated-units dir (a branch's re-made units)
 ALIAS=${ALIAS:-${PACK_ALIAS:-call}}
 LAYOUT=${LAYOUT:-$PACK_LAYOUT}
 Y_HDR=${Y_HDR-$PACK_Y_HDR}
