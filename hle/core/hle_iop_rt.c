@@ -213,7 +213,7 @@ static int pad_read(void *user, unsigned port, uint16_t *buttons, uint8_t sticks
 {
     (void)user;
     if (port != 0) return -1;
-    *buttons = hle_plat_pad_read(sticks);
+    *buttons = hle_pad_read(sticks);
     return 0;
 }
 

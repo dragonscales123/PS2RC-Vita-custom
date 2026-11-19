@@ -496,6 +496,12 @@ HLE_SCE(_sceCdSetTimeout) { RET(0); }                                     /* _sc
 
 /* ================================================================== libpad: one DualShock 2 on port 0 (build 25: the
    player's controls through hle_plat_pad_read - PSP buttons/stick, host nothing pressed) */
+uint16_t hle_pad_read(uint8_t sticks[4])
+{
+    uint16_t m = hle_plat_pad_read(sticks);
+    if (hle_pack_pad_filter) hle_pack_pad_filter(&m, sticks);
+    return m;
+}
 static uint32_t pad_buttons = 0xFFFF;                         /* active low */
 HLE_SCE(scePadInit) { hle_trace_call("scePadInit", HLE_ADDR(scePadInit), c); RET(1); }
 HLE_SCE(scePadInit2) { RET(1); }                                     /* scePadInit2 */
@@ -509,7 +515,7 @@ HLE_SCE(scePadRead)                                                 /* scePadRea
     memset(d, 0, sizeof d);
     if (ARG(0) != 0 || ARG(1) != 0) { RET(0); return; }
     uint8_t st[4] = {0x80, 0x80, 0x80, 0x80};
-    pad_buttons = ~(uint32_t)hle_plat_pad_read(st) & 0xFFFFu;
+    pad_buttons = ~(uint32_t)hle_pad_read(st) & 0xFFFFu;
     d[0] = 0;
     d[1] = 0x73;
     d[2] = (uint8_t)pad_buttons;

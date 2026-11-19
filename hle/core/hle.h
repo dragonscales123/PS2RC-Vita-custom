@@ -333,6 +333,11 @@ extern uint32_t hle_rtpace_ctr, hle_rtpace_per;
 void hle_pack_rt_sync(void) __attribute__((weak));
 void hle_pack_pace(uint64_t vtime) __attribute__((weak));
 int hle_pack_vblank_pal50(void) __attribute__((weak));
+/* the pad as the game reads it (every pad path: libpad HLE, the IOP runtime's DualShock 2 model): the platform's
+   buttons / sticks (hle_plat_pad_read), then hle_pack_pad_filter if the pack has one (it may replace them: an in-run
+   autopilot drives the game through it; buttons active high, sticks rx ry lx ly) */
+void hle_pack_pad_filter(uint16_t *buttons, uint8_t sticks[4]) __attribute__((weak));
+uint16_t hle_pad_read(uint8_t sticks[4]);
 extern uint64_t hle_stat_vcallms_hle;    /* VCALLMS run by the pack's VU0 micro HLE (counted by the pack) */
 
 /* ------------------------------------------------------------------ boot / options / statistics */
