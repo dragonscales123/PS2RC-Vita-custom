@@ -16,6 +16,7 @@
 #include "hle.h"
 #include "hle_vita_gxm.h"
 #include "hle_prof.h"
+#include "hle_fast.h"                      /* hle_x_opt (x_presentstate) */
 
 #define DISP_W 960
 #define DISP_H 544
@@ -452,6 +453,22 @@ void hle_gxm_present(const SceGxmTexture *game, float x0, float y0, float x1, fl
     sceGxmSetCullMode(hle_gxm_ctx, SCE_GXM_CULL_NONE);
     sceGxmSetFrontDepthFunc(hle_gxm_ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
     sceGxmSetFrontDepthWriteEnable(hle_gxm_ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    /* x_presentstate (--presentstate N, default 1): the screen's scene sets the stencil state itself. The context's
+       state is the pack's last draw's: a stencil test left on (a pack draw with func EQUAL ref 1: FF12's --dstencil /
+       --e4rec, on since --msaa 4 implies --dstencil 2) against this scene's depth-stencil surface (stencil 0 at each
+       scene start) rejects every quad, and the display buffer keeps the picture it held 3 presents before: an old
+       frame shown between new ones whenever a present lands right after such a draw (2026-11-18 "temporal jumps",
+       most often at low frame rates, where presents land inside the next frame's drawing). 0: as before. A pack that
+       caches the stencil state re-sets it after a scene change (FF12: gc_reset) */
+    static int pst = -1;
+    if (pst < 0) pst = hle_x_opt("presentstate", 1);
+    if (pst) {
+        sceGxmSetTwoSidedEnable(hle_gxm_ctx, SCE_GXM_TWO_SIDED_DISABLED);
+        sceGxmSetFrontStencilFunc(hle_gxm_ctx, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
+                                  SCE_GXM_STENCIL_OP_KEEP, 0xFF, 0xFF);
+        sceGxmSetBackStencilFunc(hle_gxm_ctx, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
+                                 SCE_GXM_STENCIL_OP_KEEP, 0xFF, 0xFF);
+    }
     sceGxmSetVertexProgram(hle_gxm_ctx, blit_vp);
     QuadV *q = quad_mem + disp_back * 12;
     quad(q, &black_tex, blit_fp, 0, 0, DISP_W, DISP_H, all);
