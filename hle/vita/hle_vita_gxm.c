@@ -107,13 +107,19 @@ static void shark_log(const char *msg, shark_log_level level, int line)
 
 /* The compiled programs are kept on the memory card (VITA_DATA_DIR/shaders/<hash of the source>.gxp): a shader
    compiled once, in any session, loads from there afterwards (no compile pause, and the compiler is not needed for
-   it). A file that is not a whole program (its own size field, sceGxmProgramCheck) is compiled again. */
+   it). A file that is not a whole program (its own size field, sceGxmProgramCheck) is compiled again.
+   Shipped cache (fix1118b, 2026-11-18): the app's own folder is looked in first (app0:shaders/<hash>.gxp: programs
+   compiled by the Vita's compiler on a test device, packed into the VPK by the build scripts), so a fresh install
+   compiles nothing it ships. The name is the hash of the whole source as compiled (and SHC_TAG, vertex / fragment),
+   so a changed source (a switch that edits it, e.g. --seamcen) has another name and a stale file can never load.
+   Every program NOT found in app0: is logged once ("GXM shc <hash> ux0|compiled"): the list to harvest. */
 #ifndef VITA_DATA_DIR
 #define VITA_DATA_DIR "ux0:data/ps2rc/" HLE_PACK_NAME
 #endif
 #define SHC_DIR VITA_DATA_DIR "/shaders"
+#define SHC_APP "app0:shaders"                      /* (the shipped cache, read-only) */
 #define SHC_TAG "shc1"                              /* (in the hash: a new tag disowns the old files) */
-static unsigned shc_loaded, shc_saved, shc_bad, shc_compiled, shc_failed;
+static unsigned shc_loaded, shc_saved, shc_bad, shc_compiled, shc_failed, shc_app;
 static int shc_dir_made;
 static uint64_t shc_hash(const char *src, int fragment)
 {
@@ -123,14 +129,15 @@ static uint64_t shc_hash(const char *src, int fragment)
     for (const char *t = src; *t; t++) h = (h ^ (uint8_t)*t) * 0x100000001b3ull;
     return h;
 }
-static void shc_path(char *path, size_t n, uint64_t h)
+static void shc_path_in(char *path, size_t n, const char *dir, uint64_t h)
 {
-    snprintf(path, n, SHC_DIR "/%016llx.gxp", (unsigned long long)h);
+    snprintf(path, n, "%s/%016llx.gxp", dir, (unsigned long long)h);
 }
-static SceGxmProgram *shc_load(uint64_t h)
+static void shc_path(char *path, size_t n, uint64_t h) { shc_path_in(path, n, SHC_DIR, h); }
+static SceGxmProgram *shc_load_in(const char *dir, uint64_t h)
 {
     char path[256];
-    shc_path(path, sizeof path, h);
+    shc_path_in(path, sizeof path, dir, h);
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     SceGxmProgram *p = NULL;
@@ -143,12 +150,20 @@ static SceGxmProgram *shc_load(uint64_t h)
     fclose(f);
     if (p && got == (size_t)n) {                     /* (the compiler's output can be longer than the program) */
         psz = sceGxmProgramGetSize(p);
-        if (psz >= 32 && psz <= (uint32_t)n && (chk = sceGxmProgramCheck(p)) >= 0) { shc_loaded++; return p; }
+        if (psz >= 32 && psz <= (uint32_t)n && (chk = sceGxmProgramCheck(p)) >= 0) return p;
     }
     free(p);
     if (shc_bad++ < 4) LOG("GXM: shader cache file %s is not a whole program (file %ld bytes, read %u, program size %u, "
                            "check %08x): compiled again\n", path, n, (unsigned)got, (unsigned)psz, (unsigned)chk);
     return NULL;
+}
+static SceGxmProgram *shc_load(uint64_t h)
+{
+    SceGxmProgram *p = shc_load_in(SHC_APP, h);
+    if (p) { shc_app++; shc_loaded++; return p; }
+    p = shc_load_in(SHC_DIR, h);
+    if (p) { shc_loaded++; LOG("GXM shc %016llx ux0\n", (unsigned long long)h); }
+    return p;
 }
 static void shc_save(uint64_t h, const SceGxmProgram *p, uint32_t size)
 {
@@ -193,6 +208,7 @@ SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
         shc_compiled++;
         uint32_t psz = sceGxmProgramGetSize(copy);
         shc_save(h, copy, psz >= 32 && psz <= size ? psz : size);
+        LOG("GXM shc %016llx compiled\n", (unsigned long long)h);
     }
     else { shc_failed++; LOG("GXM: the %s shader (%s) did not compile\n", what, fragment ? "fragment" : "vertex"); }
     hle_plat_log_flush();
@@ -201,8 +217,8 @@ SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
 
 void hle_gxm_shader_stats(void)
 {
-    LOG("GXM shader cache: loaded %u, compiled %u (saved %u), failed %u, bad files %u\n", shc_loaded, shc_compiled,
-        shc_saved, shc_failed, shc_bad);
+    LOG("GXM shader cache: loaded %u (shipped %u), compiled %u (saved %u), failed %u, bad files %u\n", shc_loaded, shc_app,
+        shc_compiled, shc_saved, shc_failed, shc_bad);
 }
 
 SceGxmShaderPatcherId hle_gxm_register(const SceGxmProgram *p)
