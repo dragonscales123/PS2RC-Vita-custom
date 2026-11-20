@@ -47,4 +47,15 @@ void hle_rtclock_sync(void);                  /* hle_time_charge (hle_rtpace_mod
 void hle_rtclock_start(void);                 /* the platform, after its options: logs, sets hle_rtpace_mode */
 void hle_rtclock_report(void);                /* end of run */
 
+/* --ffwd N (core, host and Vita; default 0 = off): hold-to-fast-forward. The core only says WHEN: while the platform's
+ * fast-forward key is held (Vita: --ffwdkey SRC, hle_vita_pad.c; the key is then no longer a game button) or inside a
+ * scripted range (--ffwd-at F0-F1,...: VBlank numbers, for replays and tests; the replay files carry game buttons only),
+ * hle_ffwd_now() returns N, else 0. The game pack decides HOW (FF12: N logic steps per rendered frame, pack_main.c);
+ * without pack support nothing happens. Off: no key reserved, nothing read, hle_ffwd_now() = 0. */
+extern int hle_ffwd_rate;                     /* --ffwd N */
+extern volatile int hle_ffwd_held;            /* the platform: the fast-forward key is held now */
+int hle_ffwd_arg(int argc, char **argv, int *i);   /* --ffwd, --ffwd-at: 1 when argv[*i] was one (*i at its last word) */
+int hle_ffwd_now(void);                       /* N while held / in a scripted range, else 0 (any thread) */
+int hle_ffwd_opt(void);                       /* N (the option; 0 = off) */
+
 #endif

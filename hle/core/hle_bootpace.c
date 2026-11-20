@@ -7,6 +7,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "hle.h"
 #include "hle_plat.h"
 #include "hle_fast.h"
@@ -188,4 +189,42 @@ void hle_bootpace_pace(uint64_t vtime)
 #endif
     if (!mode || done || hle_mainloop_iters) return;
     forgive((uint64_t)(mode == 1 ? o_lag_ms : o_max_ms) * 1000u, cyc_to_us(vtime));
+}
+
+/* --ffwd (hle_bootpace.h): hold-to-fast-forward, the core's part (when; the pack does the how) */
+int hle_ffwd_rate;
+volatile int hle_ffwd_held;
+#define FFWD_MAX_AT 32
+static struct { uint64_t f0, f1; } ffwd_at[FFWD_MAX_AT];
+static int n_ffwd_at;
+int hle_ffwd_arg(int argc, char **argv, int *i)
+{
+    if (*i + 1 >= argc) return 0;
+    const char *a = argv[*i], *v = argv[*i + 1];
+    if (!strcmp(a, "--ffwd")) {
+        hle_ffwd_rate = atoi(v);
+        if (hle_ffwd_rate < 0) hle_ffwd_rate = 0;
+        if (hle_ffwd_rate > 8) hle_ffwd_rate = 8;
+    } else if (!strcmp(a, "--ffwd-at")) {
+        for (const char *s = v; *s && n_ffwd_at < FFWD_MAX_AT;) {
+            unsigned long long f0, f1;
+            int n = 0;
+            if (sscanf(s, "%llu-%llu%n", &f0, &f1, &n) != 2) break;
+            ffwd_at[n_ffwd_at].f0 = f0, ffwd_at[n_ffwd_at].f1 = f1, n_ffwd_at++;
+            s += n;
+            if (*s == ',') s++;
+        }
+    } else return 0;
+    (*i)++;
+    return 1;
+}
+int hle_ffwd_opt(void) { return hle_ffwd_rate; }
+int hle_ffwd_now(void)
+{
+    if (hle_ffwd_rate <= 0) return 0;
+    if (hle_ffwd_held) return hle_ffwd_rate;
+    uint64_t f = hle_frame;
+    for (int k = 0; k < n_ffwd_at; k++)
+        if (f >= ffwd_at[k].f0 && f < ffwd_at[k].f1) return hle_ffwd_rate;
+    return 0;
 }

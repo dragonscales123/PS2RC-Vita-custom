@@ -10,6 +10,7 @@
  * Outputs there: run.log (the core's log) and results.txt (the timing summary). The screen shows a status block:
  * real time, game (virtual) time, their ratio over the last 10 s and the whole run, vblanks per second.
  * Options in args.txt: --max-seconds N, --max-frames N, --verbose N, --pad T0-T1:MASK[@XX,YY],..., --paced [1|0], --pacelag MS, --rtclock 0|1, --rtclockmax MS,
+ *   --ffwd N / --ffwd-at F0-F1,... / --ffwdkey SRC (hold-to-fast-forward: hle_bootpace.h, hle_vita_pad.c),
  * --no-idle-skip, --mainloop-limit N, --clock MHZ (CPU, default 444); the input (hle_vita_pad.c): --input
  * script|live|mix (default: script with --pad, else live), --no-live-pad (= --input script), --pad-map SRC=PS2,...,
  * --deadzone N, --stick-mode wide|analog. Without a --pad script the Vita's controls play and there is no run time
@@ -889,6 +890,7 @@ static void read_args(void)
         else if (!strcmp(a, "--pacelag") && v) pace_lag_ms = atoi(argv[++i]), pacelag_set = 1;
         else if (!strcmp(a, "--rtclock") && v) hle_rtclock_on = atoi(argv[++i]);          /* hle_bootpace.h */
         else if (!strcmp(a, "--rtclockmax") && v) hle_rtclock_max_ms = atoi(argv[++i]);
+        else if (hle_ffwd_arg(argc, argv, &i)) ;                   /* --ffwd N, --ffwd-at (hle_bootpace.h) */
         else if (!strcmp(a, "--presentstate") && v) hle_x_set("presentstate", atoi(argv[++i]));   /* x_presentstate: hle_vita_gxm.c */
         else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */
         else if (!strcmp(a, "--osdshift") && v) osd_shift = atoi(argv[++i]);              /* OLED: text moved, dimmed */

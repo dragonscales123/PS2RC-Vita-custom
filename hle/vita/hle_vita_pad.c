@@ -28,6 +28,10 @@
  * front bars then do nothing. --pad-map after it still changes any zone.
  * --deadzone N (stick dead zone, 0-100 of 128, default 24), --stick-mode wide|analog (sceCtrl sampling mode, default
  * wide = SCE_CTRL_MODE_ANALOG_WIDE).
+ * --ffwdkey SRC (with the core's --ffwd N > 0 and live input; default FTR: the front-touch right bar's upper half,
+ * which does nothing with --rear-lr 1, held by the right thumb while the left one walks): that source becomes the
+ * hold-to-fast-forward key (hle_bootpace.h hle_ffwd_held) and is no longer a game button (without --rear-lr, FTR
+ * was R2: pick another key, e.g. --ffwdkey FTL / RBR / SELECT). With --ffwd 0 nothing is reserved.
  * Pressure-sensitive buttons: the IOP runtime's DualShock 2 model reports 0xFF for a pressed button in pressure mode
  * (0x79) - the Vita's buttons are digital.
  */
@@ -39,6 +43,7 @@
 #include <string.h>
 #include "hle.h"
 #include "hle_vita_pad.h"
+#include "hle_bootpace.h"                                     /* --ffwd: hle_ffwd_rate, hle_ffwd_held */
 
 #define PS2_SELECT   0x0001u
 #define PS2_L3       0x0002u
@@ -59,6 +64,8 @@
 
 enum { IN_DEFAULT, IN_SCRIPT, IN_LIVE, IN_MIX };
 static int in_mode = IN_DEFAULT, dead = 24, wide = 1, live_on, invert_rs, rear_lr;
+static int ffwd_key = -1;                                     /* --ffwdkey: the source (S_*), -1 = none */
+static char ffwd_key_name[16] = "FTR";
 
 /* ------------------------------------------------------------------ the --pad script (as the host's) */
 #define MAX_PAD_EV 256
@@ -188,7 +195,7 @@ static void touch_init(void)
             panel[p].y0, panel[p].h);
     }
     for (int k = S_RTL; k <= S_RBR; k++)
-        if (src_map[k]) touch_rear = 1;
+        if (src_map[k] || ffwd_key == k) touch_rear = 1;
     int front = src_map[S_FTL] | src_map[S_FBL] | src_map[S_FTR] | src_map[S_FBR];
     (void)front;                                              /* the front panel always: a tap on the picture */
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
@@ -256,6 +263,7 @@ static uint16_t live_read(uint8_t sticks[4])
         SceCtrlData d;
         memset(&d, 0, sizeof d);
         m = 0;
+        unsigned held_all = 0;
         int n = sceCtrlPeekBufferPositive(0, buf, 64);
         if (n > 0) {
             uint64_t newest = 0;
@@ -265,6 +273,7 @@ static uint16_t live_read(uint8_t sticks[4])
                 if (buf[j].timeStamp >= newest) { newest = buf[j].timeStamp; d = buf[j]; }
             }
             held |= d.buttons;                                /* (the newest sample at least) */
+            held_all = held;
             last_ts = newest;
             for (int k = 0; k < S_FTL; k++)
                 if (held & src_vita[k]) m |= src_map[k];
@@ -276,6 +285,15 @@ static uint16_t live_read(uint8_t sticks[4])
         unsigned z = touch_zones();
         for (int k = 0; k < 8; k++)
             if (z >> k & 1) m |= src_map[S_FTL + k];
+        if (ffwd_key >= 0) {                                  /* --ffwdkey (the key is not a game button) */
+            int ff = ffwd_key < S_FTL ? (n > 0 && (held_all & src_vita[ffwd_key]) != 0) : (int)(z >> (ffwd_key - S_FTL) & 1);
+            static unsigned ff_logged;
+            if (ff != hle_ffwd_held && ff_logged < 200) {
+                ff_logged++;
+                LOG("pad: fast-forward %s (frame %llu)\n", ff ? "held" : "released", (unsigned long long)hle_frame);
+            }
+            hle_ffwd_held = ff;
+        }
         static uint16_t last;
         static unsigned logged;
         if (m != last && m && logged < 400) {
@@ -420,6 +438,7 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
         (*i)++;
         return 1;
     }
+    if (!strcmp(a, "--ffwdkey")) { snprintf(ffwd_key_name, sizeof ffwd_key_name, "%s", v); (*i)++; return 1; }
     if (!strcmp(a, "--invert-rs")) { invert_rs = atoi(v) & 3; (*i)++; return 1; }
     if (!strcmp(a, "--pad")) pad_script(v);
     else if (!strcmp(a, "--input")) {
@@ -455,6 +474,16 @@ int hle_vita_pad_setup(void)
         in_mode == IN_MIX ? ", then the Vita's controls" : "");
     if (in_mode == IN_MIX) LOG("pad: mix: the script until %.3f s of game time, then the Vita's controls\n", script_end);
     if (!live_on) return 0;
+    if (hle_ffwd_rate > 0) {                          /* --ffwd: reserve the key (after --rear-lr / --pad-map) */
+        for (int k = 0; k < N_SRC; k++)
+            if (word_eq(ffwd_key_name, strlen(ffwd_key_name), src_name[k])) ffwd_key = k;
+        if (ffwd_key < 0) LOG("pad: --ffwdkey %s: not a source name (fast-forward key off)\n", ffwd_key_name);
+        else {
+            LOG("pad: fast-forward x%d while %s is held (was a game button: %04x; now none)\n", hle_ffwd_rate,
+                src_name[ffwd_key], src_map[ffwd_key]);
+            src_map[ffwd_key] = 0;
+        }
+    }
     int r = sceCtrlSetSamplingMode(wide ? SCE_CTRL_MODE_ANALOG_WIDE : SCE_CTRL_MODE_ANALOG);
     touch_init();
     char line[512];
