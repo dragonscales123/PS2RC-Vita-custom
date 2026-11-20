@@ -87,6 +87,8 @@ typedef struct AudioStretch {
     int16_t dm_c[(2u * AS_SEEK + AS_CORR) / AS_DEC + 1];   /* coarse search: decimated mono of the candidates */
     int16_t dm_t[AS_CORR / AS_DEC];                        /* ... and of the natural continuation */
     AsStats st;
+    int seek_first;                     /* 1: the coarse search starts from the candidate nearest the natural
+                                           continuation (a tight early-exit bound; the same result: ties to the first) */
 } AudioStretch;
 
 /* target_frames: the fill kept ahead (latency); smax_q16: largest stretch (e.g. 4 x AS_ONE) */

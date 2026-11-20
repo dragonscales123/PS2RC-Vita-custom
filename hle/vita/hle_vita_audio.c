@@ -152,7 +152,7 @@ static void idle_mark(void);
 
 /* --sndoutmask M: the output thread's cores (priority 0x40, above every emulator thread) apart from the mixer's; 0 = the
    mixer's mask (as before) */
-static int snd_out_mask;
+static int snd_out_mask, snd_seek_first;
 int hle_vita_snd_arg(int argc, char **argv, int *i)
 {
     const char *a = argv[*i];
@@ -177,6 +177,7 @@ int hle_vita_snd_arg(int argc, char **argv, int *i)
     else if (!strcmp(a, "--sndmask")) hle_vita_snd_mask = (int)strtol(argv[++*i], NULL, 0);
     else if (!strcmp(a, "--sndback")) hle_vita_snd_back = (uint32_t)atoi(argv[++*i]);
     else if (!strcmp(a, "--sndboost")) hle_vita_snd_boost = (int)strtol(argv[++*i], NULL, 0);
+    else if (!strcmp(a, "--sndseek")) snd_seek_first = atoi(argv[++*i]);   /* A4: audio_stretch seek_first */
     else if (!strcmp(a, "--sndoutmask")) snd_out_mask = (int)strtol(argv[++*i], NULL, 0);
     else return 0;
     return 1;
@@ -192,6 +193,7 @@ void hle_vita_audio_init(void)
     as_ring_init(&A.ring, buf, RING_FRAMES);
     as_init(&A.st, &A.ring, hle_vita_snd_opt == 2 ? AS_GAP : AS_STRETCH, (uint32_t)hle_vita_snd_lat_ms * RATE / 1000u,
             4u * AS_ONE);
+    A.st.seek_first = snd_seek_first;
     A.port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_MAIN, AS_HOP, RATE, SCE_AUDIO_OUT_MODE_STEREO);
     if (A.port < 0) {
         LOG("VITA snd: sceAudioOutOpenPort(MAIN, %u, %u Hz) failed %08x: off\n", AS_HOP, RATE, (unsigned)A.port);

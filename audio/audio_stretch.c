@@ -118,6 +118,42 @@ static uint32_t seek_best(AudioStretch *a, uint32_t nom, uint32_t tgt)
     for (uint32_t i = 0; i < AS_NT; i++) a->dm_t[i] = (int16_t)mono(r, tgt + i * AS_DEC);
     for (uint32_t i = 0; i < AS_NC + AS_NT; i++) a->dm_c[i] = (int16_t)mono(r, lo + i * AS_DEC);
     uint32_t best_j = AS_SEEK / AS_DEC, best = 0xFFFFFFFFu;
+    if (a->seek_first) {
+        /* the candidate nearest tgt first (the previous grain's continuation: often a near-perfect match), then all
+           in order: candidate j wins on a smaller sum, or an equal one at a smaller j; partial sums only grow, so a
+           candidate stops once it can no longer win - the same choice as the plain loop (first minimum) */
+        uint32_t off = tgt - lo, j0 = (off + AS_DEC / 2u) / AS_DEC;
+        if (off > 0x80000000u) j0 = 0;
+        if (j0 >= AS_NC) j0 = AS_NC - 1u;
+        uint32_t sum = 0;
+        const int16_t *c = a->dm_c + j0;
+        for (uint32_t i = 0; i < AS_NT; i++) {
+            int32_t d = (int32_t)c[i] - (int32_t)a->dm_t[i];
+            sum += (uint32_t)(d < 0 ? -d : d);
+        }
+        a->st.seek_coarse += AS_NT;
+        best = sum, best_j = j0;
+        for (uint32_t j = 0; j < AS_NC; j++) {
+            if (j == j0) continue;
+            const int16_t *cj = a->dm_c + j;
+            uint32_t sj = 0, i;
+            if (j < best_j) {
+                for (i = 0; i < AS_NT && sj <= best; i++) {
+                    int32_t d = (int32_t)cj[i] - (int32_t)a->dm_t[i];
+                    sj += (uint32_t)(d < 0 ? -d : d);
+                }
+                a->st.seek_coarse += i;
+                if (sj <= best) { best = sj; best_j = j; }
+            } else {
+                for (i = 0; i < AS_NT && sj < best; i++) {
+                    int32_t d = (int32_t)cj[i] - (int32_t)a->dm_t[i];
+                    sj += (uint32_t)(d < 0 ? -d : d);
+                }
+                a->st.seek_coarse += i;
+                if (sj < best) { best = sj; best_j = j; }
+            }
+        }
+    } else
     for (uint32_t j = 0; j < AS_NC; j++) {
         uint32_t sum = 0;
         const int16_t *c = a->dm_c + j;
