@@ -363,9 +363,12 @@ void hle_vita_thr_note(const char *name, SceUID th)
 {
     if (th >= 0 && hle_vita_thr_n < 16) { hle_vita_thr_id[hle_vita_thr_n] = th; hle_vita_thr_name[hle_vita_thr_n] = name; hle_vita_thr_n++; }
 }
-/* the core's worker thread (x_iopcore1 1, hle_iop_rt.c): core 1, one step below the graphics threads (the pack's VIF1 /
-   GS at 0x10000108): it takes VIF1's idle time, never the game thread's; --iopc1prio / --iopc1mask change that */
-static int iopc1_prio = 0x10000109, iopc1_mask = SCE_KERNEL_CPU_MASK_USER_1;
+/* the core's worker thread (x_iopcore1 1, hle_iop_rt.c): any of cores 0-2, one step above the graphics threads (the
+   pack's VIF1 / GS at 0x10000108) and below the game thread (0x10000100): it takes an idle core (core 0 while the game
+   thread waits) or preempts VIF1 / GS for its ~0.5-1.5 ms a vblank. Pinned to core 1 below VIF1 it starved (g5d: the
+   game thread waited 4.6 ms a step, 75.4 -> 68.3 %); core 1 above VIF1: 72.9 %; cores 0-2 above: 75.1 %.
+   --iopc1prio / --iopc1mask change it */
+static int iopc1_prio = 0x10000107, iopc1_mask = SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2;
 static void (*worker_fn)(void);
 /* the worker's coroutine stacks (the IOP threads) are carved from ITS stack, like the game thread's: system calls from
    a stack outside the calling thread's own crash or hang (the first x_iopcore1 device runs hung at the first step) */
@@ -1068,6 +1071,7 @@ static void read_args(void)
         else if (!strcmp(a, "--gpuprobe") && v) hle_x_set("gpuprobe", atoi(argv[++i]));   /* hle_vita_gxm.c: GPUPROBE lines */
         else if (!strcmp(a, "--presentstate") && v) hle_x_set("presentstate", atoi(argv[++i]));   /* x_presentstate: hle_vita_gxm.c */
         else if (!strcmp(a, "--iopc1") && v) hle_x_set("iopcore1", atoi(argv[++i]));   /* x_iopcore1: core hle_iop_rt.c */
+        else if ((!strcmp(a, "--iopc1delay") || !strcmp(a, "--iopc1spin")) && v) hle_x_set(a + 2, atoi(argv[++i]));   /* x_iopc1delay / x_iopc1spin */
         else if (!strcmp(a, "--iopc1prio") && v) iopc1_prio = (int)strtol(argv[++i], NULL, 0);   /* its thread's priority */
         else if (!strcmp(a, "--iopc1mask") && v) iopc1_mask = (int)strtol(argv[++i], NULL, 0);   /* its CPU affinity */
         else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */

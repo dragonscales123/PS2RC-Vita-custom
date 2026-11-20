@@ -265,6 +265,15 @@ static uint32_t c1_delay_us;                          /* x_iopc1delay: game us f
 static uint64_t c1_touch_before, c1_late_start, c1_sync_n, c1_sync_us;
 #define C1_LD(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define C1_ST(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#if defined(__arm__) || defined(__aarch64__)
+#define C1_PAUSE() __asm__ volatile("yield")
+#elif defined(__x86_64__) || defined(__i386__)
+#define C1_PAUSE() __asm__ volatile("pause")
+#else
+#define C1_PAUSE() do { } while (0)
+#endif
+static uint64_t c1_now(void) { return (uint64_t)(hle_host_seconds() * 1e6); }   /* (raw: the pacing clock moves) */
+static uint32_t c1_spin_us;                           /* x_iopc1spin: both sides spin this long before they sleep */
 static void c1_join(int why);
 static void c1_sync(void (*fn)(void *), void *arg);
 static void c1_init(void);   /* x_iopcore1 1: run fn on the worker, wait (the IOP's stacks are its) */
@@ -311,7 +320,8 @@ static void c1_service(int kind, uint32_t a, void *p, uint32_t n)
     c1_svc_n = n;
     C1_ST(&c1_state, J_SVC);
     hle_plat_sema_signal(c1_sem_done);
-    hle_plat_sema_wait(c1_sem_work);
+    do hle_plat_sema_wait(c1_sem_work);               /* (until the game thread served it: the semaphore may hold spare */
+    while (C1_LD(&c1_state) != J_RUN);                /* counts of requests the worker took while spinning) */
 }
 
 static void ee_write(void *user, uint32_t a, const void *src, uint32_t n)
@@ -561,6 +571,7 @@ static void c1_init(void)
     c1_mode = hle_x_opt("iopcore1", 0);
     if (c1_mode <= 0) { c1_mode = 0; return; }
     c1_delay_us = (uint32_t)hle_x_opt("iopc1delay", 500);
+    c1_spin_us = (uint32_t)hle_x_opt("iopc1spin", 200);
     c1_wbuf = malloc(C1_WBUF);
     c1_lbuf = malloc(C1_LBUF);
     if (!c1_wbuf || !c1_lbuf) { LOG("IOP core1: no memory: off\n"); c1_mode = 0; return; }
@@ -581,9 +592,9 @@ static void c1_init(void)
 
 static void c1_run(void)
 {
-    uint64_t t0 = hle_plat_pace_now_us();
+    uint64_t t0 = c1_now();
     iop_rt_vblank_(c1_target, c1_hz);
-    uint64_t d = hle_plat_pace_now_us() - t0;
+    uint64_t d = c1_now() - t0;
     c1_busy_us += d;
     if (d > c1_busy_max) c1_busy_max = d;
 }
@@ -592,26 +603,35 @@ static void c1_worker(void)
 {
     for (;;) {
         hle_plat_sema_wait(c1_sem_work);
-        int st = C1_LD(&c1_state);
-        if (st == J_CALL) {
-            c1_sync_on = 1;
-            c1_call_fn(c1_call_arg);
-            c1_sync_on = 0;
+        for (;;) {                                    /* (a request seen while spinning leaves a spare count: harmless) */
+            int st = C1_LD(&c1_state);
+            if (st == J_CALL) {
+                c1_sync_on = 1;
+                c1_call_fn(c1_call_arg);
+                c1_sync_on = 0;
+            } else if (st == J_RUN) {
+                c1_on_worker = 1;
+                c1_run();
+                c1_on_worker = 0;
+            } else break;
             C1_ST(&c1_state, J_DONE);
             hle_plat_sema_signal(c1_sem_done);
-            continue;
+            /* the next request often follows at once (the RPC burst after a vblank): spin a little before sleeping */
+            uint64_t t0 = c1_now();
+            unsigned k = 0;
+            for (;;) {
+                C1_PAUSE();
+                int s2 = C1_LD(&c1_state);
+                if (s2 == J_CALL || s2 == J_RUN) break;
+                if ((++k & 63u) == 0 && c1_now() - t0 >= c1_spin_us) { s2 = -1; break; }
+            }
+            if (C1_LD(&c1_state) != J_CALL && C1_LD(&c1_state) != J_RUN) break;
         }
-        if (st != J_RUN) continue;
-        c1_on_worker = 1;
-        c1_run();
-        c1_on_worker = 0;
-        C1_ST(&c1_state, J_DONE);
-        hle_plat_sema_signal(c1_sem_done);
     }
 }
 
 static uint64_t c1_last_vbl_vt;
-static void c1_touch_dbg(const char *what, uint32_t a, uint32_t b)
+static void c1_touch_dbg(const char *what, uint32_t a, uint32_t b)   /* (debug, host env S10_TOUCH=<frame>) */
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("S10_TOUCH"); on = e ? atoi(e) : 0; }
@@ -623,14 +643,18 @@ static void c1_touch_dbg(const char *what, uint32_t a, uint32_t b)
 static void c1_sync(void (*fn)(void *), void *arg)
 {
     if (c1_mode != 1) { fn(arg); return; }
-    uint64_t t0 = hle_plat_pace_now_us();
+    uint64_t t0 = c1_now();
     c1_call_fn = fn;
     c1_call_arg = arg;
     C1_ST(&c1_state, J_CALL);
     hle_plat_sema_signal(c1_sem_work);
+    for (unsigned k = 0; C1_LD(&c1_state) != J_DONE;) {   /* (spin first: a sleep costs a cross-core wake-up) */
+        C1_PAUSE();
+        if ((++k & 63u) == 0 && c1_now() - t0 >= c1_spin_us) break;
+    }
     hle_plat_sema_wait(c1_sem_done);
     c1_sync_n++;
-    c1_sync_us += hle_plat_pace_now_us() - t0;
+    c1_sync_us += c1_now() - t0;
 }
 
 /* the queued step starts (its fixed game time, or earlier: the next vblank came first) */
@@ -675,7 +699,7 @@ static void c1_join(int why)
         c1_in_job = 0;
         return;
     }
-    uint64_t t0 = hle_plat_pace_now_us();
+    uint64_t t0 = c1_now();
     int late = C1_LD(&c1_state) != J_DONE;
     for (;;) {
         hle_plat_sema_wait(c1_sem_done);
@@ -692,7 +716,7 @@ static void c1_join(int why)
     }
     c1_in_job = 0;
     if (late) {
-        uint64_t d = hle_plat_pace_now_us() - t0;
+        uint64_t d = c1_now() - t0;
         c1_waits++;
         c1_wait_us += d;
         if (d > c1_wait_max) c1_wait_max = d;
