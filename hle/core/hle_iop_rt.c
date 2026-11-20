@@ -105,11 +105,11 @@ static int disc_lookup(void *user, const char *path, uint32_t *lsn, uint32_t *si
     return hle_disc_lookup(path, lsn, size) ? 0 : -1;
 }
 
-static int c1_in_job;
+static int c1_in_job, c1_sync_on;
 static int disc_read(void *user, uint32_t lsn, uint32_t nsect, void *dst)
 {
     (void)user;
-    return c1_in_job ? hle_disc_read_lsn_quiet(lsn, nsect, dst) : hle_disc_read_lsn(lsn, nsect, dst);
+    return (c1_in_job || c1_sync_on) ? hle_disc_read_lsn_quiet(lsn, nsect, dst) : hle_disc_read_lsn(lsn, nsect, dst);
 }
 
 /* ------------------------------------------------------------------ sound: the SPU2 voice model (hle_spu2.c) */
@@ -240,7 +240,7 @@ static int c1_mode;                                   /* 0 off, 1 worker thread,
 static int c1_pending;                                /* a job is queued / running (game thread's view) */
                                                       /* c1_in_job (above disc_read): the running vblank step is a job: pad snapshot, quiet disc */
 static int c1_on_worker;                              /* ... and it runs on the worker: EE access through services */
-enum { J_IDLE, J_RUN, J_SVC, J_DONE };
+enum { J_IDLE, J_RUN, J_SVC, J_DONE, J_CALL };
 static int c1_state;                                  /* worker handshake (acquire / release) */
 enum { SVC_FLUSH = 1, SVC_READ, SVC_WRITE };
 static int c1_svc_kind;
@@ -262,10 +262,15 @@ static uint64_t c1_wr_n, c1_wr_bytes, c1_svc_n_[4], c1_ee_gap[8], c1_pad_samples
 static uint64_t c1_submit_vt;                         /* hle_vtime when the job was queued */
 static int c1_due;                                    /* step queued at the vblank, not started yet */
 static uint32_t c1_delay_us;                          /* x_iopc1delay: game us from the vblank to the start */
-static uint64_t c1_touch_before, c1_late_start;
+static uint64_t c1_touch_before, c1_late_start, c1_sync_n, c1_sync_us;
 #define C1_LD(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define C1_ST(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 static void c1_join(int why);
+static void c1_sync(void (*fn)(void *), void *arg);
+static void c1_init(void);   /* x_iopcore1 1: run fn on the worker, wait (the IOP's stacks are its) */
+                                                      /* c1_sync_on (above disc_read): the worker runs a synchronous call, the game thread is blocked */
+static void (*c1_call_fn)(void *);
+static void *c1_call_arg;
 static uint32_t c1_why_sid = 0xFFFF, c1_why_fno;   /* (debug: who joins early) */
 static struct { uint32_t sid, fno; uint64_t n, gap; } c1_who[16];
 
@@ -418,6 +423,7 @@ void hle_iop_rt_init(void)
         LOG("IOP: runtime not created\n");
         return;
     }
+    c1_init();                                        /* (before any load: under x_iopcore1 1 the worker runs them) */
     LOG("IOP runtime: %d translated module(s) available:", n);
     for (int i = 0; i < n; i++) LOG(" %s (%s)", hle_iop_modules[i].file, hle_iop_modules[i].mod->name);
     LOG("\n");
@@ -443,6 +449,19 @@ static const HleIopModuleEntry *find_module(const char *path)
     return NULL;
 }
 
+/* the bodies of a module load and an RPC (on the worker under x_iopcore1 1, else here) */
+static void c1_load_body(void *a)
+{
+    struct { const IopModule *m; int argc; const char **argv; int r; } *la = a;
+    la->r = iop_rt_load(rt, la->m, la->argc, la->argv, IOP_START_PRIO);
+    iop_rt_run(rt);
+}
+static void c1_call_body(void *a)
+{
+    struct { uint32_t sid, fno; const void *send; uint32_t ssize; void *recv; uint32_t rsize; int r; } *ca = a;
+    ca->r = iop_rt_sif_call(rt, ca->sid, ca->fno, ca->send, ca->ssize, ca->recv, ca->rsize);
+}
+
 int hle_iop_rt_load(const char *path, uint32_t arglen, const char *args, int *result)
 {
     const HleIopModuleEntry *e = rt ? find_module(path) : NULL;
@@ -465,8 +484,9 @@ int hle_iop_rt_load(const char *path, uint32_t arglen, const char *args, int *re
     }
     c1_join(1);
     if (!c1_mode) sync_time();
-    int r = iop_rt_load(rt, e->mod, argc, argv, IOP_START_PRIO);
-    iop_rt_run(rt);
+    struct { const IopModule *m; int argc; const char **argv; int r; } la = {e->mod, argc, argv, 0};
+    c1_sync(c1_load_body, &la);
+    int r = la.r;
     n_loaded++;
     if (idx < 32 && r == 0) loaded[idx] = 1;          /* RESIDENT_END */
     LOG("IOP: loaded %s (%s, md5 %s) argc %d -> start result %d\n", e->file, e->mod->name, e->mod->md5, argc, r);
@@ -480,7 +500,10 @@ int hle_iop_rt_call(uint32_t sid, uint32_t fno, const void *send, uint32_t ssize
     c1_why_sid = sid; c1_why_fno = fno;
     c1_join(1);
     if (!c1_mode) sync_time();                        /* (x_iopcore1: the clock moves in the steps only) */
-    int r = iop_rt_sif_call(rt, sid, fno, send, ssize, recv, rsize);
+    struct { uint32_t sid, fno; const void *send; uint32_t ssize; void *recv; uint32_t rsize; int r; } ca =
+        {sid, fno, send, ssize, recv, rsize, 0};
+    c1_sync(c1_call_body, &ca);
+    int r = ca.r;
     /* the IOP clock moved while the EE waited for the answer: the EE spent that time blocked in the call */
     uint64_t now = iop_rt_now_us(rt);
     if (now > iop_us) {
@@ -569,7 +592,16 @@ static void c1_worker(void)
 {
     for (;;) {
         hle_plat_sema_wait(c1_sem_work);
-        if (C1_LD(&c1_state) != J_RUN) continue;
+        int st = C1_LD(&c1_state);
+        if (st == J_CALL) {
+            c1_sync_on = 1;
+            c1_call_fn(c1_call_arg);
+            c1_sync_on = 0;
+            C1_ST(&c1_state, J_DONE);
+            hle_plat_sema_signal(c1_sem_done);
+            continue;
+        }
+        if (st != J_RUN) continue;
         c1_on_worker = 1;
         c1_run();
         c1_on_worker = 0;
@@ -586,6 +618,19 @@ static void c1_touch_dbg(const char *what, uint32_t a, uint32_t b)
     if (on && hle_frame >= (uint64_t)on && hle_frame < (uint64_t)on + 12)
         LOG("S10T f%llu %s %08x %08x age %.1f us%s\n", (unsigned long long)hle_frame, what, a, b,
             (double)(hle_vtime - c1_last_vbl_vt) * 1e6 / EE_HZ, c1_due ? "" : " (step started)");
+}
+
+static void c1_sync(void (*fn)(void *), void *arg)
+{
+    if (c1_mode != 1) { fn(arg); return; }
+    uint64_t t0 = hle_plat_pace_now_us();
+    c1_call_fn = fn;
+    c1_call_arg = arg;
+    C1_ST(&c1_state, J_CALL);
+    hle_plat_sema_signal(c1_sem_work);
+    hle_plat_sema_wait(c1_sem_done);
+    c1_sync_n++;
+    c1_sync_us += hle_plat_pace_now_us() - t0;
 }
 
 /* the queued step starts (its fixed game time, or earlier: the next vblank came first) */
@@ -680,7 +725,6 @@ void hle_iop_rt_vblank(void)
         pinit = 1;
         ioprof = hle_x_opt("ioprof", 0) > 0;
         if (ioprof) iop_rt_prof_clock = hle_plat_pace_now_us;
-        c1_init();
     }
     if (c1_mode) { c1_vblank(); return; }
     uint64_t target = hle_vtime * 1000000ull / EE_HZ;
@@ -765,12 +809,13 @@ void hle_iop_rt_report(void)
         LOG("IOP core1: x_iopcore1 %d: %llu jobs, joined at the next vblank %llu / earlier by the EE (RPC, SIF DMA, load, "
             "heap) %llu; the game thread waited at %llu joins, %.3f s (%.1f us a job, max %llu us); job time %.1f us a job "
             "(max %llu us); EE writes buffered %llu (%llu bytes), services: flush %llu read %llu write %llu; log lines "
-            "lost %u; pad samples %llu; EE calls before the step started %llu; steps started by the next vblank %llu\n", c1_mode, (unsigned long long)c1_jobs, (unsigned long long)c1_join_vbl,
+            "lost %u; pad samples %llu; EE calls before the step started %llu; steps started by the next vblank %llu; calls run on the worker %llu (%.1f us each, hand-over included)\n", c1_mode, (unsigned long long)c1_jobs, (unsigned long long)c1_join_vbl,
             (unsigned long long)c1_join_ee, (unsigned long long)c1_waits, (double)c1_wait_us / 1e6, c1_wait_us / nj,
             (unsigned long long)c1_wait_max, c1_busy_us / nj, (unsigned long long)c1_busy_max,
             (unsigned long long)c1_wr_n, (unsigned long long)c1_wr_bytes, (unsigned long long)c1_svc_n_[SVC_FLUSH],
             (unsigned long long)c1_svc_n_[SVC_READ], (unsigned long long)c1_svc_n_[SVC_WRITE], c1_lost_log,
-            (unsigned long long)c1_pad_samples, (unsigned long long)c1_touch_before, (unsigned long long)c1_late_start);
+            (unsigned long long)c1_pad_samples, (unsigned long long)c1_touch_before, (unsigned long long)c1_late_start,
+            (unsigned long long)c1_sync_n, c1_sync_n ? (double)c1_sync_us / c1_sync_n : 0.0);
         LOG("IOP core1: early joins by the job's age in eighths of a frame: %llu %llu %llu %llu %llu %llu %llu %llu\n",
             (unsigned long long)c1_ee_gap[0], (unsigned long long)c1_ee_gap[1], (unsigned long long)c1_ee_gap[2],
             (unsigned long long)c1_ee_gap[3], (unsigned long long)c1_ee_gap[4], (unsigned long long)c1_ee_gap[5],

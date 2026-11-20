@@ -367,16 +367,39 @@ void hle_vita_thr_note(const char *name, SceUID th)
    GS at 0x10000108): it takes VIF1's idle time, never the game thread's; --iopc1prio / --iopc1mask change that */
 static int iopc1_prio = 0x10000109, iopc1_mask = SCE_KERNEL_CPU_MASK_USER_1;
 static void (*worker_fn)(void);
-static int worker_main(SceSize args, void *argp) { (void)args; (void)argp; worker_fn(); return 0; }
+/* the worker's coroutine stacks (the IOP threads) are carved from ITS stack, like the game thread's: system calls from
+   a stack outside the calling thread's own crash or hang (the first x_iopcore1 device runs hung at the first step) */
+static SceUID worker_th = -1;
+static uint8_t *wcarve_lo, *wcarve_hi;
+#define WORKER_STACK_RESERVE (512u << 10)
+static int worker_main(SceSize args, void *argp)
+{
+    (void)args; (void)argp;
+    SceKernelThreadInfo ti;
+    memset(&ti, 0, sizeof ti);
+    ti.size = sizeof ti;
+    if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &ti) >= 0 && ti.stackSize > (int)WORKER_STACK_RESERVE) {
+        wcarve_lo = (uint8_t *)ti.stack;
+        wcarve_hi = wcarve_lo + ti.stackSize - WORKER_STACK_RESERVE;
+    }
+    LOG("VITA: worker thread: %u KB of its stack for coroutine stacks\n", wcarve_lo ? (unsigned)((wcarve_hi - wcarve_lo) >> 10) : 0u);
+    worker_fn();
+    return 0;
+}
 int hle_plat_worker_start(int kind, void (*fn)(void))
 {
     (void)kind;
     worker_fn = fn;
-    SceUID th = sceKernelCreateThread("ps2rc_iopc1", worker_main, iopc1_prio, 0x40000, 0, iopc1_mask, NULL);
+    SceUID th = -1;
+    unsigned mb;
+    for (mb = 12; th < 0 && mb >= 4; mb -= 2)
+        th = sceKernelCreateThread("ps2rc_iopc1", worker_main, iopc1_prio, mb << 20, 0, iopc1_mask, NULL);
     if (th < 0) { LOG("VITA: worker thread not created (%08x)\n", (unsigned)th); return -1; }
+    worker_th = th;
     hle_vita_thr_note("iopc1", th);
     int r = sceKernelStartThread(th, 0, NULL);
-    LOG("VITA: worker thread iopc1 priority %#x mask %#x start %08x\n", (unsigned)iopc1_prio, (unsigned)iopc1_mask, (unsigned)r);
+    LOG("VITA: worker thread iopc1 priority %#x mask %#x stack %u MB start %08x\n", (unsigned)iopc1_prio,
+        (unsigned)iopc1_mask, mb + 2, (unsigned)r);
     return r < 0 ? -1 : 0;
 }
 int hle_plat_sema_new(void) { SceUID s = sceKernelCreateSema("ps2rc_wk", 0, 0, 0x7FFFFFFF, NULL); return s < 0 ? -1 : (int)s; }
@@ -771,6 +794,12 @@ void *hle_plat_stack_alloc(size_t size)
 {
     size = (size + 15) & ~(size_t)15;
     void *p;
+    if (worker_th >= 0 && sceKernelGetThreadId() == worker_th) {   /* (the worker's coroutines: its own stack) */
+        if (wcarve_lo && wcarve_lo + size <= wcarve_hi) { p = wcarve_lo; wcarve_lo += size; }
+        else { LOG("VITA: worker coroutine stack of %u bytes: the worker's stack is full\n", (unsigned)size); p = NULL; }
+        if (p) memset(p, 0x5A, size);
+        return p;
+    }
     if (carve_lo && carve_lo + size <= carve_hi) {
         p = carve_lo; carve_lo += size;
         if (nstk < STK_N) stk[nstk].p = p, stk[nstk].n = (uint32_t)size;
