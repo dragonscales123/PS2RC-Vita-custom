@@ -377,8 +377,8 @@ static int snd_sum;                                    /* x_sndsum 1: the output
    block's end) x length class (0, 1-3, 4-7, 8-15, 16-27, 28+), the spans by envelope phase x step period class (cycles
    1, 2-3, 4-7, 8-15, 16-63, 64+), the samples that take the sweep path, and the mixer's stages in the thread's CPU time
    (plat.cpu_us, the platform's run clock) besides the wall time */
-static int snd_prof;
-static uint64_t st_pspan[3][6], st_pspant[3], st_penv[5][6], st_psweep, st_cpu_voice, st_cpu_rev, st_cpu_mix;
+static int snd_prof, snd_span;                         /* x_sndspan 1 (A1): spans run across envelope steps */
+static uint64_t st_pstep, st_pspan[3][6], st_pspant[3], st_penv[5][6], st_psweep, st_cpu_voice, st_cpu_rev, st_cpu_mix;
 static inline int len_class(uint32_t n) { return n == 0 ? 0 : n < 4 ? 1 : n < 8 ? 2 : n < 16 ? 3 : n < 28 ? 4 : 5; }
 static uint32_t sum_hash = 2166136261u;
 
@@ -472,6 +472,58 @@ static void voice_render(MVoice *x, unsigned k, int32_t *restrict dry, int32_t *
                 if (rate >= 0) st_penv[ph][cycles < 2 ? 0 : cycles < 4 ? 1 : cycles < 8 ? 2 : cycles < 16 ? 3 : cycles < 64 ? 4 : 5]++;
                 else st_penv[4][0]++;
             }
+            if (snd_span && rate >= 0 && ke < kf && ke <= k - s) {
+                /* x_sndspan 1 (A1): the span runs on across envelope steps up to the next block fetch (or the
+                   block's end). Each step sample opens a segment of constant level: env += step at it, the phase
+                   test, the step and period taken again, then up to `cycles` samples at the new level - the
+                   per-sample path's order (position, envelope, sample), so the same samples bit for bit. A step
+                   that would end the voice (phase 3 -> 4) is left to the per-sample path. */
+                uint32_t tot = kf - 1u;                 /* plain positions before the fetch's sample */
+                if (tot > k - s) tot = k - s;
+                const int16_t *w = x->w;
+                uint32_t pos = frac, b0 = (uint32_t)bpos, done = 0, seg = ke - 1u;
+                st_spans++;
+                env_cnt += seg;                         /* (the samples before the first step) */
+                for (;;) {
+                    if (seg) plain_seg(w, pos + done * pitch, b0, pitch, seg, env, v0, v1, dry + 2 * (s + done),
+                                       wet + 2 * (s + done), dl, dr, wl, wr);
+                    done += seg;
+                    if (done >= tot) break;
+                    /* the step sample (env_cnt + 1 >= cycles here) */
+                    int32_t ne = env + step;
+                    if (ne > 0x7FFF) ne = 0x7FFF;
+                    if (ne < 0) ne = 0;
+                    int np = phase;
+                    if (phase == 0 && ne >= 0x7FFF) np = 1;
+                    else if (phase == 1 && ne <= sus) np = 2;
+                    else if (phase == 3 && ne == 0) break;   /* (the voice ends: the per-sample path) */
+                    env = ne;
+                    env_cnt = 0;
+                    if (np != phase || expo) {          /* (linear steps keep step and period within a phase) */
+                        phase = np;
+                        switch (phase) {
+                        case 0: rate = (adsr1 >> 8) & 0x7F; dec = 0; expo = adsr1 >> 15; break;
+                        case 1: rate = ((adsr1 >> 4) & 15) * 4; dec = 1; expo = 1; break;
+                        case 2: rate = (adsr2 >> 6) & 0x7F; dec = (adsr2 >> 14) & 1; expo = adsr2 >> 15; break;
+                        default: rate = (adsr2 & 31) * 4; dec = 1; expo = (adsr2 >> 5) & 1; break;
+                        }
+                        step = env_step(rate, dec, expo, env, &cycles);
+                    }
+                    ph = phase;
+                    lev = env;
+                    seg = tot - done < cycles ? tot - done : cycles;
+                    env_cnt = seg - 1u;                 /* (the step sample counts 0) */
+                    if (snd_prof) st_pstep++;
+                }
+                st_span += done;
+                pos += done * pitch;
+                bpos = (int)(b0 + (pos >> 12));
+                frac = pos & 0xFFF;
+                cur = w[bpos];
+                prev = w[bpos - 1];
+                s += done;
+                if (s >= k) break;
+            } else
             if (span) {
                 st_span += span; st_spans++;
                 if (rate >= 0) env_cnt += span;
@@ -887,6 +939,7 @@ int hle_snd_init(uint8_t *spu_ram, uint32_t ram_size)
 #endif
     snd_sum = hle_x_opt("sndsum", 0);
     snd_prof = hle_x_opt("sndprof", 0);
+    snd_span = hle_x_opt("sndspan", 0);
     src_ram = spu_ram;
     memcpy(ram, spu_ram, ram_size);
     ram_mask = ram_size - 1u;
@@ -946,6 +999,7 @@ void hle_snd_report(void)
                 "%llu / %llu / %llu\n", p, (unsigned long long)st_penv[p][0], (unsigned long long)st_penv[p][1],
                 (unsigned long long)st_penv[p][2], (unsigned long long)st_penv[p][3], (unsigned long long)st_penv[p][4],
                 (unsigned long long)st_penv[p][5]);
+        LOG("SND prof: x_sndspan %d: %llu envelope steps taken inside spans\n", snd_span, (unsigned long long)st_pstep);
         LOG("SND prof: sweep-path samples %llu; mixer CPU (run clock, us per 1000 frames): voices %.0f, reverb %.0f, core mix "
             "%.0f%s\n", (unsigned long long)st_psweep, st_frames ? st_cpu_voice * 1000.0 / st_frames : 0.0,
             st_frames ? st_cpu_rev * 1000.0 / st_frames : 0.0, st_frames ? st_cpu_mix * 1000.0 / st_frames : 0.0,
