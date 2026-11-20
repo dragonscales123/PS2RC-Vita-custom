@@ -66,6 +66,7 @@ typedef struct AsStats {
     uint32_t s_min, s_max;                    /* Q16, over sounding hops */
     uint64_t fill_sum;                        /* sum of the fill (frames) at sounding hops */
     int32_t peak;                             /* max |sample| written */
+    uint64_t seeks, seek_coarse, seek_fine;   /* seek_best calls; points compared in the coarse / fine search */
 } AsStats;
 
 typedef struct AudioStretch {

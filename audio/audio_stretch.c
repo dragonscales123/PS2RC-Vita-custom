@@ -114,16 +114,19 @@ static uint32_t seek_best(AudioStretch *a, uint32_t nom, uint32_t tgt)
 {
     const AsRing *r = a->ring;
     uint32_t lo = nom - AS_SEEK;
+    a->st.seeks++;
     for (uint32_t i = 0; i < AS_NT; i++) a->dm_t[i] = (int16_t)mono(r, tgt + i * AS_DEC);
     for (uint32_t i = 0; i < AS_NC + AS_NT; i++) a->dm_c[i] = (int16_t)mono(r, lo + i * AS_DEC);
     uint32_t best_j = AS_SEEK / AS_DEC, best = 0xFFFFFFFFu;
     for (uint32_t j = 0; j < AS_NC; j++) {
         uint32_t sum = 0;
         const int16_t *c = a->dm_c + j;
-        for (uint32_t i = 0; i < AS_NT && sum < best; i++) {
+        uint32_t i;
+        for (i = 0; i < AS_NT && sum < best; i++) {
             int32_t d = (int32_t)c[i] - (int32_t)a->dm_t[i];
             sum += (uint32_t)(d < 0 ? -d : d);
         }
+        a->st.seek_coarse += i;
         if (sum < best) { best = sum; best_j = j; }
     }
     uint32_t c0 = lo + best_j * AS_DEC, cbest = c0;
@@ -132,10 +135,12 @@ static uint32_t seek_best(AudioStretch *a, uint32_t nom, uint32_t tgt)
         int32_t off = (int32_t)(best_j * AS_DEC) + f;
         if (off < 0 || off > (int32_t)(2u * AS_SEEK)) continue;
         uint32_t c = c0 + (uint32_t)f, sum = 0;
-        for (uint32_t i = 0; i < AS_NT && sum < best; i++) {
+        uint32_t i;
+        for (i = 0; i < AS_NT && sum < best; i++) {
             int32_t d = mono(r, c + i * AS_DEC) - (int32_t)a->dm_t[i];
             sum += (uint32_t)(d < 0 ? -d : d);
         }
+        a->st.seek_fine += i;
         if (sum < best) { best = sum; cbest = c; }
     }
     return cbest;

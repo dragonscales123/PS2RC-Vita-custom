@@ -47,7 +47,7 @@ static struct {
     SceUID th_mix, th_out, sema;
     volatile int stop;
     uint64_t pushed, lost, mix_us, mix_calls, mix_frames, out_blocks, out_wait_us, out_busy_us, t_start;
-    uint64_t boosts, boost_hops;
+    uint64_t boosts, boost_hops, out_hop_cpu;            /* out_hop_cpu: --sndprof, as_hop's CPU time (us) */
     int boosted;
     uint32_t last_drops, last_under, nev, ev[96][4];       /* frame, 1 drop / 0 underrun, backlog, fill */
 } A = {.port = -1, .th_mix = -1, .th_out = -1, .sema = -1};
@@ -64,6 +64,16 @@ static void snd_out(const int16_t *s, unsigned n)
 static void snd_kick(void)
 {
     if (A.sema >= 0) sceKernelSignalSema(A.sema, 1);
+}
+
+static int snd_prof_out;                                       /* --sndprof: the output thread's as_hop CPU time too */
+/* the calling thread's CPU time (run clocks, us): x_sndprof's stage split in the mixer */
+static uint64_t snd_cpu_us(void)
+{
+    SceKernelThreadInfo ti;
+    ti.size = sizeof ti;
+    if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &ti) < 0) return 1;
+    return (uint64_t)ti.runClocks + 1u;
 }
 
 static int mix_main(SceSize args, void *argp)
@@ -95,7 +105,9 @@ static int out_main(SceSize args, void *argp)
         uint32_t elapsed = (uint32_t)(f / 1000000u);
         carry = f % 1000000u;
         int16_t *o = A.out[cur];
+        uint64_t c0 = snd_prof_out ? snd_cpu_us() : 0;
         as_hop(&A.st, o, elapsed);                             /* (silence while prebuffering: the port keeps time) */
+        if (c0) A.out_hop_cpu += snd_cpu_us() - c0;
         if (hle_vita_snd_boost) {                              /* the mixer's priority follows its backlog and the fill */
             uint32_t fill = as_fill(&A.st), back = hle_snd_backlog();
             /* (the backlog first: a starved mixer looks to AudioStretch like slow production - the fill holds while
@@ -155,9 +167,11 @@ int hle_vita_snd_arg(int argc, char **argv, int *i)
         extern int hle_x_set(const char *, int);
         hle_x_set("ioptick", atoi(argv[++*i]));
     }
-    else if (!strcmp(a, "--sndsimd") || !strcmp(a, "--sndcull") || !strcmp(a, "--sndsum") || !strcmp(a, "--ioprof")) {   /* core hle_snd.c x_sndsimd / x_sndcull (default 0) */
+    else if (!strcmp(a, "--sndsimd") || !strcmp(a, "--sndcull") || !strcmp(a, "--sndsum") || !strcmp(a, "--ioprof") ||
+             !strcmp(a, "--sndprof")) {   /* core hle_snd.c x_sndsimd / x_sndcull / x_sndprof (default 0) */
         extern int hle_x_set(const char *, int);
         hle_x_set(a + 2, atoi(argv[++*i]));
+        if (!strcmp(a, "--sndprof")) snd_prof_out = atoi(argv[*i]);
     }
     else if (!strcmp(a, "--sndlog")) hle_vita_snd_log = atoi(argv[++*i]);
     else if (!strcmp(a, "--sndmask")) hle_vita_snd_mask = (int)strtol(argv[++*i], NULL, 0);
@@ -217,7 +231,7 @@ void hle_vita_audio_init(void)
         A.port = -1;
         return;
     }
-    static const HleSndPlat p = {snd_kick, snd_out};
+    static const HleSndPlat p = {snd_kick, snd_out, snd_cpu_us};
     hle_snd_set_plat(&p);
     hle_snd_opt = 1;
     A.t_start = sceKernelGetProcessTimeWide();
@@ -303,4 +317,11 @@ void hle_vita_audio_stop(void)
         (unsigned long long)s->frames_dropped, s->s_min / 65536.0, s->s_max / 65536.0,
         s->hops_sound ? (double)s->s_sum / s->hops_sound / 65536.0 : 0.0,
         s->hops_sound ? (double)s->fill_sum / s->hops_sound : 0.0, A.out_busy_us / 1000.0, A.out_wait_us / 1e6);
+    LOG("VITA snd: stretch search: %llu seeks, %llu coarse + %llu fine points compared (%.0f + %.0f per seek)%s\n",
+        (unsigned long long)s->seeks, (unsigned long long)s->seek_coarse, (unsigned long long)s->seek_fine,
+        s->seeks ? (double)s->seek_coarse / s->seeks : 0.0, s->seeks ? (double)s->seek_fine / s->seeks : 0.0, "");
+    if (snd_prof_out)
+        LOG("VITA snd prof: output thread CPU %.2f s, of it as_hop %.2f s (%.1f us per hop); the rest is sceAudioOut, "
+            "the priority changes and the loop\n", cpu_out / 1e6, A.out_hop_cpu / 1e6,
+            A.out_blocks ? (double)A.out_hop_cpu / A.out_blocks : 0.0);
 }

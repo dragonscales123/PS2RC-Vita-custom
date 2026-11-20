@@ -373,7 +373,52 @@ static int snd_simd = -1, snd_cull;                    /* x_sndsimd (1: the vect
                                                           nothing skipped, exact; 2: + spans under 1 LSB, see below) */
 static uint64_t st_vec, st_culled, st_pb[4];
 static int snd_sum;                                    /* x_sndsum 1: the output's running hash in the log */
+/* x_sndprof 1 (A0, counters only): the spans by what ended them (0 an envelope step, 1 a block fetch, 2 the render
+   block's end) x length class (0, 1-3, 4-7, 8-15, 16-27, 28+), the spans by envelope phase x step period class (cycles
+   1, 2-3, 4-7, 8-15, 16-63, 64+), the samples that take the sweep path, and the mixer's stages in the thread's CPU time
+   (plat.cpu_us, the platform's run clock) besides the wall time */
+static int snd_prof;
+static uint64_t st_pspan[3][6], st_pspant[3], st_penv[5][6], st_psweep, st_cpu_voice, st_cpu_rev, st_cpu_mix;
+static inline int len_class(uint32_t n) { return n == 0 ? 0 : n < 4 ? 1 : n < 8 ? 2 : n < 16 ? 3 : n < 28 ? 4 : 5; }
 static uint32_t sum_hash = 2166136261u;
+
+/* n plain samples at a constant level (no fetch, no envelope step, no sweep): the position runs from pos (a fraction
+   above w[b0], may pass 0x1000) */
+static inline void plain_seg(const int16_t *w, uint32_t pos, uint32_t b0, uint32_t pitch, unsigned nn, int32_t env,
+                             int32_t v0, int32_t v1, int32_t *restrict d, int32_t *restrict wt, int dl, int dr, int wl,
+                             int wr)
+{
+    int tiny = 0;
+    if (snd_cull >= 2 || !(snd_simd | snd_cull))      /* (the statistic, or x_sndcull 2's test: |sample x ENVX >> 15 x
+                                                         VOL >> 15| is then 0 or -1 per frame, never more) */
+        tiny = env * (int64_t)(v0 < 0 ? -v0 : v0) < 32768 && env * (int64_t)(v1 < 0 ? -v1 : v1) < 32768;
+    if (!(dl | dr | wl | wr)) st_nomask += nn;
+    else if (tiny) st_tiny += nn;
+    st_pb[pitch <= 0x1000 ? 0 : pitch <= 0x2000 ? 1 : pitch <= 0x3000 ? 2 : 3] += nn;
+    /* branch-free: w[] = the samples the position can reach (w[b] = cur, w[b - 1] = prev at the start; the rest the
+       block's next ones), index and fraction from one running position */
+    if (!env) st_silent += nn;
+    else if (snd_cull && (!(dl | dr | wl | wr) || (!v0 && !v1) || (snd_cull >= 2 && tiny))) st_culled += nn;
+    else if (snd_simd && pitch <= 0x1000 && b0 + (pos >> 12) >= 1) {
+        span_vec(w, pos & 0xFFF, b0 + (pos >> 12), pitch, nn, env, v0, v1, d, wt, dl | dr << 1, wl | wr << 1);
+        st_vec += nn;
+    } else {
+#define SPAN_LOOP(BODY) \
+        for (unsigned q = 0; q < nn; q++) { \
+            pos += pitch; \
+            uint32_t ix = b0 + (pos >> 12); \
+            int32_t pv = w[ix - 1], cv = w[ix]; \
+            int32_t smp = pv + (((cv - pv) * (int32_t)(pos & 0xFFF)) >> 12); \
+            smp = (smp * env) >> 15; \
+            int32_t l = (smp * v0) >> 15, r = (smp * v1) >> 15; \
+            BODY \
+        }
+        if (dl & dr & wl & wr) { SPAN_LOOP(d[2 * q] += l; d[2 * q + 1] += r; wt[2 * q] += l; wt[2 * q + 1] += r;) }
+        else if (dl & dr & !wl & !wr) { SPAN_LOOP(d[2 * q] += l; d[2 * q + 1] += r;) }
+        else { SPAN_LOOP(if (dl) d[2 * q] += l; if (dr) d[2 * q + 1] += r; if (wl) wt[2 * q] += l; if (wr) wt[2 * q + 1] += r;) }
+#undef SPAN_LOOP
+    }
+}
 
 /* voice x's k samples (the model's per-sample order: position, fetch, envelope) into the core's dry / wet sums */
 /* the voice's hot state in locals (the stores into the sums would otherwise force every field back to memory each
@@ -420,45 +465,20 @@ static void voice_render(MVoice *x, unsigned k, int32_t *restrict dry, int32_t *
             }
             uint32_t span = (ke < kf ? ke : kf) - 1u;
             if (span > k - s) span = k - s;
+            if (snd_prof) {
+                int cause = span == k - s ? 2 : ke <= kf ? 0 : 1;
+                st_pspan[cause][len_class(span)]++;
+                st_pspant[cause] += span;
+                if (rate >= 0) st_penv[ph][cycles < 2 ? 0 : cycles < 4 ? 1 : cycles < 8 ? 2 : cycles < 16 ? 3 : cycles < 64 ? 4 : 5]++;
+                else st_penv[4][0]++;
+            }
             if (span) {
                 st_span += span; st_spans++;
-                int tiny = 0;
-                if (snd_cull >= 2 || !(snd_simd | snd_cull))      /* (the statistic, or x_sndcull 2's test: |sample x ENVX >> 15 x
-                                                                     VOL >> 15| is then 0 or -1 per frame, never more) */
-                    tiny = env * (int64_t)(v0 < 0 ? -v0 : v0) < 32768 && env * (int64_t)(v1 < 0 ? -v1 : v1) < 32768;
-                if (!(dl | dr | wl | wr)) st_nomask += span;
-                else if (tiny) st_tiny += span;
-                st_pb[pitch <= 0x1000 ? 0 : pitch <= 0x2000 ? 1 : pitch <= 0x3000 ? 2 : 3] += span;
                 if (rate >= 0) env_cnt += span;
-                /* the span, branch-free: w[] = the samples the position can reach (w[b] = cur, w[b - 1] = prev at
-                   the start; the rest the block's next ones), index and fraction from one running position */
                 const int16_t *w = x->w;
                 uint32_t pos = frac, b0 = (uint32_t)bpos;
                 unsigned e = s + span;
-                if (!env) st_silent += span;
-                else if (snd_cull && (!(dl | dr | wl | wr) || (!v0 && !v1) || (snd_cull >= 2 && tiny))) st_culled += span;
-                else if (snd_simd && pitch <= 0x1000 && b0 >= 1) {
-                    span_vec(w, pos, b0, pitch, span, env, v0, v1, dry + 2 * s, wet + 2 * s, dl | dr << 1, wl | wr << 1);
-                    st_vec += span;
-                } else {
-                    int32_t *d = dry + 2 * s, *wt = wet + 2 * s;
-                    unsigned nn = span;
-#define SPAN_LOOP(BODY) \
-                    for (unsigned q = 0; q < nn; q++) { \
-                        pos += pitch; \
-                        uint32_t ix = b0 + (pos >> 12); \
-                        int32_t pv = w[ix - 1], cv = w[ix]; \
-                        int32_t smp = pv + (((cv - pv) * (int32_t)(pos & 0xFFF)) >> 12); \
-                        smp = (smp * env) >> 15; \
-                        int32_t l = (smp * v0) >> 15, r = (smp * v1) >> 15; \
-                        BODY \
-                    }
-                    if (dl & dr & wl & wr) { SPAN_LOOP(d[2 * q] += l; d[2 * q + 1] += r; wt[2 * q] += l; wt[2 * q + 1] += r;) }
-                    else if (dl & dr & !wl & !wr) { SPAN_LOOP(d[2 * q] += l; d[2 * q + 1] += r;) }
-                    else { SPAN_LOOP(if (dl) d[2 * q] += l; if (dr) d[2 * q + 1] += r; if (wl) wt[2 * q] += l; if (wr) wt[2 * q + 1] += r;) }
-#undef SPAN_LOOP
-                    pos -= nn * pitch;                  /* (rewound: the closed form below moves it once) */
-                }
+                plain_seg(w, pos, b0, pitch, span, env, v0, v1, dry + 2 * s, wet + 2 * s, dl, dr, wl, wr);
                 pos += span * pitch;
                 bpos = (int)(b0 + (pos >> 12));
                 frac = pos & 0xFFF;
@@ -503,6 +523,7 @@ static void voice_render(MVoice *x, unsigned k, int32_t *restrict dry, int32_t *
             else if (phase == 3 && env == 0) { phase = 4; on = 0; s++; break; }
         }
         if (ended) { on = 0; s++; break; }
+        if (snd_prof && (sw0 | sw1)) st_psweep++;
         if (sw0) sweep_tick(x->volreg[0], &v0, &x->volcnt[0]);
         if (sw1) sweep_tick(x->volreg[1], &v1, &x->volcnt[1]);
         if (!env) { st_silent++; continue; }            /* silent (the state moved on above) */
@@ -648,7 +669,8 @@ static void rev_run(Rev *r, const int32_t *wet, int32_t *out, unsigned k, int32_
 
 static void render(unsigned k)
 {
-    uint64_t t0 = hle_plat_pace_now_us(), t_rev = 0;
+    uint64_t t0 = hle_plat_pace_now_us(), t_rev = 0, c0 = 0, c1 = 0, c_rev = 0;
+    if (snd_prof && plat.cpu_us) c0 = plat.cpu_us();
     memset(acc, 0, sizeof acc);
     for (unsigned c = 0; c < 2; c++) {
         uint32_t ml = cr(c, SND_CR_VMIXL), mr = cr(c, SND_CR_VMIXR), el = cr(c, SND_CR_VMIXEL), er = cr(c, SND_CR_VMIXER);
@@ -663,6 +685,7 @@ static void render(unsigned k)
        enable, a preset chosen); out = (dry + reverb) x MVOL. Core 0's output feeds core 1, core 1's is heard. */
     uint64_t t1 = hle_plat_pace_now_us();
     st_us_voice += t1 - t0;
+    if (c0) { c1 = plat.cpu_us(); st_cpu_voice += c1 - c0; }
     int32_t *o0 = acc[0][0], *o1 = acc[1][0];          /* (the dry sums become the cores' outputs in place) */
     for (unsigned c = 0; c < 2; c++) {
         uint32_t mm = cr(c, SND_CR_MMIX);
@@ -703,9 +726,10 @@ static void render(unsigned k)
         if (mode != r->mode) rev_mode(r, mode);
         int32_t evl = (int16_t)cr(c, SND_CR_EVOLL), evr = (int16_t)cr(c, SND_CR_EVOLR);
         if (hle_snd_reverb && r->buf && r->mode && cr(c, SND_CR_FXON) && (evl || evr)) {
-            uint64_t r0 = hle_plat_pace_now_us();
+            uint64_t r0 = hle_plat_pace_now_us(), cr0 = c0 ? plat.cpu_us() : 0;
             rev_run(r, wet, dry, k, evl, evr);
             t_rev += hle_plat_pace_now_us() - r0;
+            if (c0) c_rev += plat.cpu_us() - cr0;
         }
         uint16_t mrl = (uint16_t)cr(c, SND_CR_MVOLL), mrr = (uint16_t)cr(c, SND_CR_MVOLR);
         if (!(mrl & 0x8000)) mvol_lvl[c][0] = vol_fixed(mrl);
@@ -761,6 +785,7 @@ static void render(unsigned k)
     st_frames += k;
     st_us_rev += t_rev;
     st_us_mix += hle_plat_pace_now_us() - t1 - t_rev;
+    if (c0) { st_cpu_rev += c_rev; st_cpu_mix += plat.cpu_us() - c1 - c_rev; }
     if (plat.out) plat.out(outbuf, k);
 }
 #undef MUL
@@ -861,6 +886,7 @@ int hle_snd_init(uint8_t *spu_ram, uint32_t ram_size)
     snd_cull = hle_x_opt("sndcull", 0);
 #endif
     snd_sum = hle_x_opt("sndsum", 0);
+    snd_prof = hle_x_opt("sndprof", 0);
     src_ram = spu_ram;
     memcpy(ram, spu_ram, ram_size);
     ram_mask = ram_size - 1u;
@@ -908,6 +934,23 @@ void hle_snd_report(void)
         "0x2000 / 0x3000 / above: %llu / %llu / %llu / %llu\n", snd_simd, snd_cull, (unsigned long long)st_vec,
         (unsigned long long)st_culled, (unsigned long long)st_pb[0], (unsigned long long)st_pb[1],
         (unsigned long long)st_pb[2], (unsigned long long)st_pb[3]);
+    if (snd_prof) {
+        static const char *cn[3] = {"envelope step", "block fetch", "block end"};
+        for (int c = 0; c < 3; c++)
+            LOG("SND prof: spans ended by %s: %llu span ticks; by length 0 / 1-3 / 4-7 / 8-15 / 16-27 / 28+: %llu / %llu / "
+                "%llu / %llu / %llu / %llu\n", cn[c], (unsigned long long)st_pspant[c], (unsigned long long)st_pspan[c][0],
+                (unsigned long long)st_pspan[c][1], (unsigned long long)st_pspan[c][2], (unsigned long long)st_pspan[c][3],
+                (unsigned long long)st_pspan[c][4], (unsigned long long)st_pspan[c][5]);
+        for (int p = 0; p < 5; p++)
+            LOG("SND prof: spans in phase %d (4 = off) by step period 1 / 2-3 / 4-7 / 8-15 / 16-63 / 64+: %llu / %llu / %llu / "
+                "%llu / %llu / %llu\n", p, (unsigned long long)st_penv[p][0], (unsigned long long)st_penv[p][1],
+                (unsigned long long)st_penv[p][2], (unsigned long long)st_penv[p][3], (unsigned long long)st_penv[p][4],
+                (unsigned long long)st_penv[p][5]);
+        LOG("SND prof: sweep-path samples %llu; mixer CPU (run clock, us per 1000 frames): voices %.0f, reverb %.0f, core mix "
+            "%.0f%s\n", (unsigned long long)st_psweep, st_frames ? st_cpu_voice * 1000.0 / st_frames : 0.0,
+            st_frames ? st_cpu_rev * 1000.0 / st_frames : 0.0, st_frames ? st_cpu_mix * 1000.0 / st_frames : 0.0,
+            plat.cpu_us ? "" : " (no run clock on this platform)");
+    }
     LOG("SND: voice ticks %llu, silent (ENVX 0) %llu; reverb %s, %llu steps (24 kHz), presets c0 %d c1 %d\n",
         (unsigned long long)st_voice_ticks, (unsigned long long)st_silent, hle_snd_reverb ? "on" : "off",
         (unsigned long long)st_rev_steps, rev[0].mode, rev[1].mode);

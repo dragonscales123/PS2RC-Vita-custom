@@ -21,6 +21,7 @@ enum {
 typedef struct HleSndPlat {
     void (*kick)(void);
     void (*out)(const int16_t *stereo48, unsigned frames);
+    uint64_t (*cpu_us)(void);                  /* optional: the calling thread's CPU time, us (x_sndprof's stage split) */
 } HleSndPlat;
 void hle_snd_set_plat(const HleSndPlat *p);
 
