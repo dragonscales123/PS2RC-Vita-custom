@@ -273,7 +273,9 @@ static uint64_t c1_touch_before, c1_late_start, c1_sync_n, c1_sync_us;
 #define C1_PAUSE() do { } while (0)
 #endif
 static uint64_t c1_now(void) { return (uint64_t)(hle_host_seconds() * 1e6); }   /* (raw: the pacing clock moves) */
-static uint32_t c1_spin_us;                           /* x_iopc1spin: both sides spin this long before they sleep */
+static uint32_t c1_spin_us;                           /* x_iopc1spin: the game thread spins this long for a call's answer */
+static uint32_t c1_wspin_us;                          /* x_iopc1wspin (default 0): the worker spins for the next request (it
+                                                         would hold a core above VIF1 / GS: idle there is bursty, S1) */
 static void c1_join(int why);
 static void c1_sync(void (*fn)(void *), void *arg);
 static void c1_init(void);   /* x_iopcore1 1: run fn on the worker, wait (the IOP's stacks are its) */
@@ -572,6 +574,7 @@ static void c1_init(void)
     if (c1_mode <= 0) { c1_mode = 0; return; }
     c1_delay_us = (uint32_t)hle_x_opt("iopc1delay", 500);
     c1_spin_us = (uint32_t)hle_x_opt("iopc1spin", 200);
+    c1_wspin_us = (uint32_t)hle_x_opt("iopc1wspin", 0);
     c1_wbuf = malloc(C1_WBUF);
     c1_lbuf = malloc(C1_LBUF);
     if (!c1_wbuf || !c1_lbuf) { LOG("IOP core1: no memory: off\n"); c1_mode = 0; return; }
@@ -616,14 +619,15 @@ static void c1_worker(void)
             } else break;
             C1_ST(&c1_state, J_DONE);
             hle_plat_sema_signal(c1_sem_done);
-            /* the next request often follows at once (the RPC burst after a vblank): spin a little before sleeping */
+            /* the next request often follows at once (the RPC burst after a vblank); x_iopc1wspin: spin before sleeping */
+            if (!c1_wspin_us) break;
             uint64_t t0 = c1_now();
             unsigned k = 0;
             for (;;) {
                 C1_PAUSE();
                 int s2 = C1_LD(&c1_state);
                 if (s2 == J_CALL || s2 == J_RUN) break;
-                if ((++k & 63u) == 0 && c1_now() - t0 >= c1_spin_us) { s2 = -1; break; }
+                if ((++k & 63u) == 0 && c1_now() - t0 >= c1_wspin_us) { s2 = -1; break; }
             }
             if (C1_LD(&c1_state) != J_CALL && C1_LD(&c1_state) != J_RUN) break;
         }

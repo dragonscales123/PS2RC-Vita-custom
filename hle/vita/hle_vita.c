@@ -1071,7 +1071,7 @@ static void read_args(void)
         else if (!strcmp(a, "--gpuprobe") && v) hle_x_set("gpuprobe", atoi(argv[++i]));   /* hle_vita_gxm.c: GPUPROBE lines */
         else if (!strcmp(a, "--presentstate") && v) hle_x_set("presentstate", atoi(argv[++i]));   /* x_presentstate: hle_vita_gxm.c */
         else if (!strcmp(a, "--iopc1") && v) hle_x_set("iopcore1", atoi(argv[++i]));   /* x_iopcore1: core hle_iop_rt.c */
-        else if ((!strcmp(a, "--iopc1delay") || !strcmp(a, "--iopc1spin")) && v) hle_x_set(a + 2, atoi(argv[++i]));   /* x_iopc1delay / x_iopc1spin */
+        else if ((!strcmp(a, "--iopc1delay") || !strcmp(a, "--iopc1spin") || !strcmp(a, "--iopc1wspin")) && v) hle_x_set(a + 2, atoi(argv[++i]));   /* x_iopc1delay / x_iopc1spin */
         else if (!strcmp(a, "--iopc1prio") && v) iopc1_prio = (int)strtol(argv[++i], NULL, 0);   /* its thread's priority */
         else if (!strcmp(a, "--iopc1mask") && v) iopc1_mask = (int)strtol(argv[++i], NULL, 0);   /* its CPU affinity */
         else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */
