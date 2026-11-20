@@ -466,7 +466,7 @@ static int st_thread(void)                                /* 1: the thread does 
 {
     static int mode = -1;
     if (mode < 0) {
-        mode = hle_x_opt("statthread", 0) > 0;
+        mode = hle_x_opt("statthread", 1) > 0;
         if (mode) {
             /* priority: user threads take 64 (high) .. 191 (low); 0x10000100 is the default, 160, so the offset may be at
                most +0x1F (0x10000120 = 192 was refused with 80028023, ILLEGAL_PRIORITY: the thread never ran). 0x10000118
