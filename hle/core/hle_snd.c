@@ -663,11 +663,9 @@ static void rev_mode(Rev *r, int mode)
    so through r-> every 16-bit store would reload the ring pointer, the position and the registers. */
 #define RB(x) (buf[(pos + (uint32_t)(x)) & (REV_SIZE - 1u)])
 #define MUL(a, b) (((a) * (b)) >> 15)
-static void rev_step(Rev *r, int32_t inl, int32_t inr, int32_t *ol, int32_t *orr)
+static inline void rev_core(int16_t *const buf, const uint32_t pos, const int32_t *a, int32_t inl, int32_t inr,
+                            int32_t *ol, int32_t *orr)
 {
-    int16_t *const buf = r->buf;
-    const uint32_t pos = r->pos;
-    const int32_t *a = r->a;
     const int32_t vLIN = a[R_vLIN], vRIN = a[R_vRIN], wall = a[R_vWALL], iir = a[R_vIIR];
     const int32_t mLS = a[R_mLSAME], mRS = a[R_mRSAME], mLD = a[R_mLDIFF], mRD = a[R_mRDIFF];
     const int32_t c1 = a[R_vCOMB1], c2 = a[R_vCOMB2], c3 = a[R_vCOMB3], c4 = a[R_vCOMB4];
@@ -695,7 +693,11 @@ static void rev_step(Rev *r, int32_t inl, int32_t inr, int32_t *ol, int32_t *orr
     ro = sat16(ro - MUL(ap2, tr2)); RB(mRA2) = (int16_t)ro; ro = MUL(ro, ap2) + tr2;
     *ol = sat16(lo);
     *orr = sat16(ro);
-    r->pos = (pos + 1u) & (REV_SIZE - 1u);
+}
+static void rev_step(Rev *r, int32_t inl, int32_t inr, int32_t *ol, int32_t *orr)
+{
+    rev_core(r->buf, r->pos, r->a, inl, inr, ol, orr);
+    r->pos = (r->pos + 1u) & (REV_SIZE - 1u);
     st_rev_steps++;
 }
 #undef RB
@@ -717,6 +719,47 @@ static void rev_run(Rev *r, const int32_t *wet, int32_t *out, unsigned k, int32_
         }
         r->half ^= 1;
     }
+}
+
+/* x_sndrevq 1 (A2): rev_run with the ring position and the 24 kHz state in locals (through r-> each output store
+   reloads them: -fno-strict-aliasing), and the next lines of the 24 taps prefetched once per 16 steps (a tap moves one
+   sample a step: a new 32-byte line every 16; the rings are 128 KB each, beyond L1). The same arithmetic (rev_core). */
+static int snd_revq;
+static const uint8_t rev_taps[24] = {R_mLSAME, R_mRSAME, R_mLDIFF, R_mRDIFF, R_dLSAME, R_dRSAME, R_dLDIFF, R_dRDIFF,
+                                     R_mLCOMB1, R_mLCOMB2, R_mLCOMB3, R_mLCOMB4, R_mRCOMB1, R_mRCOMB2, R_mRCOMB3,
+                                     R_mRCOMB4, R_mLAPF1, R_mRAPF1, R_mLAPF2, R_mRAPF2, R_mLAPF1, R_mRAPF1, R_mLAPF2,
+                                     R_mRAPF2};
+static void rev_run_q(Rev *r, const int32_t *wet, int32_t *out, unsigned k, int32_t evl, int32_t evr)
+{
+    int16_t *const buf = r->buf;
+    const int32_t *a = r->a;
+    uint32_t pos = r->pos, steps = 0;
+    int32_t inl = r->inl, inr = r->inr, outl = r->outl, outr = r->outr, prevl = r->prevl, prevr = r->prevr;
+    int half = r->half;
+    for (unsigned s = 0; s < k; s++) {
+        int32_t wl = sat16(wet[2 * s]), wr = sat16(wet[2 * s + 1]);
+        if (half) {
+            prevl = outl, prevr = outr;
+            if (!(pos & 15u))                           /* (the lines the taps reach 16..31 steps ahead) */
+                for (int t = 0; t < 24; t++) {
+                    int32_t o = a[rev_taps[t]] - (t >= 20 ? a[t < 22 ? R_dAPF1 : R_dAPF2] : 0) - (t < 4 ? 1 : 0);
+                    __builtin_prefetch(&buf[(pos + 16u + (uint32_t)o) & (REV_SIZE - 1u)]);
+                }
+            rev_core(buf, pos, a, (inl + wl) >> 1, (inr + wr) >> 1, &outl, &outr);
+            pos = (pos + 1u) & (REV_SIZE - 1u);
+            steps++;
+            out[2 * s] += MUL(outl, evl);
+            out[2 * s + 1] += MUL(outr, evr);
+        } else {
+            inl = wl, inr = wr;
+            out[2 * s] += MUL((prevl + outl) >> 1, evl);
+            out[2 * s + 1] += MUL((prevr + outr) >> 1, evr);
+        }
+        half ^= 1;
+    }
+    r->pos = pos, r->half = half, r->inl = inl, r->inr = inr, r->outl = outl, r->outr = outr, r->prevl = prevl,
+    r->prevr = prevr;
+    st_rev_steps += steps;
 }
 
 static void render(unsigned k)
@@ -779,7 +822,8 @@ static void render(unsigned k)
         int32_t evl = (int16_t)cr(c, SND_CR_EVOLL), evr = (int16_t)cr(c, SND_CR_EVOLR);
         if (hle_snd_reverb && r->buf && r->mode && cr(c, SND_CR_FXON) && (evl || evr)) {
             uint64_t r0 = hle_plat_pace_now_us(), cr0 = c0 ? plat.cpu_us() : 0;
-            rev_run(r, wet, dry, k, evl, evr);
+            if (snd_revq) rev_run_q(r, wet, dry, k, evl, evr);
+            else rev_run(r, wet, dry, k, evl, evr);
             t_rev += hle_plat_pace_now_us() - r0;
             if (c0) c_rev += plat.cpu_us() - cr0;
         }
@@ -940,6 +984,7 @@ int hle_snd_init(uint8_t *spu_ram, uint32_t ram_size)
     snd_sum = hle_x_opt("sndsum", 0);
     snd_prof = hle_x_opt("sndprof", 0);
     snd_span = hle_x_opt("sndspan", 0);
+    snd_revq = hle_x_opt("sndrevq", 0);
     src_ram = spu_ram;
     memcpy(ram, spu_ram, ram_size);
     ram_mask = ram_size - 1u;
@@ -978,6 +1023,7 @@ void hle_snd_report(void)
         (unsigned long long)st_blocks, (int)st_peak, (unsigned long long)st_clip, (unsigned long long)st_cmds,
         (unsigned long long)st_runs, (unsigned long long)st_full_waits, (unsigned long long)st_ramw,
         (unsigned long long)(st_ramw_bytes >> 10), (unsigned long long)st_data_waits, (unsigned long long)st_wait_spins);
+    if (snd_sum) LOG("SND sum: final, %llu frames %08x\n", (unsigned long long)st_frames, (unsigned)sum_hash);
     LOG("SND: mixer time (wall, us per 1000 frames): voices %.0f, reverb %.0f, core mix %.0f\n",
         st_frames ? st_us_voice * 1000.0 / st_frames : 0.0, st_frames ? st_us_rev * 1000.0 / st_frames : 0.0,
         st_frames ? st_us_mix * 1000.0 / st_frames : 0.0);
