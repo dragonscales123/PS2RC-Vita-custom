@@ -983,8 +983,14 @@ int hle_snd_init(uint8_t *spu_ram, uint32_t ram_size)
 #endif
     snd_sum = hle_x_opt("sndsum", 0);
     snd_prof = hle_x_opt("sndprof", 0);
+#ifdef HLE_VITA                                         /* (Vita defaults 1 since 2026-11-20, batch 6 A1 / A2: exact - host SND sums,
+                                                           RAMHASH / vtime identical; device g9 mixer CPU -13 %; batch rounds g13 +0.5 pt) */
+    snd_span = hle_x_opt("sndspan", 1);
+    snd_revq = hle_x_opt("sndrevq", 1);
+#else
     snd_span = hle_x_opt("sndspan", 0);
     snd_revq = hle_x_opt("sndrevq", 0);
+#endif
     src_ram = spu_ram;
     memcpy(ram, spu_ram, ram_size);
     ram_mask = ram_size - 1u;

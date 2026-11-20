@@ -152,7 +152,7 @@ static void idle_mark(void);
 
 /* --sndoutmask M: the output thread's cores (priority 0x40, above every emulator thread) apart from the mixer's; 0 = the
    mixer's mask (as before) */
-static int snd_out_mask, snd_seek_first;
+static int snd_out_mask, snd_seek_first = 1;              /* (--sndseek: Vita default 1 since 2026-11-20, batch 6 A4: the same grains) */
 int hle_vita_snd_arg(int argc, char **argv, int *i)
 {
     const char *a = argv[*i];
