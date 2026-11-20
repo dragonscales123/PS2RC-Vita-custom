@@ -363,6 +363,25 @@ void hle_vita_thr_note(const char *name, SceUID th)
 {
     if (th >= 0 && hle_vita_thr_n < 16) { hle_vita_thr_id[hle_vita_thr_n] = th; hle_vita_thr_name[hle_vita_thr_n] = name; hle_vita_thr_n++; }
 }
+/* the core's worker thread (x_iopcore1 1, hle_iop_rt.c): core 1, one step below the graphics threads (the pack's VIF1 /
+   GS at 0x10000108): it takes VIF1's idle time, never the game thread's; --iopc1prio / --iopc1mask change that */
+static int iopc1_prio = 0x10000109, iopc1_mask = SCE_KERNEL_CPU_MASK_USER_1;
+static void (*worker_fn)(void);
+static int worker_main(SceSize args, void *argp) { (void)args; (void)argp; worker_fn(); return 0; }
+int hle_plat_worker_start(int kind, void (*fn)(void))
+{
+    (void)kind;
+    worker_fn = fn;
+    SceUID th = sceKernelCreateThread("ps2rc_iopc1", worker_main, iopc1_prio, 0x40000, 0, iopc1_mask, NULL);
+    if (th < 0) { LOG("VITA: worker thread not created (%08x)\n", (unsigned)th); return -1; }
+    hle_vita_thr_note("iopc1", th);
+    int r = sceKernelStartThread(th, 0, NULL);
+    LOG("VITA: worker thread iopc1 priority %#x mask %#x start %08x\n", (unsigned)iopc1_prio, (unsigned)iopc1_mask, (unsigned)r);
+    return r < 0 ? -1 : 0;
+}
+int hle_plat_sema_new(void) { SceUID s = sceKernelCreateSema("ps2rc_wk", 0, 0, 0x7FFFFFFF, NULL); return s < 0 ? -1 : (int)s; }
+void hle_plat_sema_signal(int h) { sceKernelSignalSema((SceUID)h, 1); }
+void hle_plat_sema_wait(int h) { sceKernelWaitSema((SceUID)h, 1, NULL); }
 static volatile int log_bon;                                  /* (the log buffered: set by --statthread) */
 static uint64_t su_t[6], su_n;                             /* (the once-a-second update's parts, us: text + heap, the
                                                               10 s log, netlog poll, text publish, log flush, the rest) */
@@ -1019,6 +1038,9 @@ static void read_args(void)
         else if (hle_rtlog_arg(argc, argv, &i)) ;                  /* --rtrec FILE, --rtplay FILE (hle_bootpace.h) */
         else if (!strcmp(a, "--gpuprobe") && v) hle_x_set("gpuprobe", atoi(argv[++i]));   /* hle_vita_gxm.c: GPUPROBE lines */
         else if (!strcmp(a, "--presentstate") && v) hle_x_set("presentstate", atoi(argv[++i]));   /* x_presentstate: hle_vita_gxm.c */
+        else if (!strcmp(a, "--iopc1") && v) hle_x_set("iopcore1", atoi(argv[++i]));   /* x_iopcore1: core hle_iop_rt.c */
+        else if (!strcmp(a, "--iopc1prio") && v) iopc1_prio = (int)strtol(argv[++i], NULL, 0);   /* its thread's priority */
+        else if (!strcmp(a, "--iopc1mask") && v) iopc1_mask = (int)strtol(argv[++i], NULL, 0);   /* its CPU affinity */
         else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */
         else if (!strcmp(a, "--osdshift") && v) osd_shift = atoi(argv[++i]);              /* OLED: text moved, dimmed */
         else if (!strcmp(a, "--memcard") && v) {             /* another card folder in the data folder (benchmark runs

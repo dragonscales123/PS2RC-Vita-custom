@@ -51,6 +51,7 @@
 #ifndef HLE_HAVE_EXECINFO
 # define HLE_HAVE_EXECINFO 0
 #endif
+#include <errno.h>
 #include <fcntl.h>
 #include <fenv.h>
 #include <signal.h>
@@ -126,6 +127,33 @@ int hle_plat_shot(const char *tag, char *why, unsigned why_n)
     if (why && why_n) snprintf(why, why_n, "host: no screen");
     return -1;
 }
+
+/* the core's worker thread (x_iopcore1 1): a POSIX thread and semaphores */
+#include <pthread.h>
+#include <semaphore.h>
+static sem_t host_sema[4];
+static int host_nsema;
+static void *host_worker_main(void *a) { ((void (*)(void))a)(); return NULL; }
+int hle_plat_worker_start(int kind, void (*fn)(void))
+{
+    (void)kind;
+    pthread_t th;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 8u << 20);
+    int r = pthread_create(&th, &at, host_worker_main, (void *)fn);
+    pthread_attr_destroy(&at);
+    if (r) return -1;
+    pthread_detach(th);
+    return 0;
+}
+int hle_plat_sema_new(void)
+{
+    if (host_nsema >= 4 || sem_init(&host_sema[host_nsema], 0, 0)) return -1;
+    return host_nsema++;
+}
+void hle_plat_sema_signal(int h) { sem_post(&host_sema[h]); }
+void hle_plat_sema_wait(int h) { while (sem_wait(&host_sema[h]) && errno == EINTR) {} }
 
 /* profiler platform part (build 22): no hardware counters on the host; prof.bin goes to --prof-bin */
 static const char *prof_bin_path;

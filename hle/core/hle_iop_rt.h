@@ -23,6 +23,8 @@ int hle_iop_rt_dma_to_iop(uint32_t iop_addr, uint32_t ee_addr, uint32_t n);
 /* EE-side IOP heap (sceSifAllocIopHeap / sceSifFreeIopHeap) in the IOP runtime's memory: 0 / -1 = no runtime */
 uint32_t hle_iop_rt_heap_alloc(uint32_t size);
 int hle_iop_rt_heap_free(uint32_t addr);
+void hle_iop_rt_due(void);               /* x_iopcore1: the scheduler event hle_sched_iop_due set */
+void hle_sched_iop_due(uint64_t vt);     /* (hle_sched.c) the IOP runtime's event at game time vt (~0 = none) */
 void hle_iop_rt_vblank(void);            /* EE vertical blank: IOP time, timers, vblank waiters, run */
 void hle_iop_rt_report(void);
 

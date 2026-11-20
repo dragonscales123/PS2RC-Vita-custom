@@ -76,6 +76,15 @@ const char *hle_plat_disc_root(void);                    /* directory of the dis
    PSP: src/hle/psp/hle_pad.c; host: nothing pressed (deterministic runs) */
 uint16_t hle_plat_pad_read(uint8_t sticks[4]);
 
+/* ------------------------------------------------------------------ a worker thread (optional, x_iopcore1) */
+/* hle_plat_worker_start: a background thread running fn() (which never returns); kind 1 = the IOP worker (the Vita:
+   core 1 by default, --iopc1mask / --iopc1prio). Counting semaphores hand it work. 0 = started. A platform without
+   threads leaves them undefined (weak: NULL), and the core runs that work in line. */
+int hle_plat_worker_start(int kind, void (*fn)(void)) __attribute__((weak));
+int hle_plat_sema_new(void) __attribute__((weak));                 /* handle >= 0, count 0 */
+void hle_plat_sema_signal(int h) __attribute__((weak));
+void hle_plat_sema_wait(int h) __attribute__((weak));
+
 /* ------------------------------------------------------------------ diagnostics / end of run */
 void hle_plat_frame(void) __attribute__((weak));         /* every vblank (optional: host RAM dumps) */
 void hle_plat_backtrace(void);                           /* host call chain of the running guest code, if any */

@@ -422,6 +422,9 @@ static int next_alarm_id = 1;
    (every MMIO access, syscall, back-edge period: ~1,000 per gameplay frame) and scanned all 64 alarms (3 KB) each time */
 static int n_alarm_pending;
 static uint64_t next_due;              /* earliest vblank / alarm time (0: recompute), see hle_time_charge */
+/* the IOP runtime's own event (x_iopcore1: its vblank job starts at a fixed game time after the vblank); ~0 = none */
+uint64_t hle_iop_rt_due_vt = ~0ull;
+void hle_sched_iop_due(uint64_t vt) { hle_iop_rt_due_vt = vt; next_due = 0; }
 
 int hle_alarm_add(uint64_t when, uint32_t fn, uint32_t arg, uint32_t gp, int kind, int thread_id)
 {
@@ -498,6 +501,7 @@ static void process_due_events(void)
             next_vblank_end += frame_cycles();
         }
     }
+    if (hle_vtime >= hle_iop_rt_due_vt) { hle_iop_rt_due_vt = ~0ull; hle_iop_rt_due(); }
     for (int i = 0; i < MAX_ALARMS; i++) {
         Alarm *a = &alarms[i];
         if (!a->used || a->pending || hle_vtime < a->when) continue;
@@ -541,6 +545,7 @@ static uint64_t next_event_time(void)
     uint64_t t = next_vblank_start < next_vblank_end ? next_vblank_start : next_vblank_end;
     for (int i = 0; i < MAX_ALARMS; i++)
         if (alarms[i].used && !alarms[i].pending && alarms[i].when < t) t = alarms[i].when;
+    if (hle_iop_rt_due_vt < t) t = hle_iop_rt_due_vt;
     return t;
 }
 
