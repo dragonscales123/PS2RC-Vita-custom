@@ -441,10 +441,13 @@ static void status_update(int final)
 }
 /* x_statthread 1 (--statthread 1): the once-a-second status update (text, heap figures, log flush) on a thread of its own
    (cores 1-2, below every emulator thread) instead of the emulator thread's vblank: display / log only, no guest state */
+#define ST_PRIO 0x10000118
 static volatile int st_lock_, st_stop;
 static SceUID st_th = -1;
 static void st_lock(void) { while (__atomic_test_and_set(&st_lock_, __ATOMIC_ACQUIRE)) sceKernelDelayThread(100); }
 static void st_unlock(void) { __atomic_clear(&st_lock_, __ATOMIC_RELEASE); }
+static size_t log_bn;                                     /* (the log buffer's fill: below) */
+#define LOGBUF (128u << 10)
 static int st_main(SceSize args, void *argp)
 {
     (void)args; (void)argp;
@@ -454,6 +457,8 @@ static int st_main(SceSize args, void *argp)
         st_lock();
         status_update(0);
         st_unlock();
+        if (log_bn > LOGBUF / 2) hle_plat_log_flush();       /* (a busy log: written here before a writer finds the
+                                                              buffer full and writes it out on its own thread) */
     }
     return 0;
 }
@@ -463,11 +468,15 @@ static int st_thread(void)                                /* 1: the thread does 
     if (mode < 0) {
         mode = hle_x_opt("statthread", 0) > 0;
         if (mode) {
-            st_th = sceKernelCreateThread("ps2rc_status", st_main, 0x10000120, 0x10000, 0,
+            /* priority: user threads take 64 (high) .. 191 (low); 0x10000100 is the default, 160, so the offset may be at
+               most +0x1F (0x10000120 = 192 was refused with 80028023, ILLEGAL_PRIORITY: the thread never ran). 0x10000118
+               = 184: below the emulator (default), the pack's graphics threads (0x10000108) and the sound mixer
+               (0x10000110) */
+            st_th = sceKernelCreateThread("ps2rc_status", st_main, ST_PRIO, 0x10000, 0,
                                           SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2, NULL);
             hle_vita_thr_note("status", st_th);
             if (st_th < 0 || sceKernelStartThread(st_th, 0, NULL) < 0) { LOG("VITA: --statthread: no thread (%08x)\n", (unsigned)st_th); mode = 0; }
-            else { LOG("VITA: --statthread 1: the status update on its own thread (cores 1-2, priority 0x10000120), the log buffered\n"); log_bon = 1; }
+            else { LOG("VITA: --statthread 1: the status update on its own thread (cores 1-2, priority %08x), the log buffered\n", ST_PRIO); log_bon = 1; }
         }
     }
     return mode;
@@ -488,9 +497,7 @@ static void log_unlock(void) { __atomic_clear(&log_busy, __ATOMIC_RELEASE); }
 /* x_statthread: the writers fill one of two memory buffers (a copy under the log lock); the flush swaps them under that
    lock and writes the full one out under a file lock of its own, so the once-a-second write never holds a writer up.
    Lock order: the file lock, then the log lock (a writer whose buffer is full lets go of the log lock and flushes) */
-#define LOGBUF (128u << 10)
 static char log_b[2][LOGBUF];
-static size_t log_bn;
 static int log_bk;
 static volatile int file_busy;
 static void file_lock(void) { while (__atomic_test_and_set(&file_busy, __ATOMIC_ACQUIRE)) sceKernelDelayThread(100); }
@@ -724,6 +731,14 @@ void hle_plat_frame(void)
     static unsigned n;
     static uint64_t tp[4], tmax[4];                           /* (the parts' us: overlay, status, heap guard, present) */
     uint64_t t0 = sceKernelGetProcessTimeWide(), t1, t2, t3, t4;
+    static uint64_t g_last, g_max;                            /* the emulator thread's vblank to vblank time: hitches */
+    static unsigned g_50, g_100;
+    if (g_last) {
+        uint64_t g = t0 - g_last;
+        if (g > g_max) g_max = g;
+        g_50 += g > 50000, g_100 += g > 100000;
+    }
+    g_last = t0;
     extern void hle_vita_overlay_poll(void);
     hle_vita_overlay_poll();
     t1 = sceKernelGetProcessTimeWide();
@@ -743,6 +758,9 @@ void hle_plat_frame(void)
             "max %llu / %llu / %llu / %llu us\n", tp[0] / 1800.0, tp[1] / 1800.0, tp[2] / 1800.0, tp[3] / 1800.0,
             (unsigned long long)tmax[0], (unsigned long long)tmax[1], (unsigned long long)tmax[2], (unsigned long long)tmax[3]);
         memset(tp, 0, sizeof tp); memset(tmax, 0, sizeof tmax);
+        LOG("VITA vblank gaps (1800 vblanks): max %llu us, over 50 ms %u, over 100 ms %u\n", (unsigned long long)g_max,
+            g_50, g_100);
+        g_max = 0, g_50 = g_100 = 0;
     }
 }
 
