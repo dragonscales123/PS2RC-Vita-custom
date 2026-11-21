@@ -195,7 +195,7 @@ const IopModule *iop_rt_module(IopRt *rt, const char *name)
     return 0;
 }
 
-IopFn iop_rt_fn(IopRt *rt, uint32_t addr)
+static IopFn fn_lookup(IopRt *rt, uint32_t addr)
 {
     for (int i = 0; i < rt->nmods; i++) {
         IopFn f = rt->mods[i]->fn_at(addr);
@@ -204,15 +204,58 @@ IopFn iop_rt_fn(IopRt *rt, uint32_t addr)
     return 0;
 }
 
-void iop_rt_call(IopCpu *c, uint32_t addr)
+static IopFn stub_lookup(IopRt *rt, uint32_t addr)
 {
-    IopRt *rt = c->rt;
-    IopFn f = iop_rt_fn(rt, addr);
-    if (f) { f(c); return; }
     for (int i = 0; i < rt->nmods; i++) {
         const IopModule *m = rt->mods[i];
         for (uint32_t k = 0; k < m->nimports; k++)
-            if (m->imports[k].stub == addr) { m->imp[k](c); return; }
+            if (m->imports[k].stub == addr) return m->imp[k];
+    }
+    return 0;
+}
+
+/* cfg.fn_cache: the function at addr (kind 1) or, with stubs, also an import stub's (kind 2); misses are not kept */
+static IopFn fn_cached(IopRt *rt, uint32_t addr, int stubs)
+{
+    if (rt->fnc_nmods != rt->nmods) {
+        memset(rt->fnc_kind, 0, sizeof rt->fnc_kind);
+        rt->fnc_nmods = rt->nmods;
+    }
+    unsigned h = ((addr >> 2) ^ (addr >> 10)) & (IOP_FNC_SIZE - 1);
+    if (rt->fnc_kind[h] && rt->fnc_addr[h] == addr) {
+        if (rt->fnc_kind[h] == 1 || stubs) return rt->fnc_fn[h];
+        return 0;                                    /* an import stub, not a function (fn_lookup's answer) */
+    }
+    IopFn f = fn_lookup(rt, addr);
+    int kind = 1;
+    if (!f) {
+        f = stub_lookup(rt, addr);
+        kind = 2;
+    }
+    if (!f) return 0;
+    rt->fnc_addr[h] = addr;
+    rt->fnc_fn[h] = f;
+    rt->fnc_kind[h] = (uint8_t)kind;
+    return kind == 1 || stubs ? f : 0;
+}
+
+IopFn iop_rt_fn(IopRt *rt, uint32_t addr)
+{
+    if (rt->cfg.fn_cache) return fn_cached(rt, addr, 0);
+    return fn_lookup(rt, addr);
+}
+
+void iop_rt_call(IopCpu *c, uint32_t addr)
+{
+    IopRt *rt = c->rt;
+    if (rt->cfg.fn_cache) {
+        IopFn f = fn_cached(rt, addr, 1);
+        if (f) { f(c); return; }
+    } else {
+        IopFn f = fn_lookup(rt, addr);
+        if (f) { f(c); return; }
+        f = stub_lookup(rt, addr);
+        if (f) { f(c); return; }
     }
     static uint64_t nbad;                       /* the first 20 are logged with the caller, then every 2^k-th */
     nbad++;
@@ -1006,6 +1049,14 @@ uint64_t iop_rt_timer_period_ns(IopRt *rt, int k)
     if (k < 0 || k >= IOP_MAX_TIMERS || !rt->tim[k].used) return 0;
     IopTimer *t = &rt->tim[k];
     if (!(t->source & 1u)) return 0;                          /* only the system clock (36.864 MHz) is known */
+    if (rt->cfg.timer_memo) {
+        if (!t->pc_valid || t->pc_compare != t->compare || t->pc_prescale != t->prescale || t->pc_source != t->source) {
+            t->pc_compare = t->compare, t->pc_prescale = t->prescale, t->pc_source = t->source;
+            t->pc_ns = (uint64_t)t->compare * t->prescale * 1000000u / 36864u;
+            t->pc_valid = 1;
+        }
+        return t->pc_ns;
+    }
     return (uint64_t)t->compare * t->prescale * 1000000u / 36864u;
 }
 

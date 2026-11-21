@@ -172,7 +172,10 @@ int hle_vita_snd_arg(int argc, char **argv, int *i)
         hle_x_set("ioptick", atoi(argv[++*i]));
     }
     else if (!strcmp(a, "--sndsimd") || !strcmp(a, "--sndcull") || !strcmp(a, "--sndsum") || !strcmp(a, "--ioprof") ||
-             !strcmp(a, "--sndprof") || !strcmp(a, "--sndspan") || !strcmp(a, "--sndrevq")) {   /* core hle_snd.c x_sndsimd / x_sndcull / x_sndprof (default 0) */
+             !strcmp(a, "--sndprof") || !strcmp(a, "--sndspan") || !strcmp(a, "--sndrevq") ||
+             !strcmp(a, "--spuskip") || !strcmp(a, "--spulazy") || !strcmp(a, "--iopfncache") ||
+             !strcmp(a, "--cregsgen") || !strcmp(a, "--ioptimer")) {   /* core hle_snd.c x_sndsimd / x_sndcull / x_sndprof; hle_spu2.c x_spuskip / x_spulazy,
+                                                                     hle_iop_rt.c x_iopfncache / x_cregsgen / x_ioptimer (default 0) */
         extern int hle_x_set(const char *, int);
         hle_x_set(a + 2, atoi(argv[++*i]));
         if (!strcmp(a, "--sndprof")) snd_prof_out = atoi(argv[*i]);

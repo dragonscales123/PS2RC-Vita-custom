@@ -112,9 +112,16 @@ static uint64_t spu_us, spu_frac;                     /* IOP time the SPU has pl
 #include "hle_snd.h"
 static uint32_t snd_last[2][SND_CR_N];
 static uint64_t snd_check_runs, snd_check_bad;
+static int cregs_gen_on, ioptimer_on;              /* x_cregsgen, x_ioptimer (default 0; read at init) */
 static void snd_cregs(void)
 {
     static int first = 1;
+    static uint32_t gen;
+    if (cregs_gen_on) {                               /* nothing libsd keeps for the cores was written since the last */
+        uint32_t g = iop_rt_sd_core_gen(rt);
+        if (!first && g == gen) return;
+        gen = g;
+    }
     for (unsigned c = 0; c < 2; c++) {
         uint32_t pw = iop_rt_sd_written(rt, c, 0), sw = iop_rt_sd_written(rt, c, 1);
 #define P(id, def) ((pw >> (id) & 1u) ? (uint32_t)iop_rt_sd_core_param(rt, c, id) : (uint32_t)(def))
@@ -173,8 +180,14 @@ static void spu_play(void)
     if (iop_us <= spu_us) return;
     spu_frac += (iop_us - spu_us) * 48000ull;
     spu_us = iop_us;
-    unsigned n = (unsigned)(spu_frac / 1000000ull);
-    spu_frac -= (uint64_t)n * 1000000ull;
+    unsigned n;
+    if (ioptimer_on && spu_frac <= 0xFFFFFFFFull) {  /* a 32-bit division by a constant: a multiply */
+        n = (uint32_t)spu_frac / 1000000u;
+        spu_frac = (uint32_t)spu_frac - n * 1000000u;
+    } else {
+        n = (unsigned)(spu_frac / 1000000ull);
+        spu_frac -= (uint64_t)n * 1000000ull;
+    }
     if (!n) return;
     pf_spu_n++;
     if (hle_snd_on) {                                 /* the mixer plays the same n samples (its own thread) */
@@ -272,6 +285,7 @@ void hle_iop_rt_init(void)
     cfg.sd.key_off = hle_spu2_key_off;
     cfg.sd.set_irq = hle_spu2_set_irq;
     cfg.sd.dma_done = hle_spu2_dma_done;
+    cfg.sd.dma_begin = hle_spu2_dma_begin;            /* (x_spulazy: a no-op without it) */
     if (hle_snd_init(spu_ram, SPU_RAM_SIZE)) cfg.sd.dma_done = snd_dma_done;     /* the mixer (off by default) */
     cfg.sd_dma_round64 = 1;
     cfg.log = rt_log;
@@ -279,6 +293,9 @@ void hle_iop_rt_init(void)
     cfg.ee_read = ee_read;
     cfg.pad_read = pad_read;
     cfg.vblank_hz = hle_vblank_hz;                    /* the runtime delivers the IOP's vblanks from its clock */
+    cfg.fn_cache = hle_x_opt("iopfncache", 0) > 0;    /* x_iopfncache (default 0): iop_rt_fn's address cache */
+    cfg.timer_memo = ioptimer_on = hle_x_opt("ioptimer", 0) > 0;   /* x_ioptimer: timer periods kept, 32-bit divisions */
+    cregs_gen_on = hle_x_opt("cregsgen", 0) > 0;      /* x_cregsgen: snd_cregs only after a core register write */
     rt = iop_rt_create(&cfg);
     if (!rt) {
         LOG("IOP: runtime not created\n");
@@ -443,7 +460,7 @@ static void iop_rt_vblank_(void)
             uint64_t period = iop_rt_timer_active(rt, k) ? iop_rt_timer_period_ns(rt, k) : 0;
             if (!period) { timer_acc_ns[k] = 0; continue; }
             uint64_t left = timer_acc_ns[k] >= period ? 0 : period - timer_acc_ns[k];
-            uint64_t d = iop_us + (left + 999u) / 1000u;
+            uint64_t d = iop_us + (ioptimer_on && left < 0xFFFFF000u ? (uint32_t)(left + 999u) / 1000u : (left + 999u) / 1000u);
             if (kk < 0 || d < due) kk = k, due = d;
         }
         if (kk < 0 || due > target) break;
@@ -472,6 +489,7 @@ void hle_iop_rt_report(void)
 {
     if (!rt) return;
     const IopRtStats *s = iop_rt_stats(rt);
+    hle_spu2_sync();                                  /* (x_spulazy: the block count below) */
     LOG("IOP runtime: %u module(s) loaded (%u repeated loads not started), %u RPC calls answered, reply fingerprint "
         "%016llx\n", n_loaded, dup_loads, n_calls, (unsigned long long)reply_fp);
     LOG("IOP runtime: threads %u, switches %u, semas %u, evflags %u, unresolved imports %u, unimplemented calls %u, "

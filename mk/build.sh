@@ -204,7 +204,18 @@ if [ "$TARGET" = vita ]; then
   BUILD_ID="$(date +%m%d-%H%M)_core-$(rev "$SRC")_pack-$(rev "$PACK_DIR")"   # no spaces: a make variable
   echo "build id: $BUILD_ID"
   rm -f obj/hle/hle_vita.o                               # its build id define changes every build
+  # IOP_OPT (env, default empty): extra compiler flags for the IOP units (the runtime and the translated modules), e.g.
+  # IOP_OPT="-O3 -marm"; their objects are rebuilt when it changes
+  IOP_OBJS=""
+  if [ -n "$PACK_IOP_MODULES" ]; then
+    IOP_OBJS="obj/hle/iop_rt.o obj/hle/iop_rt_libs.o"
+    for m in $PACK_IOP_MODULES; do IOP_OBJS="$IOP_OBJS obj/hle/$(basename "${m#*=}" .c).o"; done
+  fi
+  echo "${IOP_OPT:-}" > iopflags.new
+  cmp -s iopflags.new iopflags.txt || rm -f $IOP_OBJS
+  mv iopflags.new iopflags.txt
   make -f "$SRC/mk/Makefile.vita" vpk HLE_DEFS="$HLE_DEFS -DHLE_BUILD_ID=\\\"$BUILD_ID\\\"" PACK_LDFLAGS="$PACK_VITA_LDFLAGS" \
+       IOP_OBJS="$IOP_OBJS" IOP_OPT="${IOP_OPT:-}" \
        VITA_TITLE="${BUILD_ID%%_*} ${PACK_TITLE:-PS2RC}" > make.log 2>&1
   mk_status=$?
   grep -E "error|warning: implicit|undefined reference|vita-elf-create:|Aborted" make.log | head -40

@@ -18,6 +18,12 @@ GEN_OPT ?= -O2
 CFLAGS_GEN = $(GEN_OPT) $(ARCH) -std=gnu11 -w $(FPFLAGS) -Ihle/rt -Igen $(GEN_EXTRA)
 CFLAGS_HLE = -O2 -g $(ARCH) -std=gnu11 -DHLE_VITA -Wall -Wno-unused-function -Wno-unused-variable -Wno-format \
              -Wno-format-truncation $(FPFLAGS) -Ihle/rt -Ihle -Igen $(HLE_DEFS)
+# IOP_OPT (from build.sh's environment): extra flags for the IOP units IOP_OBJS (the later -O / -marm win)
+IOP_OPT  ?=
+IOP_OBJS ?=
+ifneq ($(strip $(IOP_OPT)),)
+$(IOP_OBJS): CFLAGS_HLE += $(IOP_OPT)
+endif
 # SceNet / SceNetCtl: --netlog only (the module is loaded at run time, hle_vita_netlog.c)
 LIBS     = -lvitashark -lSceShaccCgExt -ltaihen_stub -lSceShaccCg_stub \
            -lSceGxm_stub -lSceSysmodule_stub -lSceAppMgr_stub -lSceDisplay_stub -lSceCtrl_stub -lSceTouch_stub -lScePower_stub -lSceSysmem_stub -lSceIofilemgr_stub \

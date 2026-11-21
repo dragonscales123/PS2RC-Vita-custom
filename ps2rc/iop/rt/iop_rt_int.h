@@ -70,6 +70,9 @@ typedef struct IopTimer {
     int used, started;
     uint32_t source, size, prescale, mode, compare, handler, common;
     uint32_t gp;
+    uint32_t pc_compare, pc_prescale, pc_source;   /* cfg.timer_memo: the period below is for these */
+    uint64_t pc_ns;
+    int pc_valid;
 } IopTimer;
 
 typedef struct IopAlarm {
@@ -124,6 +127,13 @@ struct IopRt {
     IopFd fd[IOP_MAX_FDS];
     const IopModule *mods[IOP_MAX_MODULES];
     int nmods;
+    /* cfg.fn_cache: address -> translated function (kind 1: a module's fn_at, 2: an import stub), direct-mapped;
+       valid while nmods is fnc_nmods (modules are never unloaded, their imports are resolved once at load) */
+#define IOP_FNC_SIZE 256
+    uint32_t fnc_addr[IOP_FNC_SIZE];
+    IopFn fnc_fn[IOP_FNC_SIZE];
+    uint8_t fnc_kind[IOP_FNC_SIZE];
+    int fnc_nmods;
     IopBind binds[IOP_MAX_BINDS];
     int nbinds;
     int intr_level;
@@ -144,6 +154,7 @@ struct IopRt {
         uint32_t vaddr[2][24][2];       /* per voice: SSA, LSAX (sceSdGetAddr reads them back per voice) */
         uint32_t cattr[2][16];
         uint32_t effect[2][5];          /* sceSdSetEffectAttr: mode, depth L / R, delay, feedback */
+        uint32_t cgen;                  /* bumped by every write of cparam / sw / cattr / effect (iop_rt_sd_core_gen) */
         /* sceSdBlockTrans in loop mode (AutoDMA): the core reads its ring buffer at 48 kHz, 16-bit stereo; the
            transfer handler runs at the end of each half */
         int bt_loop[2];

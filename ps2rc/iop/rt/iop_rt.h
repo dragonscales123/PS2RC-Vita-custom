@@ -180,6 +180,12 @@ typedef struct IopRtConfig {
        (iop_rt_advance_us releases the vblank waiters at every multiple of 1/vblank_hz s, in time order with the
        delays) and the embedding does not call iop_rt_vblank; 0 = the embedding delivers them */
     int vblank_hz;
+    /* 1 = indirect calls / handlers / thread entries find their translated function through a 256-entry address cache
+       instead of asking every module's fn_at (and scanning the import stubs) each time; 0 = no cache */
+    int fn_cache;
+    /* 1 = iop_rt_timer_period_ns keeps each timer's period until its compare / prescale / source change (the same
+       64-bit arithmetic, done once per change); 0 = computed at every call */
+    int timer_memo;
 } IopRtConfig;
 
 IopRt *iop_rt_create(const IopRtConfig *cfg);
@@ -215,6 +221,8 @@ uint32_t iop_rt_sd_effect(IopRt *rt, unsigned core, unsigned k);
    core parameters (switches = 0) or switches (1) written since boot, a bit per id */
 uint32_t iop_rt_sd_core_attr(IopRt *rt, unsigned core, unsigned k);
 uint32_t iop_rt_sd_written(IopRt *rt, unsigned core, int switches);
+/* changes whenever a core parameter, switch, core attribute or effect attribute is written (any core) */
+uint32_t iop_rt_sd_core_gen(IopRt *rt);
 extern uint64_t iop_sd_calls[];                         /* libsd calls per function */
 extern const char *const iop_sd_call_names[];
 extern const int iop_sd_call_count;     /* SPU2 IRQ -> libsd's SPU2 interrupt handler */

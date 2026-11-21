@@ -8,6 +8,7 @@
 #include <string.h>
 #include "hle_spu2.h"
 #include "hle_snd.h"                                 /* the mixer: every input of the model, in order */
+#include "hle_fast.h"                                /* x_spuskip */
 
 typedef struct {
     uint16_t voll, volr, pitch, adsr1, adsr2;
@@ -25,6 +26,8 @@ typedef struct {
 } Voice;
 
 static Voice v[48];
+static void catch_up(unsigned i);                  /* x_spulazy (below) */
+void hle_spu2_sync(void);
 static uint8_t *ram;
 static uint32_t ram_size;
 static uint32_t irq_addr;
@@ -37,6 +40,47 @@ static const int32_t f0[5] = {0, 60, 115, 98, 122}, f1[5] = {0, 0, -52, -55, -60
 static void check_irq(uint32_t a, uint32_t n)
 {
     if (irq_on && !irq_hit && irq_addr >= a && irq_addr < a + n) irq_hit = 1;
+}
+
+/* x_spuskip 1 (default 0): run_event's windows run over plain blocks. A block whose flag byte has neither the loop end
+   (bit 0) nor the loop start (bit 2) changes nothing at its fetch but nax (+16), bpos (0) and the fetch count; a bitmap
+   of the other ("marked") blocks, kept by every SPU RAM write (hle_spu2_dma_done, libsd's only writer), lets a window
+   end at the next marked block (or at the IRQ address's block while an IRQ is armed) instead of at every fetch */
+#define SKIP_MAXRAM (2u << 20)
+static int skip_on;
+static uint32_t skip_map[SKIP_MAXRAM / 16 / 32];   /* bit = the block's flags have bit 0 or 2 */
+uint64_t hle_spu2_skipstats[2];                    /* windows extended, plain blocks skipped inside them */
+
+static void skip_mark(uint32_t addr, uint32_t size)
+{
+    if (!skip_on || !size) return;
+    uint32_t b0 = (addr & (ram_size - 1)) >> 4, nb = ((addr & 15u) + size + 15u) >> 4, tot = ram_size >> 4;
+    if (nb > tot) nb = tot;
+    for (uint32_t k = 0, b = b0; k < nb; k++, b = b + 1 == tot ? 0 : b + 1) {
+        uint32_t bit = 1u << (b & 31);
+        if (ram[b * 16 + 1] & 5) skip_map[b >> 5] |= bit;
+        else skip_map[b >> 5] &= ~bit;
+    }
+}
+
+/* plain blocks from byte address a (masked, 16-aligned) on, at most `max` (wrapping at the end of SPU RAM) */
+static uint32_t skip_plain(uint32_t a, uint32_t max)
+{
+    uint32_t tot = ram_size >> 4, b = a >> 4, n = 0;
+    uint32_t irqb = irq_on && !irq_hit ? (irq_addr & (ram_size - 1)) >> 4 : 0xFFFFFFFFu;
+    while (n < max) {
+        uint32_t w = skip_map[b >> 5] >> (b & 31);  /* the marked bits from b to the end of its word */
+        uint32_t left = 32 - (b & 31);
+        uint32_t run = w ? (uint32_t)__builtin_ctz(w) : left;
+        if (run > left) run = left;
+        if (irqb != 0xFFFFFFFFu && irqb >= b && irqb < b + run) run = irqb - b;
+        if (run > max - n) run = max - n;
+        n += run;
+        if (run < left || n >= max) break;
+        b += run;
+        if (b >= tot) b = 0;
+    }
+    return n;
 }
 
 static void fetch(Voice *x, int idx)
@@ -147,6 +191,8 @@ void hle_spu2_init(uint8_t *spu_ram, uint32_t size)
     ram_size = size;
     memset(v, 0, sizeof v);
     for (int i = 0; i < 48; i++) { v[i].phase = 4; v[i].bpos = 28; }
+    skip_on = hle_x_opt("spuskip", 0) > 0 && size >= 512 && size <= SKIP_MAXRAM && !(size & (size - 1));
+    if (skip_on) skip_mark(0, size);
 }
 
 void hle_spu2_set_param(void *u, unsigned voice, unsigned param, uint16_t value)
@@ -154,6 +200,7 @@ void hle_spu2_set_param(void *u, unsigned voice, unsigned param, uint16_t value)
     (void)u;
     if (voice >= 48) return;
     if (hle_snd_on) hle_snd_param(voice, param, value);
+    if (param >= 2) catch_up(voice);               /* (the volumes are read by a mix only) */
     Voice *x = &v[voice];
     switch (param) {
     case 0: x->voll = value; break;
@@ -170,12 +217,25 @@ void hle_spu2_set_addr(void *u, unsigned voice, unsigned which, uint32_t addr)
     (void)u;
     if (voice >= 48) return;
     if (hle_snd_on) hle_snd_addr(voice, which, addr);
+    catch_up(voice);
     if (which == 0) v[voice].ssa = addr & ~15u;
     else { v[voice].lsa = addr & ~15u; v[voice].lsa_set = 1; }
 }
 
-uint16_t hle_spu2_get_envx(void *u, unsigned voice) { (void)u; return voice < 48 ? (uint16_t)v[voice].env : 0; }
-uint32_t hle_spu2_get_nax(void *u, unsigned voice) { (void)u; return voice < 48 ? v[voice].nax : 0; }
+uint16_t hle_spu2_get_envx(void *u, unsigned voice)
+{
+    (void)u;
+    if (voice >= 48) return 0;
+    catch_up(voice);
+    return (uint16_t)v[voice].env;
+}
+uint32_t hle_spu2_get_nax(void *u, unsigned voice)
+{
+    (void)u;
+    if (voice >= 48) return 0;
+    catch_up(voice);
+    return v[voice].nax;
+}
 
 void hle_spu2_key_on(void *u, unsigned core, uint32_t mask)
 {
@@ -183,6 +243,7 @@ void hle_spu2_key_on(void *u, unsigned core, uint32_t mask)
     if (hle_snd_on) hle_snd_key(core, mask, 1);
     for (int i = 0; i < 24; i++)
         if (mask & (1u << i)) {
+            catch_up(core * 24 + i);
             Voice *x = &v[core * 24 + i];
             x->on = 1;
             x->phase = 0;
@@ -203,8 +264,10 @@ void hle_spu2_key_off(void *u, unsigned core, uint32_t mask)
 {
     (void)u;
     if (hle_snd_on) hle_snd_key(core, mask, 0);
-    for (int i = 0; i < 24; i++)
+    for (int i = 0; i < 24; i++) {
+        if (mask & (1u << i)) catch_up(core * 24 + i);
         if (mask & (1u << i) && v[core * 24 + i].phase < 3) v[core * 24 + i].phase = 3;
+    }
 }
 
 uint64_t hle_spu2_irq_sets;
@@ -214,18 +277,31 @@ void hle_spu2_set_irq(void *u, uint32_t addr, int enable)
     (void)u;
     if (hle_spu2_irq_sets < 16) { hle_spu2_irq_log[hle_spu2_irq_sets][0] = addr; hle_spu2_irq_log[hle_spu2_irq_sets][1] = (uint32_t)enable; }
     hle_spu2_irq_sets++;
+    hle_spu2_sync();
     irq_addr = addr;
     irq_on = enable;
     if (!enable) irq_hit = 0;
+}
+
+/* SPU RAM is about to be written: the voices play what they fetch before it */
+void hle_spu2_dma_begin(void *u, uint32_t addr, uint32_t size)
+{
+    (void)u; (void)addr; (void)size;
+    hle_spu2_sync();
 }
 
 void hle_spu2_dma_done(void *u, uint32_t addr, uint32_t size)
 {
     (void)u;
     check_irq(addr, size);
+    skip_mark(addr, size);
 }
 
-uint32_t hle_spu2_endx(unsigned core) { return endx[core & 1]; }
+uint32_t hle_spu2_endx(unsigned core)
+{
+    hle_spu2_sync();
+    return endx[core & 1];
+}
 
 /* hle_spu2_run(n, NULL) (no mix) voice by voice: the voices do not interact within a run (the IRQ is one flag, ENDX
    one bit per voice), so each one's n samples in a row leave the same state as the sample-major loop; per sample the
@@ -376,12 +452,11 @@ static void sample_exact(Voice *x, int i, uint32_t pitch)
     envelope(x);
 }
 
-static void run_event(unsigned n)
+static void run_voice(int i, unsigned n)
 {
-    hle_spu2_evstats[0]++;
-    for (int i = 0; i < 48; i++) {
+    {
         Voice *x = &v[i];
-        if (!x->on) continue;
+        if (!x->on) return;
         uint32_t pitch = x->pitch > 0x3FFF ? 0x3FFF : x->pitch;
         uint32_t inv = pitch ? 0xFFFFFFFFu / pitch : 0;   /* need / pitch as a multiply (+ one correction) */
         uint32_t rem = n;
@@ -392,6 +467,12 @@ static void run_event(unsigned n)
             else if (x->frac >= 0x1000) kf = 1;
             else {
                 uint32_t j = x->bpos >= 28 ? 1 : 29 - (uint32_t)x->bpos;
+                if (skip_on) {                         /* the fetches of plain blocks need no event sample */
+                    uint32_t maxb = (uint32_t)(((uint64_t)rem * pitch >> 12) / 28) + 1;
+                    if (maxb > 0x8000) maxb = 0x8000;  /* j * 0x1000 stays inside 32 bits */
+                    uint32_t p = skip_plain(x->nax & (ram_size - 1) & ~15u, maxb);
+                    if (p) { j += 28 * p; hle_spu2_skipstats[0]++; }
+                }
                 uint32_t need = j * 0x1000 - x->frac + pitch - 1;  /* kf = need / pitch */
                 kf = (uint32_t)(((uint64_t)need * inv) >> 32);
                 if ((kf + 1) * pitch <= need) kf++;
@@ -399,8 +480,25 @@ static void run_event(unsigned n)
             uint32_t w = kf - 1 < rem ? kf - 1 : rem;
             uint32_t s = env_run(x, w);
             if (s && pitch) {
-                uint32_t tot = x->frac + s * pitch;
-                x->bpos += (int)(tot >> 12);
+                uint32_t tot;
+                if (!skip_on) {
+                    tot = x->frac + s * pitch;
+                    x->bpos += (int)(tot >> 12);
+                } else {                               /* m positions; the fetches among them are of plain blocks */
+                    uint64_t t64 = x->frac + (uint64_t)s * pitch;
+                    tot = (uint32_t)t64;
+                    uint32_t m = (uint32_t)(t64 >> 12), b = (uint32_t)x->bpos;
+                    uint32_t first = b >= 28 ? 1 : 29 - b;             /* the position of the first fetch */
+                    if (m < first) x->bpos = (int)(b + m);
+                    else {
+                        uint32_t f = (m - first) / 28 + 1;           /* fetches */
+                        uint32_t a = x->nax & (ram_size - 1) & ~15u;
+                        x->nax = ((a + 16u * (f - 1)) & (ram_size - 1)) + 16u;
+                        x->bpos = (int)((m - first) % 28 + 1);
+                        hle_spu2_stats[1] += f;
+                        hle_spu2_skipstats[1] += f;
+                    }
+                }
                 x->frac = tot & 0xFFF;
             }
             hle_spu2_evstats[1] += s;
@@ -411,6 +509,42 @@ static void run_event(unsigned n)
             rem--;
         }
     }
+}
+
+static void run_event(unsigned n)
+{
+    hle_spu2_evstats[0]++;
+    for (int i = 0; i < 48; i++) run_voice(i, n);
+}
+
+/* x_spulazy 1 (default 0; with x_spufast 3 and no IRQ armed): hle_spu2_run(n, NULL) only counts the samples; voice i
+   plays its share (run_voice) when something reads or changes its state: ENVX / NAX reads, pitch / ADSR / address
+   writes, key on / off of it; every voice before an SPU RAM write (hle_spu2_dma_begin), an IRQ setting, an ENDX read,
+   a mixed run and the report (hle_spu2_sync). A voice's state is its own (the IRQ is one flag, ENDX a bit per voice,
+   the block count a sum): run(a) then run(b) leaves what run(a + b) leaves, so the catch-up is exact */
+static int lazy_on;
+static uint64_t lazy_t, lazy_done[48];               /* samples counted; samples voice i has played */
+uint64_t hle_spu2_lazystats[2];                      /* catch-ups that ran a voice, samples counted lazily */
+
+static void catch_up(unsigned i)
+{
+    if (!lazy_on) return;
+    uint64_t d = lazy_t - lazy_done[i];
+    if (!d) return;
+    lazy_done[i] = lazy_t;
+    if (!v[i].on) return;
+    hle_spu2_lazystats[0]++;
+    while (d) {
+        unsigned k = d > 0x40000000u ? 0x40000000u : (unsigned)d;
+        run_voice((int)i, k);
+        d -= k;
+    }
+}
+
+void hle_spu2_sync(void)
+{
+    if (!lazy_on) return;
+    for (unsigned i = 0; i < 48; i++) catch_up(i);
 }
 
 #include "hle_fast.h"
@@ -427,7 +561,21 @@ int hle_spu2_run(unsigned n, int16_t *out)
     static int mode = -1;                          /* x_spufast: 1 (default) the no-mix run voice by voice, 0 off,
                                                       2 check it against the reference on every run, 3 the no-mix run
                                                       event by event (run_event), 4 check run_event on every run */
-    if (mode < 0) mode = hle_x_opt("spufast", 3);
+    if (mode < 0) {
+        mode = hle_x_opt("spufast", 3);
+        lazy_on = mode == 3 && hle_x_opt("spulazy", 0) > 0;
+    }
+    if (lazy_on) {
+        if (!out && !irq_on) {                     /* counted only (no IRQ armed: nothing can come of the run now) */
+            lazy_t += n;
+            hle_spu2_lazystats[1] += n;
+            hle_spu2_stats[0] += n;
+            return 0;
+        }
+        hle_spu2_sync();                           /* eager from here: every voice where the counted samples left it */
+        lazy_t += n;
+        for (unsigned i = 0; i < 48; i++) lazy_done[i] = lazy_t;
+    }
     if (out || !mode) return run_ref(n, out);
     void (*nomix)(unsigned) = mode >= 3 ? run_event : run_nomix;
     if (mode == 2 || mode == 4) {
@@ -458,6 +606,9 @@ int hle_spu2_run(unsigned n, int16_t *out)
             LOG("SPU2 spufast check (mode %d): %llu runs, %llu differ; events: %llu calls, %llu voice-samples, %llu iterations\n",
                 mode, (unsigned long long)checks, (unsigned long long)bad, (unsigned long long)hle_spu2_evstats[0],
                 (unsigned long long)hle_spu2_evstats[1], (unsigned long long)hle_spu2_evstats[2]);
+        if (checks % 2000 == 0 && skip_on)
+            LOG("SPU2 spuskip: %llu windows extended over %llu plain blocks\n", (unsigned long long)hle_spu2_skipstats[0],
+                (unsigned long long)hle_spu2_skipstats[1]);
         return r;
     }
     nomix(n);
@@ -511,6 +662,7 @@ static int run_ref(unsigned n, int16_t *out)
 /* the mixer's check (hle_iop_rt.c, PS2RC_SND_CHECK) */
 void hle_spu2_voice_state(unsigned i, int *on, int *phase, int32_t *env, uint32_t *nax)
 {
+    catch_up(i % 48);
     Voice *x = &v[i % 48];
     *on = x->on, *phase = x->phase, *env = x->env, *nax = x->nax;
 }
@@ -520,6 +672,7 @@ void hle_spu2_voice_state(unsigned i, int *on, int *phase, int32_t *env, uint32_
 uint32_t hle_spu2_debug_voice(unsigned i, char *out, int n)
 {
     if (i >= 48 || n <= 0) return 0;
+    catch_up(i);
     Voice *x = &v[i];
     int k = snprintf(out, (size_t)n, "on %d ph %d pitch %x adsr %04x/%04x ssa %x lsa %x nax %x", x->on, x->phase,
                      x->pitch, x->adsr1, x->adsr2, x->ssa, x->lsa, x->nax);

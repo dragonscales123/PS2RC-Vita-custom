@@ -324,7 +324,7 @@ static void sd_set_param(IopCpu *c)
     IopRt *rt = c->rt;
     uint32_t e = A(0) & 0xFFFF, core = e & 1u, v = (e >> 1) & 31u, id = (e >> 8) & 0xFF;
     uint16_t val = (uint16_t)A(1);
-    if (e & 0x80) { rt->sd.cparam[core][id & 31u] = val; rt->sd.cparam_set[core] |= 1u << (id & 31u); RET(0); return; }   /* core parameter (volumes, mix) */
+    if (e & 0x80) { rt->sd.cparam[core][id & 31u] = val; rt->sd.cparam_set[core] |= 1u << (id & 31u); rt->sd.cgen++; RET(0); return; }   /* core parameter (volumes, mix) */
     if (v < 24) rt->sd.vparam[core][v][id & 7u] = val;
     if (id <= 4 && v < 24 && SD_SPU(rt)->set_param) SD_SPU(rt)->set_param(SD_SPU(rt)->user, core * 24u + v, id, val);
     RET(0);
@@ -355,6 +355,7 @@ static void sd_set_switch(IopCpu *c)
     uint32_t e = A(0) & 0xFFFF, core = e & 1u, id = (e >> 8) & 0xFF, val = A(1) & 0xFFFFFFu;
     rt->sd.sw[core][id & 31u] = val;
     rt->sd.sw_set[core] |= 1u << (id & 31u);
+    rt->sd.cgen++;
     if (id == 0x15 || id == 0x16) sd_trace(rt, id == 0x15 ? "keyon" : "keyoff", core, val, 0);
     if (id == 0x15 && SD_SPU(rt)->key_on) SD_SPU(rt)->key_on(SD_SPU(rt)->user, core, val);
     else if (id == 0x16 && SD_SPU(rt)->key_off) SD_SPU(rt)->key_off(SD_SPU(rt)->user, core, val);
@@ -411,6 +412,7 @@ static void sd_set_core_attr(IopCpu *c)
     IopRt *rt = c->rt;
     uint32_t e = A(0) & 0xFFFF, core = e & 1u, id = e & ~1u;
     rt->sd.cattr[core][(id >> 1) & 15u] = A(1);
+    rt->sd.cgen++;
     if (id == 4 && core == 0) {                                /* SD_CORE_IRQ_ENABLE */
         rt->sd.irq_enable = A(1) ? 1 : 0;
         sd_set_irq(rt);
@@ -425,6 +427,7 @@ static void sd_set_effect_attr(IopCpu *c)
     iop_sd_calls[8]++;
     uint32_t core = A(0) & 1u;
     for (int k = 0; k < 5; k++) c->rt->sd.effect[core][k] = rd32(c->rt, A(1) + 4u * k);
+    c->rt->sd.cgen++;
     RET(0);
 }
 
@@ -555,6 +558,7 @@ uint32_t iop_rt_sd_core_switch(IopRt *rt, unsigned core, unsigned id) { return r
 uint32_t iop_rt_sd_effect(IopRt *rt, unsigned core, unsigned k) { return k < 5 ? rt->sd.effect[core & 1u][k] : 0; }
 uint32_t iop_rt_sd_core_attr(IopRt *rt, unsigned core, unsigned k) { return rt->sd.cattr[core & 1u][k & 15u]; }
 uint32_t iop_rt_sd_written(IopRt *rt, unsigned core, int switches) { return switches ? rt->sd.sw_set[core & 1u] : rt->sd.cparam_set[core & 1u]; }
+uint32_t iop_rt_sd_core_gen(IopRt *rt) { return rt->sd.cgen; }
 
 static void sd_trans_status(IopCpu *c) { iop_sd_calls[16]++; RET(1); }          /* finished */
 

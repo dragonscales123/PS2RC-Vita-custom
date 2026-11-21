@@ -14,6 +14,8 @@ void hle_spu2_key_on(void *u, unsigned core, uint32_t mask24);
 void hle_spu2_key_off(void *u, unsigned core, uint32_t mask24);
 void hle_spu2_set_irq(void *u, uint32_t addr, int enable);
 void hle_spu2_dma_done(void *u, uint32_t addr, uint32_t size);
+void hle_spu2_dma_begin(void *u, uint32_t addr, uint32_t size);   /* x_spulazy: catch every voice up first */
+void hle_spu2_sync(void);                                          /* x_spulazy: every voice played to now */
 uint32_t hle_spu2_endx(unsigned core);
 /* play n samples (48 kHz); out = n stereo frames or NULL; returns 1 when the IRQ address was reached */
 int hle_spu2_run(unsigned n, int16_t *out);
