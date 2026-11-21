@@ -28,8 +28,8 @@
  * front bars then do nothing. --pad-map after it still changes any zone.
  * --deadzone N (stick dead zone, 0-100 of 128, default 24), --stick-mode wide|analog (sceCtrl sampling mode, default
  * wide = SCE_CTRL_MODE_ANALOG_WIDE).
- * --ffwdkey SRC (with the core's --ffwd N > 0 and live input; default FBR: the front-touch right bar's lower half
- * (user's choice 2026-11-20; nothing with --rear-lr 1, R3 without). Previously FTR:
+ * --ffwdkey SRC (with the core's --ffwd N > 0 and live input; default L: the L shoulder = PS2 L1, as the International
+ * version's speed button; --ffwdtoggle 1 (default) makes a press switch it on / off, 0 = hold). Other choices, e.g. FTR:
  * which does nothing with --rear-lr 1, held by the right thumb while the left one walks): that source becomes the
  * hold-to-fast-forward key (hle_bootpace.h hle_ffwd_held) and is no longer a game button (without --rear-lr, FTR
  * was R2: pick another key, e.g. --ffwdkey FTL / RBR / SELECT). With --ffwd 0 nothing is reserved.
@@ -66,7 +66,8 @@
 enum { IN_DEFAULT, IN_SCRIPT, IN_LIVE, IN_MIX };
 static int in_mode = IN_DEFAULT, dead = 24, wide = 1, live_on, invert_rs, rear_lr;
 static int ffwd_key = -1;                                     /* --ffwdkey: the source (S_*), -1 = none */
-static char ffwd_key_name[16] = "FBR";             /* the front-touch right bar, lower half (nothing with --rear-lr 1; R3 without) */
+static char ffwd_key_name[16] = "L";               /* the L shoulder (PS2 L1), as the International version (user 2026-11-20) */
+static int ffwd_toggle = 1;                                   /* --ffwdtoggle N: 1 (default) a press switches it on/off, 0 hold */
 
 /* ------------------------------------------------------------------ the --pad script (as the host's) */
 #define MAX_PAD_EV 256
@@ -288,6 +289,12 @@ static uint16_t live_read(uint8_t sticks[4])
             if (z >> k & 1) m |= src_map[S_FTL + k];
         if (ffwd_key >= 0) {                                  /* --ffwdkey (the key is not a game button) */
             int ff = ffwd_key < S_FTL ? (n > 0 && (held_all & src_vita[ffwd_key]) != 0) : (int)(z >> (ffwd_key - S_FTL) & 1);
+            if (ffwd_toggle) {                                /* a press (up -> down) flips it */
+                static int ff_was, ff_on;
+                if (ff && !ff_was) ff_on = !ff_on;
+                ff_was = ff;
+                ff = ff_on;
+            }
             static unsigned ff_logged;
             if (ff != hle_ffwd_held && ff_logged < 200) {
                 ff_logged++;
@@ -439,6 +446,7 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
         (*i)++;
         return 1;
     }
+    if (!strcmp(a, "--ffwdtoggle")) { ffwd_toggle = atoi(v) != 0; (*i)++; return 1; }
     if (!strcmp(a, "--ffwdkey")) { snprintf(ffwd_key_name, sizeof ffwd_key_name, "%s", v); (*i)++; return 1; }
     if (!strcmp(a, "--invert-rs")) { invert_rs = atoi(v) & 3; (*i)++; return 1; }
     if (!strcmp(a, "--pad")) pad_script(v);
