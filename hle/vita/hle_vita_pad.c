@@ -28,8 +28,8 @@
  * front bars then do nothing. --pad-map after it still changes any zone.
  * --deadzone N (stick dead zone, 0-100 of 128, default 24), --stick-mode wide|analog (sceCtrl sampling mode, default
  * wide = SCE_CTRL_MODE_ANALOG_WIDE).
- * --ffwdkey SRC (with the core's --ffwd N > 0 and live input; default auto: FTR (front-touch right bar, upper half) with
- * --rear-lr 1, RBR (rear panel, bottom-right corner) without it - a zone with no game button either way. FTR:
+ * --ffwdkey SRC (with the core's --ffwd N > 0 and live input; default FBR: the front-touch right bar's lower half
+ * (user's choice 2026-11-20; nothing with --rear-lr 1, R3 without). Previously FTR:
  * which does nothing with --rear-lr 1, held by the right thumb while the left one walks): that source becomes the
  * hold-to-fast-forward key (hle_bootpace.h hle_ffwd_held) and is no longer a game button (without --rear-lr, FTR
  * was R2: pick another key, e.g. --ffwdkey FTL / RBR / SELECT). With --ffwd 0 nothing is reserved.
@@ -66,7 +66,7 @@
 enum { IN_DEFAULT, IN_SCRIPT, IN_LIVE, IN_MIX };
 static int in_mode = IN_DEFAULT, dead = 24, wide = 1, live_on, invert_rs, rear_lr;
 static int ffwd_key = -1;                                     /* --ffwdkey: the source (S_*), -1 = none */
-static char ffwd_key_name[16];                    /* "" = auto: FTR with --rear-lr 1, RBR without (a zone that is free either way) */
+static char ffwd_key_name[16] = "FBR";             /* the front-touch right bar, lower half (nothing with --rear-lr 1; R3 without) */
 
 /* ------------------------------------------------------------------ the --pad script (as the host's) */
 #define MAX_PAD_EV 256
@@ -476,7 +476,6 @@ int hle_vita_pad_setup(void)
     if (in_mode == IN_MIX) LOG("pad: mix: the script until %.3f s of game time, then the Vita's controls\n", script_end);
     if (!live_on) return 0;
     if (hle_ffwd_rate > 0) {                          /* --ffwd: reserve the key (after --rear-lr / --pad-map) */
-        if (!ffwd_key_name[0]) snprintf(ffwd_key_name, sizeof ffwd_key_name, "%s", rear_lr ? "FTR" : "RBR");
         for (int k = 0; k < N_SRC; k++)
             if (word_eq(ffwd_key_name, strlen(ffwd_key_name), src_name[k])) ffwd_key = k;
         if (ffwd_key < 0) LOG("pad: --ffwdkey %s: not a source name (fast-forward key off)\n", ffwd_key_name);
