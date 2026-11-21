@@ -27,6 +27,10 @@ int hle_vita_snd_log = 0;                     /* --sndlog 1: SNDSEC lines (stret
 /* --sndmask: the sound threads' CPU affinity (0: --sndcore's one core). Default cores 0-2 (0x70000): pinned to core 1
    the mixer took VIF1's time in VIF1-bound scenes (g5 dissolve 81.4 -> 71.2 %); floating, 81.2 % (placement A/B 2026-11-03) */
 int hle_vita_snd_mask = SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2;
+/* --sndmask -1 (batch 9 MX1): adaptive - starts on cores 0-2; the pack's per-vblank rule (hle_vita_snd_place) moves the mixer
+   (and the output thread unless --sndoutmask) between 0x30000 (off the GS thread's core 2) and 0x70000 */
+static int snd_adapt, snd_cur_mask;
+static uint64_t snd_adapt_t, snd_adapt_n;
 int hle_vita_snd_opt = 0, hle_vita_snd_core = 1, hle_vita_snd_lat_ms = 100, hle_vita_snd_vol = 32768;
 /* the mixer's priority: --sndprio (default below the game's threads: it takes core 1's idle time, VIF1 first) and
    --sndboost, taken while the output's fill is under half the target (0 = never; 0x40 is the highest a user thread
@@ -210,7 +214,9 @@ void hle_vita_audio_init(void)
     int mask = masks[(unsigned)hle_vita_snd_core & 3u];
     /* --sndmask (e.g. 0x50000 = cores 0 and 2): the threads float over those cores - in VIF1-bound scenes core 1 has
        no idle time, and a mixer pinned there took it from VIF1 (g5 dissolve: 82.0 -> 71.3 %) */
-    if (hle_vita_snd_mask) mask = hle_vita_snd_mask;
+    if (hle_vita_snd_mask == -1) { snd_adapt = 1; mask = SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2; }
+    else if (hle_vita_snd_mask) mask = hle_vita_snd_mask;
+    snd_cur_mask = mask;
     A.sema = sceKernelCreateSema("ps2rc_snd", 0, 0, 1, NULL);
     A.th_mix = sceKernelCreateThread("ps2rc_sndmix", mix_main, hle_vita_snd_prio, 0x8000, 0, mask, NULL);
     if (A.th_mix < 0 && mask == SCE_KERNEL_CPU_MASK_SYSTEM) {
@@ -243,6 +249,26 @@ void hle_vita_audio_init(void)
         hle_vita_snd_opt == 2 ? "gap" : "time-stretch", A.port, RATE, AS_HOP, hle_vita_snd_lat_ms, hle_vita_snd_vol,
         hle_vita_snd_core, mask);
 }
+
+/* --sndmask -1: the pack's rule asks for a mask (0x30000 / 0x70000); applied on a change, at most once a second (timing only:
+   the mixer's work is the same wherever it runs). Returns the mask in force (0: not adaptive) */
+int hle_vita_snd_place(int mask)
+{
+    if (!snd_adapt || A.th_mix < 0) return 0;
+    if (mask != snd_cur_mask) {
+        const uint64_t t = sceKernelGetProcessTimeWide();
+        if (snd_adapt_t && t - snd_adapt_t < 1000000u) return snd_cur_mask;
+        snd_adapt_t = t;
+        if (sceKernelChangeThreadCpuAffinityMask(A.th_mix, mask) >= 0) {
+            if (!snd_out_mask) sceKernelChangeThreadCpuAffinityMask(A.th_out, mask);
+            snd_cur_mask = mask;
+            snd_adapt_n++;
+            LOG("VITA snd: mixer mask %#x (change %llu)\n", (unsigned)mask, (unsigned long long)snd_adapt_n);
+        }
+    }
+    return snd_cur_mask;
+}
+uint64_t hle_vita_snd_place_changes(void) { return snd_adapt_n; }
 
 /* the exit path: the threads ended and the port closed before the process goes */
 /* a thread's CPU time (the kernel's run clock), us */
