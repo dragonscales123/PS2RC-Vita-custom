@@ -26,7 +26,7 @@
 int hle_vita_snd_log = 0;                     /* --sndlog 1: SNDSEC lines (stretch, production, fill, backlog) each second */
 /* --sndmask: the sound threads' CPU affinity (0: --sndcore's one core). Default cores 0-2 (0x70000): pinned to core 1
    the mixer took VIF1's time in VIF1-bound scenes (g5 dissolve 81.4 -> 71.2 %); floating, 81.2 % (placement A/B 2026-11-03) */
-int hle_vita_snd_mask = SCE_KERNEL_CPU_MASK_USER_0 | SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2;
+int hle_vita_snd_mask = -1;                     /* default -1 (adaptive) since 2026-11-21: starts on cores 0-2; a pack without the placement rule never moves it */
 /* --sndmask -1 (batch 9 MX1): adaptive - starts on cores 0-2; the pack's per-vblank rule (hle_vita_snd_place) moves the mixer
    (and the output thread unless --sndoutmask) between 0x30000 (off the GS thread's core 2) and 0x70000 */
 static int snd_adapt, snd_cur_mask;
