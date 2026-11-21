@@ -5,6 +5,11 @@
  * Not modelled: reverb, noise, pitch modulation, the cores' input (AutoDMA) streams, gaussian interpolation (linear
  * here), volume sweeps (a sweep register plays at its start level). */
 #include <stdint.h>
+#ifdef HLE_VITA                                         /* batch 9 lane S: Vita default 1 since 2026-11-21 (exact; device IOP step -0.22..-0.27 ms/vb) */
+#define HLE_X_VDEF 1
+#else
+#define HLE_X_VDEF 0
+#endif
 #include <string.h>
 #include "hle_spu2.h"
 #include "hle_snd.h"                                 /* the mixer: every input of the model, in order */
@@ -191,7 +196,7 @@ void hle_spu2_init(uint8_t *spu_ram, uint32_t size)
     ram_size = size;
     memset(v, 0, sizeof v);
     for (int i = 0; i < 48; i++) { v[i].phase = 4; v[i].bpos = 28; }
-    skip_on = hle_x_opt("spuskip", 0) > 0 && size >= 512 && size <= SKIP_MAXRAM && !(size & (size - 1));
+    skip_on = hle_x_opt("spuskip", HLE_X_VDEF) > 0 && size >= 512 && size <= SKIP_MAXRAM && !(size & (size - 1));
     if (skip_on) skip_mark(0, size);
 }
 
@@ -563,7 +568,7 @@ int hle_spu2_run(unsigned n, int16_t *out)
                                                       event by event (run_event), 4 check run_event on every run */
     if (mode < 0) {
         mode = hle_x_opt("spufast", 3);
-        lazy_on = mode == 3 && hle_x_opt("spulazy", 0) > 0;
+        lazy_on = mode == 3 && hle_x_opt("spulazy", HLE_X_VDEF) > 0;
     }
     if (lazy_on) {
         if (!out && !irq_on) {                     /* counted only (no IRQ armed: nothing can come of the run now) */

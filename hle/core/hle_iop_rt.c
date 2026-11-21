@@ -29,6 +29,11 @@
  * Without HLE_HAVE_IOP_RT (the pack lists no module) every entry point is a no-op.
  */
 #include <ctype.h>
+#ifdef HLE_VITA                                         /* batch 9 lane S: Vita default 1 since 2026-11-21 (exact; device IOP step -0.22..-0.27 ms/vb) */
+#define HLE_X_VDEF 1
+#else
+#define HLE_X_VDEF 0
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -293,9 +298,9 @@ void hle_iop_rt_init(void)
     cfg.ee_read = ee_read;
     cfg.pad_read = pad_read;
     cfg.vblank_hz = hle_vblank_hz;                    /* the runtime delivers the IOP's vblanks from its clock */
-    cfg.fn_cache = hle_x_opt("iopfncache", 0) > 0;    /* x_iopfncache (default 0): iop_rt_fn's address cache */
-    cfg.timer_memo = ioptimer_on = hle_x_opt("ioptimer", 0) > 0;   /* x_ioptimer: timer periods kept, 32-bit divisions */
-    cregs_gen_on = hle_x_opt("cregsgen", 0) > 0;      /* x_cregsgen: snd_cregs only after a core register write */
+    cfg.fn_cache = hle_x_opt("iopfncache", HLE_X_VDEF) > 0;    /* x_iopfncache (default 0): iop_rt_fn's address cache */
+    cfg.timer_memo = ioptimer_on = hle_x_opt("ioptimer", HLE_X_VDEF) > 0;   /* x_ioptimer: timer periods kept, 32-bit divisions */
+    cregs_gen_on = hle_x_opt("cregsgen", HLE_X_VDEF) > 0;      /* x_cregsgen: snd_cregs only after a core register write */
     rt = iop_rt_create(&cfg);
     if (!rt) {
         LOG("IOP: runtime not created\n");
