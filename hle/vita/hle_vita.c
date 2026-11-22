@@ -907,6 +907,7 @@ static void read_args(void)
             paced = v && (!strcmp(v, "0") || !strcmp(v, "1")) ? atoi(argv[++i]) : 1;
         else if (!strcmp(a, "--pacelag") && v) pace_lag_ms = atoi(argv[++i]), pacelag_set = 1;
         else if (!strcmp(a, "--rtclock") && v) hle_rtclock_on = atoi(argv[++i]);          /* hle_bootpace.h */
+        else if (!strcmp(a, "--discslim") && v) hle_x_set("discslim", atoi(argv[++i]));   /* hle_disc.c: disc/DISC.SLIM */
         else if (!strcmp(a, "--rtclockmax") && v) hle_rtclock_max_ms = atoi(argv[++i]);
         else if (hle_ffwd_arg(argc, argv, &i)) ;                   /* --ffwd N, --ffwd-at (hle_bootpace.h) */
         else if (!strcmp(a, "--presentstate") && v) hle_x_set("presentstate", atoi(argv[++i]));   /* x_presentstate: hle_vita_gxm.c */

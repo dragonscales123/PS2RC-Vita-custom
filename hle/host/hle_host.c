@@ -67,6 +67,7 @@
 #include "hle_prof.h"
 #include "hle_memcard.h"                                     /* --memcard */
 #include "hle_bootpace.h"                                    /* --rtclock */
+#include "hle_fast.h"                                        /* --discslim (hle_x_set) */
 
 static FILE *logf_;
 static double t_start;
@@ -709,6 +710,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--mmio-profile") && i + 1 < argc) mmio_profile_path = argv[++i];
         else if (!strcmp(argv[i], "--alias-report") && i + 1 < argc) alias_report_path = argv[++i];
         else if (!strcmp(argv[i], "--disc-usage") && i + 1 < argc) disc_usage_path = argv[++i];
+        else if (!strcmp(argv[i], "--discslim") && i + 1 < argc) hle_x_set("discslim", atoi(argv[++i]));   /* hle_disc.c */
         else if (!strcmp(argv[i], "--disc-override") && i + 1 < argc) {
             char *spec = argv[++i], *eq = strchr(spec, '=');
             if (!eq) { fprintf(stderr, "--disc-override ISO_PATH=FILE\n"); return 2; }
