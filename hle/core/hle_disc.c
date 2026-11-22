@@ -279,6 +279,20 @@ int hle_disc_init(const char *dir, const char *mapfile, const char *metafile)
         if (tp && *tp && (trace_f = fopen(tp, "w")) != NULL) setvbuf(trace_f, NULL, _IOFBF, 1 << 16);
     }
     int sl = hle_x_opt("discslim", 0);
+    if (sl == 0 && whole >= 0) {                     /* auto: no whole image but a DISC.SLIM beside it -> read the slim one */
+        char ip[512], sp[512], *dot;
+        snprintf(ip, sizeof ip, "%s/%s", dir, files[whole].rel);
+        snprintf(sp, sizeof sp, "%s", ip);
+        dot = strrchr(sp, '.');
+        if (dot && !strchr(dot, '/')) snprintf(dot, sizeof sp - (size_t)(dot - sp), ".SLIM");
+        else snprintf(sp + strlen(sp), sizeof sp - strlen(sp), ".SLIM");
+        FILE *fi = fopen(ip, "rb");                  /* (stdio: the plat layer has no close; a probe only) */
+        if (fi) fclose(fi);
+        else {
+            FILE *fs = fopen(sp, "rb");
+            if (fs) { fclose(fs); sl = 1; LOG("disc: %s missing, %s present: using the slim image (--discslim 1)\n", ip, sp); }
+        }
+    }
     if (sl > 0) {
         if (whole < 0) { LOG("disc: FATAL --discslim %d: the disc map has no whole-image entry\n", sl); return 0; }
         char path[512], *dot;
