@@ -892,6 +892,7 @@ static void read_args(void)
             else o += snprintf(line + o, sizeof line - o, " %s", argv[i]);
         }
         LOG("%s\n", line);
+        hle_vita_pad_set_args(line + 9);
     }
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;

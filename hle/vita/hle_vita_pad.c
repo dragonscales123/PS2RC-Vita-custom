@@ -38,11 +38,17 @@
  */
 #include <psp2/ctrl.h>
 #include <psp2/touch.h>
+#include <psp2/rtc.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/io/dirent.h>
+#include <psp2/io/stat.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "hle_memcard.h"                                     /* hle_mc_host_dir */
 #include "hle_vita_pad.h"
 #include "hle_bootpace.h"                                     /* --ffwd: hle_ffwd_rate, hle_ffwd_held */
 
@@ -320,8 +326,137 @@ static uint16_t live_read(uint8_t sticks[4])
 #endif
 static FILE *rec_f;                                           /* --record-input */
 static char rec_name[200];
+static int rec_session = -1;                                  /* --record-session: -1 default (on with --record-input) */
+static char rec_args[8192], rec_card[128];                    /* header: the args line, the card folder's name */
 void hle_vita_input_flush(void) { if (rec_f) fflush(rec_f); }   /* once a second (hle_vita.c) and at the end */
 const char *hle_vita_input_file(void) { return rec_f ? rec_name : NULL; }   /* the recording (--netlog sends it) */
+void hle_vita_pad_set_args(const char *line) { snprintf(rec_args, sizeof rec_args, "%s", line); }
+
+/* --record-session: every boot makes its own recording <base>_<YYYYMMDD-HHMMSS>.txt and a copy of the --memcard folder
+   (cards_sessions/<card>_<same stamp>/), so a recording can be replayed from the card state it started from and a
+   boot never overwrites an earlier recording. Never blocks play: a failed copy is only a log line. */
+static char sess_log[3072];                                   /* the messages again at the recording's open: the log may not
+                                                                 be ready (or be cut) when the setup runs */
+#define SLOG(...) do { LOG(__VA_ARGS__); size_t o_ = strlen(sess_log); \
+    if (o_ < sizeof sess_log - 300) snprintf(sess_log + o_, sizeof sess_log - o_, __VA_ARGS__); } while (0)
+#define SESS_DIR VITA_DATA_DIR "/cards_sessions"
+#define SESS_KEEP 50
+static int cp_file(const char *src, const char *dst)
+{
+    FILE *a = fopen(src, "rb"), *b = a ? fopen(dst, "wb") : NULL;
+    int ok = a && b;
+    static char buf[32768];
+    size_t n;
+    while (ok && (n = fread(buf, 1, sizeof buf, a)) > 0) ok = fwrite(buf, 1, n, b) == n;
+    if (a) fclose(a);
+    if (b && fclose(b)) ok = 0;
+    return ok;
+}
+static int cp_tree(const char *src, const char *dst, unsigned *files, unsigned long *bytes)
+{
+    SceUID d = sceIoDopen(src);
+    if (d < 0) return 0;
+    sceIoMkdir(dst, 0777);
+    int ok = 1;
+    SceIoDirent e;
+    memset(&e, 0, sizeof e);
+    while (sceIoDread(d, &e) > 0) {
+        if (!strcmp(e.d_name, ".") || !strcmp(e.d_name, "..")) continue;
+        char s[400], t[400];
+        snprintf(s, sizeof s, "%s/%s", src, e.d_name);
+        snprintf(t, sizeof t, "%s/%s", dst, e.d_name);
+        if (SCE_S_ISDIR(e.d_stat.st_mode)) ok &= cp_tree(s, t, files, bytes);
+        else if (cp_file(s, t)) { (*files)++; *bytes += (unsigned long)e.d_stat.st_size; }
+        else { ok = 0; SLOG("pad: session: cannot copy %s\n", s); }
+    }
+    sceIoDclose(d);
+    return ok;
+}
+static void rm_tree(const char *path)
+{
+    SceUID d = sceIoDopen(path);
+    if (d >= 0) {
+        SceIoDirent e;
+        memset(&e, 0, sizeof e);
+        while (sceIoDread(d, &e) > 0) {
+            if (!strcmp(e.d_name, ".") || !strcmp(e.d_name, "..")) continue;
+            char s[400];
+            snprintf(s, sizeof s, "%s/%s", path, e.d_name);
+            if (SCE_S_ISDIR(e.d_stat.st_mode)) rm_tree(s);
+            else sceIoRemove(s);
+        }
+        sceIoDclose(d);
+    }
+    sceIoRmdir(path);
+}
+/* "<card>_YYYYMMDD-HHMMSS" exactly (the folders this code made) */
+static int sess_match(const char *n, const char *card)
+{
+    size_t k = strlen(card);
+    if (strncmp(n, card, k) || n[k] != '_' || strlen(n) != k + 16) return 0;
+    for (int i = 0; i < 15; i++) {
+        char c = n[k + 1 + i];
+        if (i == 8 ? c != '-' : (c < '0' || c > '9')) return 0;
+    }
+    return 1;
+}
+static void sess_prune(const char *card)
+{
+    static char names[SESS_KEEP + 64][160];
+    int n = 0;
+    SceUID d = sceIoDopen(SESS_DIR);
+    if (d < 0) return;
+    SceIoDirent e;
+    memset(&e, 0, sizeof e);
+    while (sceIoDread(d, &e) > 0)
+        if (SCE_S_ISDIR(e.d_stat.st_mode) && sess_match(e.d_name, card) && n < (int)(sizeof names / sizeof *names))
+            snprintf(names[n++], sizeof names[0], "%s", e.d_name);
+    sceIoDclose(d);
+    for (int i = 1; i < n; i++)                               /* the stamp sorts as time (same card prefix) */
+        for (int j = i; j > 0 && strcmp(names[j - 1], names[j]) > 0; j--) {
+            char t[160];
+            memcpy(t, names[j], sizeof t); memcpy(names[j], names[j - 1], sizeof t); memcpy(names[j - 1], t, sizeof t);
+        }
+    for (int i = 0; i < n - SESS_KEEP; i++) {
+        char p[400];
+        snprintf(p, sizeof p, SESS_DIR "/%s", names[i]);
+        rm_tree(p);
+        SLOG("pad: session: removed old snapshot %s (keeping the newest %d)\n", p, SESS_KEEP);
+    }
+}
+static void session_start(void)
+{
+    SceDateTime t;
+    memset(&t, 0, sizeof t);
+    sceRtcGetCurrentClockLocalTime(&t);
+    char stamp[24];
+    snprintf(stamp, sizeof stamp, "%04u%02u%02u-%02u%02u%02u", t.year, t.month, t.day, t.hour, t.minute, t.second);
+    char base[200];
+    snprintf(base, sizeof base, "%s", rec_name);
+    size_t bl = strlen(base);
+    if (bl > 4 && !strcmp(base + bl - 4, ".txt")) base[bl - 4] = 0;
+    snprintf(rec_name, sizeof rec_name, "%.150s_%s.txt", base, stamp);
+    SLOG("pad: session: recording will go to %s/%s\n", VITA_DATA_DIR, rec_name);
+    const char *mc = hle_mc_host_dir ? hle_mc_host_dir : "";
+    const char *sl = strrchr(mc, '/');
+    snprintf(rec_card, sizeof rec_card, "%s", sl ? sl + 1 : mc);
+    if (!rec_card[0]) { SLOG("pad: session: no card folder: no snapshot\n"); return; }
+    char dst[400];
+    snprintf(dst, sizeof dst, SESS_DIR "/%s_%s", rec_card, stamp);
+    sceIoMkdir(VITA_DATA_DIR, 0777);
+    sceIoMkdir(SESS_DIR, 0777);
+    unsigned files = 0;
+    unsigned long bytes = 0;
+    unsigned t0 = sceKernelGetProcessTimeLow();
+    if (cp_tree(mc, dst, &files, &bytes))
+        SLOG("pad: session: card snapshot %s -> %s (%u files, %lu KB, %u ms)\n", mc, dst, files, bytes >> 10,
+            (sceKernelGetProcessTimeLow() - t0) / 1000);
+    else
+        SLOG("pad: session: CARD SNAPSHOT FAILED (%s -> %s, %u files copied): play continues without a full snapshot\n",
+            mc, dst, files);
+    sess_prune(rec_card);
+}
+
 static void rec_put(uint16_t m, const uint8_t st[4])
 {
     static uint16_t lm;
@@ -333,7 +468,14 @@ static void rec_put(uint16_t m, const uint8_t st[4])
         snprintf(path, sizeof path, VITA_DATA_DIR "/%s", rec_name);
         if (!(rec_f = fopen(path, "w"))) { failed = 1; LOG("pad: --record-input: cannot create %s\n", path); return; }
         LOG("pad: recording the input to %s\n", path);
+        if (sess_log[0]) LOG("pad: session (at boot):\n%s", sess_log);
         fprintf(rec_f, "# ps2rc input recording: read vtime buttons rx ry lx ly (hex), a line per change\n");
+        if (rec_session > 0) {                                /* (short lines: the replay reader's buffer is 160) */
+            fprintf(rec_f, "# build: %s (%d)\n# card: %s (snapshot cards_sessions/%s_<this file's stamp>)\n", HLE_BUILD_ID,
+                    HLE_BUILD_NUM, rec_card, rec_card);
+            const char *ra = rec_args + strspn(rec_args, " ");
+            for (size_t o = 0; o < strlen(ra); o += 100) fprintf(rec_f, "# args: %.100s\n", ra + o);
+        }
     }
     if (any && m == lm && !memcmp(st, ls, 4)) return;
     any = 1; lm = m; memcpy(ls, st, 4);
@@ -459,6 +601,7 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
     else if (!strcmp(a, "--deadzone")) { dead = atoi(v); if (dead < 0) dead = 0; if (dead > 100) dead = 100; }
     else if (!strcmp(a, "--stick-mode")) wide = strcmp(v, "analog") != 0;
     else if (!strcmp(a, "--overlay")) hle_vita_overlay_on = atoi(v) != 0;
+    else if (!strcmp(a, "--record-session")) rec_session = atoi(v) != 0;
     else if (!strcmp(a, "--record-input")) snprintf(rec_name, sizeof rec_name, "%s", v);
     else if (!strcmp(a, "--replay-input")) snprintf(rep_name, sizeof rep_name, "%s", v);
     else if (!strcmp(a, "--replay-timed")) { snprintf(rep_name, sizeof rep_name, "%s", v); rep_timed = 1; }
@@ -469,6 +612,7 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
 
 int hle_vita_pad_setup(void)
 {
+    if (rec_name[0] && rec_session != 0) { rec_session = 1; session_start(); }
     if (rep_name[0]) {
         replay_load();
         if (rep) in_mode = IN_SCRIPT;                 /* (the Vita's controls off; no --pad presses either) */

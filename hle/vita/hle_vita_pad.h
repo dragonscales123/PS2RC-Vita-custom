@@ -9,4 +9,7 @@ int hle_vita_pad_arg(int argc, char **argv, int *i);
    controls are read (live or mix) */
 int hle_vita_pad_setup(void);
 
+/* the options line for a recording's header (--record-session) */
+void hle_vita_pad_set_args(const char *line);
+
 #endif
