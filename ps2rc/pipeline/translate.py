@@ -768,7 +768,7 @@ def translate(p, variant, out, functions=None, use_exempt=False, overlays=False,
     rl_info = {}
     has_rl = "rlive" in V5_STEPS.get(variant, ())
     if rlive and not has_rl:
-        raise SystemExit("--rlive needs a variant with the rlive lever (v5s4y2r, v5s4y3r, v5s4y3rx, v5s4urx)")
+        raise SystemExit("--rlive needs a variant with the rlive lever (v5s4y2r, v5s4y3r, v5s4y3rx, v5s4urx, v5s4ksr, v5s4ksrx)")
     if has_rl and not rlive:
         raise SystemExit("variant %s has the rlive lever: pass --rlive (or [translate] rlive = true)" % variant)
     if rlive:

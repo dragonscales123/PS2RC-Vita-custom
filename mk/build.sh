@@ -16,6 +16,7 @@
 #   ALIAS (call|inline), LAYOUT (a layout dir or "none"), Y_HDR / Y_GEN / Y_NATIVE / ZONES (empty = off),
 #   Y_GEN_EE (vita: extra compiler flags of the EE program's units only, after Y_GEN; e.g. -Os, -marm; host: added to
 #   the EE units' GEN_OPT the same way, e.g. -DRT_FZ255),
+#   INLINE_LEAVES=N (lane C1: prepare_gen --inline-leaves N, static inline copies of the small leaf functions),
 #   HLE_BUILD (build number in the log header and the menu title), SPLASH (1 / 0 / test; PSP), AUDIO (1: the pack's
 #   sound-driver model and the SPU2 model are compiled in), PROFILE (a pack build profile, e.g. public) + GEN_DIR (its
 #   generated modules) + PROFILE_KEEP (file names the profile excludes but a developer test build keeps, e.g. the
@@ -76,7 +77,7 @@ grep -q '"variant": "v5s4' "$TRANS/stats.json" && MASKBASE="--maskbase"       # 
 CALLFLUSH=""; for cf in $PACK_CALLFLUSH; do CALLFLUSH="$CALLFLUSH --callflush $cf"; done   # pack [build] callflush
 python3 "$SRC/ps2rc/pipeline/prepare_gen.py" "$TRANS" "$PACK_HOOKS" "$B/gen_prep" ${PACK_PATCH_DIR:+"$PACK_PATCH_DIR"} \
     ${PACK_TRAPSET:+--trapset "$PACK_TRAPSET"} ${PACK_TEXTPATCH:+--textpatch "$PACK_TEXTPATCH"} --fix-mfc0 \
-    $CALLFLUSH --zones "${ZONES:-$PACK_ZONES}" ${Y_NATIVE:+--native "$Y_NATIVE"} ${PACK_SITES:+--sites "$PACK_SITES"} \
+    $CALLFLUSH ${INLINE_LEAVES:+--inline-leaves "$INLINE_LEAVES"} --zones "${ZONES:-$PACK_ZONES}" ${Y_NATIVE:+--native "$Y_NATIVE"} ${PACK_SITES:+--sites "$PACK_SITES"} \
     | tee "$B/prepare.log"
 #    the code layout's cold list (compiler hints only; gen/ is rewritten only where the text changes)
 python3 "$SRC/ps2rc/pipeline/layout_apply.py" "$B/gen_prep" "$B/gen" ${LAYOUT:+--cold "$LAYOUT/cold.txt"} \

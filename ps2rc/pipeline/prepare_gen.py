@@ -47,6 +47,14 @@ Options (the v4 / PSP build, tests/phase6psp/build.sh):
                      `<handler>(c, target)` instead of the target (an indirect call: the computed address; a direct
                      call: its address); the handler decides whether / when to run the target (rc_dispatch). Each
                      site must be found exactly once. Main program only.
+  --inline-leaves N  (lane C1, an A/B option; default off) the boundary of calls to small translated leaves: every
+                     unit gets a static always-inline copy fnI_<name> of each leaf it calls directly (a function
+                     whose prepared body has at most N lines and calls nothing: no translated function, dispatch,
+                     syscall, VCALLMS, native, hook; not hooked / zoned / native itself) and its direct calls
+                     `<name>(c);` call the copy. The copy is the prepared body itself (back-edge charges, trap-set
+                     accessors as the original), so the program is the same C code; the compiler then removes the
+                     call / return, the entry loads and the reloads that the context round trip forwards.
+                     The out-of-line definition stays (dispatch tables, other callers).
 Files are only rewritten when their content changes, so make rebuilds just the affected units. Fails when a listed
 address is not a translated function or a text patch does not apply.
 """
@@ -215,7 +223,7 @@ class Ctx:
         self.found, self.defined = set(), set()
         self.zones, self.zfound, self.zone_errors = {}, set(), []   # zones.def: c name -> flags
         self.sites, self.site_hits = {}, {}        # --sites: fn -> {ret: handler}; (fn, ret) -> count
-        self.stats = {"backedges": 0, "trapped_fns": 0, "trapped_accesses": 0, "gpsp_plain": 0, "mfc0_reloads": 0,
+        self.stats = {"inline_leaves": 0, "inline_copies": 0, "inline_sites": 0, "backedges": 0, "trapped_fns": 0, "trapped_accesses": 0, "gpsp_plain": 0, "mfc0_reloads": 0,
                       "callflush": 0}
 
 
@@ -356,6 +364,50 @@ def fnmap(extras):
     return "\n".join(lines) + "\n"
 
 
+LEAF_FN = re.compile(r"^void ((?:ov\d+_)?fn_[0-9a-f]{8})\(R5900Ctx \*c\)\n\{\n(.*?)\n\}\n", re.S | re.M)
+LEAF_BAD = re.compile(r"\b(?:(?:ov\d+_)?fn_[0-9a-f]{8}\w*|rc_dispatch|rt_syscall|rt_vu0_callms|rt_cs_save|rt_cs_restore|"
+                      r"y_nat_\w+|hle_\w+|rc_\w+)\(")
+LEAF_CALL = re.compile(r"\b((?:ov\d+_)?fn_[0-9a-f]{8})\(c\);")
+
+
+def inline_leaves(texts, maxlines, stats):
+    """--inline-leaves: {unit: prepared text} -> the same with static always-inline copies of the small leaves each
+    unit calls (see the option)"""
+    leaves = {}
+    for f, t in texts.items():
+        if not f.endswith(".c") or f.endswith("_tab.c"):
+            continue
+        for m in LEAF_FN.finditer(t):
+            name, body = m.groups()
+            if body.count("\n") + 1 <= maxlines and not LEAF_BAD.search(body.replace("RC_BACKEDGE_AT(", "")):
+                leaves[name] = body
+    stats["inline_leaves"] = len(leaves)
+    out = {}
+    for f, t in texts.items():
+        if not f.endswith(".c") or f.endswith("_tab.c"):
+            out[f] = t
+            continue
+        used = []
+
+        def rep(g):
+            n = g.group(1)
+            if n not in leaves:
+                return g.group(0)
+            if n not in used:
+                used.append(n)
+            stats["inline_sites"] += 1
+            return "fnI_%s(c);" % n
+        nt = LEAF_CALL.sub(rep, t)
+        if used:
+            copies = "".join("static inline __attribute__((always_inline)) void fnI_%s(R5900Ctx *c)\n{\n%s\n}\n"
+                             % (n, leaves[n]) for n in sorted(used))
+            i = nt.find("\n", nt.find("#include")) + 1
+            nt = nt[:i] + copies + nt[i:]
+            stats["inline_copies"] += len(used)
+        out[f] = nt
+    return out
+
+
 def write_if_changed(dst, text):
     old = open(dst, encoding="ascii").read() if os.path.exists(dst) else None
     if old != text:
@@ -370,6 +422,7 @@ def main():
     callflush = []
     fix_mfc0 = False
     zone_track = False
+    inline_max = 0
     pos = []
     i = 0
     while i < len(argv):
@@ -384,6 +437,9 @@ def main():
         elif a == "--fix-mfc0":
             fix_mfc0 = True
             i += 1
+        elif a == "--inline-leaves":
+            inline_max = int(argv[i + 1])
+            i += 2
         elif a == "--zone-track":
             zone_track = True
             i += 1
@@ -422,6 +478,7 @@ def main():
     if patch:
         sources += [(patch, f, True) for f in sorted(os.listdir(patch)) if f.endswith((".c", ".h"))]
     tabled = set()
+    texts = {}
     for d, f, is_patch in sources:
         text = open(os.path.join(d, f), encoding="ascii").read()
         if f.endswith(".c"):
@@ -429,6 +486,10 @@ def main():
             tabled |= {n for _a, n in TABENTRY.findall(text)} if f.endswith("_tab.c") else set()
             if is_main_tab(f):                    # the main program's table (not an overlay's / extra unit's)
                 text = main_lookup(text)
+        texts[f] = text
+    if inline_max:                                # --inline-leaves (lane C1)
+        texts = inline_leaves(texts, inline_max, ctx.stats)
+    for f, text in texts.items():
         changed += write_if_changed(os.path.join(out, f), text)
     extras = sorted(ctx.defined - tabled)
     changed += write_if_changed(os.path.join(out, "hle_fnmap.c"), fnmap(extras))
@@ -463,7 +524,9 @@ def main():
           "+ 2 generated files, %d written or removed"
           % (len(ctx.found), len(patched), s["backedges"], len(extras), len(rules), s["trapped_fns"],
              s["trapped_accesses"], s["gpsp_plain"], s["mfc0_reloads"], s["callflush"], len(zones), len(ctx.native_found), len(ctx.site_hits),
-             len(sources), changed))
+             len(sources), changed)
+          + ("; --inline-leaves %d: %d leaves, %d copies, %d call sites" % (inline_max, s["inline_leaves"],
+             s["inline_copies"], s["inline_sites"]) if inline_max else ""))
 
 
 if __name__ == "__main__":

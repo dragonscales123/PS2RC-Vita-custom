@@ -115,10 +115,16 @@ V5_URX = V5_Y1 | {"rlive", "argx"}
 #              before it is written, left over from earlier callees' prologue saves): with the saves dropped, the
 #              characters of qc's play window were drawn black
 V5_S4KS = V5_S4 | {"nocsr"}
+#   v5s4ksr / v5s4ksx / v5s4ksrx (lane C1): v5s4ks + the return / argument widths one at a time (rlive, argx) - the
+#              bisection of v5s4urx's save-load failure (XLAT5 4.3) on top of the shipped back-end
+V5_S4KSR = V5_S4KS | {"rlive"}
+V5_S4KSX = V5_S4KS | {"argx"}
+V5_S4KSRX = V5_S4KS | {"rlive", "argx"}
 V5_LEVELS = {"v5s1": V5_S1, "v5s2": V5_S2, "v5s3": V5_S3, "v5s4": V5_S4}  # the variants of the PoC harnesses
 V5_STEPS = dict(V5_LEVELS, v5s3a=V5_S3A, v5s4y1=V5_Y1, v5s4y2=V5_Y2, v5s4y3=V5_Y3,   # + size steps + speed steps
                 v5s4y2r=V5_Y2R, v5s4y3r=V5_Y3R, v5s4y3x=V5_Y3X, v5s4y3rx=V5_Y3RX,        # + return / argument widths
-                v5s4y3rxw=V5_Y3RXW, v5s4y3rxm=V5_Y3RXM, v5s4urx=V5_URX, v5s4ks=V5_S4KS)                                # + VF write-through, MMI locals
+                v5s4y3rxw=V5_Y3RXW, v5s4y3rxm=V5_Y3RXM, v5s4urx=V5_URX, v5s4ks=V5_S4KS,
+                v5s4ksr=V5_S4KSR, v5s4ksx=V5_S4KSX, v5s4ksrx=V5_S4KSRX)                                # + VF write-through, MMI locals
 # lever rlive: driver settings (ps2rc/pipeline/translate.py --rlive) - on: apply to the next emit_units call(s) whose
 #   unit name is in `units` (the driver sets the pack's main unit); full / indirect: guest addresses (see
 #   analysis.retdemand.solve); stats: filled in
