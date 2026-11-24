@@ -15,6 +15,9 @@ ifneq (,$(filter-out libucontext.so libucontext.a,$(strip $(UCONTEXT_SO) $(UCONT
 UCONTEXT_LIBS := -lucontext
 endif
 CFLAGS_GEN := $(GEN_OPT) -std=gnu11 -w $(FPFLAGS) -Ihle/rt -Igen
+# GEN_EE_FLAGS (build.sh Y_GEN_EE): the EE program's units only (as mk/Makefile.vita; not the VU0 / VU1 micro units)
+GEN_EE_FLAGS ?=
+obj/gen/main_%.o obj/gen/ov1_%.o obj/gen/ov2_%.o obj/gen/ov3_%.o: CFLAGS_GEN += $(GEN_EE_FLAGS)
 CFLAGS_HLE := -O1 -g -std=gnu11 -Wall -Wno-unused-function -Wno-unused-variable -Wno-format-truncation \
               $(FPFLAGS) -Ihle/rt -Ihle -Igen $(CFLAGS_HLE_EXTRA)
 

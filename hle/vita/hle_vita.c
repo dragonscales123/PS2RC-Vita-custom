@@ -908,6 +908,7 @@ static void read_args(void)
         else if (!strcmp(a, "--pacelag") && v) pace_lag_ms = atoi(argv[++i]), pacelag_set = 1;
         else if (!strcmp(a, "--rtclock") && v) hle_rtclock_on = atoi(argv[++i]);          /* hle_bootpace.h */
         else if (!strcmp(a, "--discslim") && v) hle_x_set("discslim", atoi(argv[++i]));   /* hle_disc.c: disc/DISC.SLIM */
+        else if (!strcmp(a, "--fz255test") && v) hle_x_set("fz255test", atoi(argv[++i]));   /* hle_fz255.c self-test */
         else if (!strcmp(a, "--rtclockmax") && v) hle_rtclock_max_ms = atoi(argv[++i]);
         else if (hle_ffwd_arg(argc, argv, &i)) ;                   /* --ffwd N, --ffwd-at (hle_bootpace.h) */
         else if (!strcmp(a, "--presentstate") && v) hle_x_set("presentstate", atoi(argv[++i]));   /* x_presentstate: hle_vita_gxm.c */
@@ -1068,6 +1069,13 @@ static int app_main(void)
     __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
     fpscr |= (3u << 22) | (1u << 24);
     __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr));
+    if (hle_x_opt("fz255test", 0) > 0) {           /* --fz255test N: the RT_FZ255 clamps checked in this FPU mode, N x 100000
+                                                       random operand sets on top of the edge grid (one log line) */
+        extern uint64_t hle_fz255_selftest(void (*)(const char *, ...), uint32_t, int);
+        uint64_t t0 = sceKernelGetProcessTimeWide();
+        hle_fz255_selftest(hle_logf, (uint32_t)hle_x_opt("fz255test", 0) * 100000u, 0);
+        LOG("FZ255TEST: fpscr %08x, %llu ms\n", (unsigned)fpscr, (unsigned long long)((sceKernelGetProcessTimeWide() - t0) / 1000));
+    }
     /* the guest RAM window with RMB_GUARD (64 KB) of host memory on both sides, filled with 0xEE (as the PSP harness):
        back-end v5s4 (lever maskbase) addresses ram + (base & mask) + offset, which lies up to 32 KB outside the window
        when (base & mask) + offset crosses 0 or the end (runtime/r5900_rt.h; the host check build counts such accesses,

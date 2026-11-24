@@ -14,6 +14,8 @@
 #           pkg_out (where EBOOT.PBP goes)
 # Environment (overrides the pack):  TRANS, BDIR (build dir; default ~/ps2rc-build/<pack>_<target>), PKG_OUT,
 #   ALIAS (call|inline), LAYOUT (a layout dir or "none"), Y_HDR / Y_GEN / Y_NATIVE / ZONES (empty = off),
+#   Y_GEN_EE (vita: extra compiler flags of the EE program's units only, after Y_GEN; e.g. -Os, -marm; host: added to
+#   the EE units' GEN_OPT the same way, e.g. -DRT_FZ255),
 #   HLE_BUILD (build number in the log header and the menu title), SPLASH (1 / 0 / test; PSP), AUDIO (1: the pack's
 #   sound-driver model and the SPU2 model are compiled in), PROFILE (a pack build profile, e.g. public) + GEN_DIR (its
 #   generated modules) + PROFILE_KEEP (file names the profile excludes but a developer test build keeps, e.g. the
@@ -194,7 +196,11 @@ if [ "$TARGET" = vita ]; then
   echo "$Y_GEN" > flags.new                                # objects of other flags are rebuilt
   cmp -s flags.new flags.txt || rm -rf obj/gen obj/hle
   mv flags.new flags.txt
-  make -f "$SRC/mk/Makefile.vita" -j"$J" gen_objs GEN_EXTRA="$Y_GEN" > make_gen.log 2>&1       || { grep -E "error|Error" make_gen.log | head -20; exit 1; }
+  echo "$Y_GEN_EE" > flags_ee.new                          # Y_GEN_EE: flags of the EE program's units only
+  [ -f flags_ee.txt ] || echo "" > flags_ee.txt            # (main_* / ov*_*: not the VU1 units, which take ~30 min)
+  cmp -s flags_ee.new flags_ee.txt || rm -f obj/gen/main_*.o obj/gen/ov[0-9]*_*.o
+  mv flags_ee.new flags_ee.txt
+  make -f "$SRC/mk/Makefile.vita" -j"$J" gen_objs GEN_EXTRA="$Y_GEN" GEN_EE_FLAGS="$Y_GEN_EE" > make_gen.log 2>&1       || { grep -E "error|Error" make_gen.log | head -20; exit 1; }
   echo "generated units compiled: $(grep -c 'arm-vita-eabi-gcc -c' make_gen.log) in $(( $(date +%s) - start )) s"
   rm -f ps2rc.elf eboot.bin ps2rc.vpk                   # a failed step must not leave the previous VPK behind
   # the build id: build time + the core's and the pack's commits (+ = uncommitted changes), on the screen, in run.log
@@ -229,10 +235,10 @@ fi
 if [ "$TARGET" = host ]; then
   GEN_OPT="-O1"
   [ -n "$MASKBASE" ] && GEN_OPT="$GEN_OPT -DRMB_CHECK"
-  echo "$GEN_OPT" > flags.new                              # objects of other flags are rebuilt
+  echo "$GEN_OPT${Y_GEN_EE:+|$Y_GEN_EE}" > flags.new       # objects of other flags are rebuilt
   cmp -s flags.new flags.txt || rm -rf obj/gen ps2rc_host
   mv flags.new flags.txt
-  make -f "$SRC/mk/Makefile.host" -j"$J" ps2rc_host GEN_OPT="$GEN_OPT" CFLAGS_HLE_EXTRA="$HLE_DEFS" PACK_LDFLAGS="$PACK_HOST_LDFLAGS" 2>&1 \
+  make -f "$SRC/mk/Makefile.host" -j"$J" ps2rc_host GEN_OPT="$GEN_OPT" GEN_EE_FLAGS="${Y_GEN_EE:-}" CFLAGS_HLE_EXTRA="$HLE_DEFS" PACK_LDFLAGS="$PACK_HOST_LDFLAGS" 2>&1 \
       | grep -v "^make" | tail -40
   test "${PIPESTATUS[0]}" = 0
   echo "build wall time: $(( $(date +%s) - start )) s"

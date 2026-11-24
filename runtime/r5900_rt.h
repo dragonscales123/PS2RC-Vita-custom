@@ -469,6 +469,35 @@ static inline uint32_t f_in5(uint32_t x) {
     return x + (uint32_t)(m - a);
 }
 static inline float F5(uint32_t raw) { return u2f(f_in5(raw)); }
+/* RT_FZ255 (lane C2; build-time variant of the EE program's units only: Y_GEN_EE=-DRT_FZ255, mk/build.sh): the
+   operand clamp reduced to the exponent-255 test, exact ONLY where the host FPU runs round-toward-zero with
+   flush-to-zero of results AND of inputs (Vita VFP: FPSCR RMode 3 + FZ, hle_vita.c - FZ flushes the inputs of every VFP
+   data-processing instruction to the zero of their sign; x86 host: MXCSR RZ + FTZ + DAZ, hle_host.c). A denormal
+   operand then reads as the zero of its sign inside the arithmetic, which is f_in's exponent-0 rule, so only the
+   exponent-255 mapping (-> +-0x7F7FFFFF) has to be done in integer code. Every operand helper below is used only
+   where its value goes into arithmetic or a compare (F5: operands; f_in5: the lever-clamp1 LWC1/MTC1 definitions,
+   whose value has no raw use - backend_c._clamp1_defs); raw-bit uses (stores, moves, MFC1, the DIV-by-zero and SQRT
+   exponent-0 tests on the raw word) never see it. Proof and the exhaustive edge test: tests/fz255/.
+   On Thumb-2 (Vita) the test is and + cmp + it + bfieq (the low 31 bits of FMAX inserted under the sign: 4
+   instructions, a single-output asm GCC can CSE) instead of GCC's if-converted C form (and, and, orr, cmp, it, mov);
+   RT_FZ255=2 takes the C form there too. */
+#ifdef RT_FZ255
+#if RT_FZ255 != 2 && defined(__arm__) && defined(__thumb2__)
+static inline __attribute__((always_inline)) uint32_t f_cl255(uint32_t x)
+{
+    uint32_t t = x & 0x7F800000u, r;
+    __asm__("cmp %1, #0x7f800000\n\tit eq\n\tbfieq %0, %2, #0, #31" : "=r"(r) : "r"(t), "r"(F_FMAX), "0"(x) : "cc");
+    return r;
+}
+#else
+static inline __attribute__((always_inline)) uint32_t f_cl255(uint32_t x)
+{
+    return __builtin_expect((x & 0x7F800000u) == 0x7F800000u, 0) ? (x & 0x80000000u) | F_FMAX : x;
+}
+#endif
+#define f_in5(x) f_cl255(x)
+#define F5(x) u2f(f_cl255(x))
+#endif
 static inline uint32_t fpu_sqrt5(uint32_t t) {
     if ((t & 0x7F800000u) == 0) return t & 0x80000000u;
     return f2u(__builtin_sqrtf(u2f(f_in5(t) & 0x7FFFFFFFu)));
@@ -752,19 +781,30 @@ VU0_INLINE uint32_t vu0_clamp(uint32_t x)
     m = (m >> 23) == 0 ? 0 : m;
     return (x & 0x80000000u) | (uint32_t)m;
 }
+/* RT_FZ255 (see f_cl255): VU0_OPCL = the operand clamp of the arithmetic helpers below (exponent 255 only; a denormal
+   is flushed by the FPU mode), VU0_RESCL = their result clamp (dead: from such operands round-toward-zero + flush-to-zero
+   give no infinity, NaN or denormal), VU0_ZERO = "the clamped operand is +-0" tested on the raw word (exponent 0) */
+#ifdef RT_FZ255
+#define VU0_OPCL(x) f_cl255(x)
+#define VU0_RESCL(x) (x)
+#define VU0_ZERO(x) (((x) & 0x7F800000u) == 0)
+#else                                             /* (the original helpers) */
+#define VU0_OPCL(x) vu0_clamp(x)
+#define VU0_RESCL(x) vu0_clamp(x)
+#endif
 /* one FMAC lane: s op t (MADD/MSUB: ACC lane a +- s * t). cl: operands known clean (finite, not denormal: no input
    clamp; bit 0 s, bit 1 t, bit 2 a - back-end v3+); fast: no output clamp (v3+) */
 VU0_INLINE uint32_t vu0_fmac1(int op, uint32_t a, uint32_t s, uint32_t t, unsigned cl, int fast)
 {
-    float x = u2f((cl & 1) ? s : vu0_clamp(s)), y = u2f((cl & 2) ? t : vu0_clamp(t)), r;
+    float x = u2f((cl & 1) ? s : VU0_OPCL(s)), y = u2f((cl & 2) ? t : VU0_OPCL(t)), r;
     if (op == VU0_ADD) r = x + y;
     else if (op == VU0_SUB) r = x - y;
     else if (op == VU0_MUL) r = x * y;
     else {
-        float p = x * y, z = u2f((cl & 4) ? a : vu0_clamp(a));
+        float p = x * y, z = u2f((cl & 4) ? a : VU0_OPCL(a));
         r = op == VU0_MADD ? z + p : z - p;
     }
-    return fast ? f2u(r) : vu0_clamp(f2u(r));
+    return fast ? f2u(r) : VU0_RESCL(f2u(r));
 }
 /* FMAC instruction: d = VF index or VU0_ACC; dest = field mask (8 x, 4 y, 2 z, 1 w); s = VF[fs]; t = VF[ft],
    VU0_IREG or VU0_QREG; bc = broadcast field of t (0..3) or -1 (lane-wise) */
@@ -789,15 +829,25 @@ VU0_INLINE void vu0_fmac(R5900Ctx *c, int op, int d, unsigned dest, int s, int t
    on ordinary values the model follows the recompiler (tests/poc_vu0 rsqrt_q, ref "rec") */
 VU0_INLINE uint32_t vu0_div(uint32_t s, uint32_t t)
 {
+#ifdef RT_FZ255
+    if (VU0_ZERO(t)) return ((s ^ t) & 0x80000000u) | F_FMAX;    /* (the clamp keeps the signs) */
+    s = VU0_OPCL(s); t = VU0_OPCL(t);
+#else
     s = vu0_clamp(s); t = vu0_clamp(t);
     if ((t & 0x7FFFFFFFu) == 0) return ((s ^ t) & 0x80000000u) | F_FMAX;
+#endif
     return f2u(u2f(s) / u2f(t));
 }
-VU0_INLINE uint32_t vu0_sqrt(uint32_t t) { return f2u(__builtin_sqrtf(u2f(vu0_clamp(t) & 0x7FFFFFFFu))); }
+VU0_INLINE uint32_t vu0_sqrt(uint32_t t) { return f2u(__builtin_sqrtf(u2f(VU0_OPCL(t) & 0x7FFFFFFFu))); }
 VU0_INLINE uint32_t vu0_rsqrt(uint32_t s, uint32_t t)
 {
+#ifdef RT_FZ255
+    if (VU0_ZERO(t)) return (s & 0x80000000u) | F_FMAX;
+    s = VU0_OPCL(s); t = VU0_OPCL(t);
+#else
     s = vu0_clamp(s); t = vu0_clamp(t);
     if ((t & 0x7FFFFFFFu) == 0) return (s & 0x80000000u) | F_FMAX;
+#endif
     return f2u(u2f(s) / __builtin_sqrtf(u2f(t & 0x7FFFFFFFu)));
 }
 /* ITOFn: the signed word as a float (rounded toward zero by the FPU mode) times 2^-n; FTOIn: the clamped float times
@@ -809,7 +859,7 @@ VU0_INLINE uint32_t vu0_itof(uint32_t x, int n)
 }
 VU0_INLINE uint32_t vu0_ftoi(uint32_t x, int n)
 {
-    float f = u2f(vu0_clamp(x));
+    float f = u2f(VU0_OPCL(x));
     if (n) f = f * (float)(1 << n);
     if (f >= 2147483648.0f) return 0x7FFFFFFFu;
     if (f <= -2147483648.0f) return 0x80000000u;
