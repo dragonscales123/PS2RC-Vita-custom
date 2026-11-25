@@ -346,6 +346,7 @@ static uint64_t su_t[6], su_n;                             /* (the once-a-second
 static void status_update(int final)
 {
     static uint64_t last_us, win_us, win_vt, win_fr;
+    static uint32_t win_ff, win_iv, win_kk;                   /* the pack's frameskip counters at the window's start */
     static int next_log = 10;
     uint64_t us = now_us();
     if (!final && us - last_us < 1000000u) return;
@@ -354,7 +355,13 @@ static void status_update(int final)
     double real = us / 1e6, game = (double)hle_vtime / EE_HZ;
     double wr = (us - win_us) / 1e6, wg = (double)(hle_vtime - win_vt) / EE_HZ;
     uint64_t wf = hle_frame - win_fr;
-    if (wr >= 10.0) { win_us = us; win_vt = hle_vtime; win_fr = hle_frame; }
+    /* frameskip (the pack's --catchup): drawn frames per real second over the same window as the speed, against what the
+       game asks for (59.94 x frames / asked VBlanks) = the speed it would have without frameskip, and the mean skip k */
+    extern int hle_pack_fsk_counters(uint32_t *frames, uint32_t *iv100, uint32_t *k100) __attribute__((weak));
+    uint32_t c_ff = 0, c_iv = 0, c_kk = 0;
+    int fsk = hle_pack_fsk_counters && hle_pack_fsk_counters(&c_ff, &c_iv, &c_kk);
+    uint32_t d_ff = c_ff - win_ff, d_iv = c_iv - win_iv, d_kk = c_kk - win_kk;
+    if (wr >= 10.0) { win_us = us; win_vt = hle_vtime; win_fr = hle_frame; win_ff = c_ff; win_iv = c_iv; win_kk = c_kk; }
     /* RUN: real s / the run limit; GAME: virtual s; SPEED: the last 10 s / the whole run / vblanks per real s (60 = full
        speed); HEAP: of the newlib heap. The renderer only when it is not the GPU (a fallback or an error) */
     if (hle_max_seconds >= (1 << 30))
@@ -377,6 +384,15 @@ static void status_update(int final)
     fb_textf(2, heap_kb > heap_max_kb - heap_max_kb / 16 ? RED : GREEN, "SPEED: %.1f%% / %.1f%% / %.1f  HEAP: %.1f%%",
              wr > 0 ? 100.0 * wg / wr : 0.0, real > 0 ? 100.0 * game / real : 0.0, wr > 0 ? wf / wr : 0.0,
              heap_max_kb ? 100.0 * heap_kb / heap_max_kb : 0.0);
+    {
+        static int shown;
+        if (fsk && wr > 0 && d_ff > 0) {
+            double tgt = 5994.0 * d_ff / d_iv;               /* fps the game asks for */
+            fb_textf(4, GREEN, "DRAWN %.1f/%.1f FPS (%.0f%%)  SKIP %.2fX", d_ff / wr, tgt, 100.0 * (d_ff / wr) / tgt,
+                     d_kk / 100.0 / d_ff);
+            shown = 1;
+        } else if (shown && !fsk) fb_text(4, WHITE, ""), shown = 0;
+    }
     extern const char *hle_pack_renderer(void) __attribute__((weak));   /* which renderer draws: no silent fallback */
     if (hle_pack_renderer) {
         const char *rn = hle_pack_renderer();
