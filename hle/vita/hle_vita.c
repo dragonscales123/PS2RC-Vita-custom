@@ -820,6 +820,7 @@ void hle_plat_exit(int code)
     hle_heap_acct_final();                                    /* --heapacct: every caller's high-water mark */
     hole_check();
     guard_check("exit");
+    { extern int hle_vita_pgo_dump(void); hle_vita_pgo_dump(); }   /* a PGO training build: its counts (pgo.bin) */
     LOG("VITA: exit code %d after %.1f s\n", code, hle_host_seconds());
     hle_plat_log_flush();
     if (logf_) fclose(logf_);

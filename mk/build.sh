@@ -201,7 +201,15 @@ if [ "$TARGET" = vita ]; then
   [ -f flags_ee.txt ] || echo "" > flags_ee.txt            # (main_* / ov*_*: not the VU1 units, which take ~30 min)
   cmp -s flags_ee.new flags_ee.txt || rm -f obj/gen/main_*.o obj/gen/ov[0-9]*_*.o
   mv flags_ee.new flags_ee.txt
-  make -f "$SRC/mk/Makefile.vita" -j"$J" gen_objs GEN_EXTRA="$Y_GEN" GEN_EE_FLAGS="$Y_GEN_EE" > make_gen.log 2>&1       || { grep -E "error|Error" make_gen.log | head -20; exit 1; }
+  # PGO_X (env, default empty): extra flags of the HLE objects + the non-EE, non-VU1 generated units (Makefile.vita)
+  echo "${PGO_X:-}" > pgoxflags.new
+  [ -f pgoxflags.txt ] || echo "" > pgoxflags.txt
+  if ! cmp -s pgoxflags.new pgoxflags.txt; then
+    rm -f obj/hle/*.o                       # (objects only: a PGO use build keeps its .gcda files here)
+    for f in gen/*.c; do case "$f" in gen/main_*|gen/ov[0-9]_*|*vu1*) ;; *) b=$(basename "$f" .c); rm -f obj/gen/$b.o ;; esac; done
+  fi
+  mv pgoxflags.new pgoxflags.txt
+  make -f "$SRC/mk/Makefile.vita" -j"$J" gen_objs GEN_EXTRA="$Y_GEN" GEN_EE_FLAGS="$Y_GEN_EE" PGO_X="${PGO_X:-}" > make_gen.log 2>&1       || { grep -E "error|Error" make_gen.log | head -20; exit 1; }
   echo "generated units compiled: $(grep -c 'arm-vita-eabi-gcc -c' make_gen.log) in $(( $(date +%s) - start )) s"
   rm -f ps2rc.elf eboot.bin ps2rc.vpk                   # a failed step must not leave the previous VPK behind
   # the build id: build time + the core's and the pack's commits (+ = uncommitted changes), on the screen, in run.log
@@ -222,7 +230,7 @@ if [ "$TARGET" = vita ]; then
   cmp -s iopflags.new iopflags.txt || rm -f $IOP_OBJS
   mv iopflags.new iopflags.txt
   make -f "$SRC/mk/Makefile.vita" vpk HLE_DEFS="$HLE_DEFS -DHLE_BUILD_ID=\\\"$BUILD_ID\\\"" PACK_LDFLAGS="$PACK_VITA_LDFLAGS" \
-       IOP_OBJS="$IOP_OBJS" IOP_OPT="${IOP_OPT:-}" \
+       IOP_OBJS="$IOP_OBJS" IOP_OPT="${IOP_OPT:-}" PGO_X="${PGO_X:-}" \
        VITA_TITLE="${BUILD_ID%%_*} ${PACK_TITLE:-PS2RC}" > make.log 2>&1
   mk_status=$?
   grep -E "error|warning: implicit|undefined reference|vita-elf-create:|Aborted" make.log | head -40

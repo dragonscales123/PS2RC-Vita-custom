@@ -20,16 +20,26 @@ CFLAGS_GEN = $(GEN_OPT) $(ARCH) -std=gnu11 -w $(FPFLAGS) -Ihle/rt -Igen $(GEN_EX
 obj/gen/main_%.o obj/gen/ov1_%.o obj/gen/ov2_%.o obj/gen/ov3_%.o: GEN_EE = $(GEN_EE_FLAGS)
 CFLAGS_HLE = -O2 -g $(ARCH) -std=gnu11 -DHLE_VITA -Wall -Wno-unused-function -Wno-unused-variable -Wno-format \
              -Wno-format-truncation $(FPFLAGS) -Ihle/rt -Ihle -Igen $(HLE_DEFS)
+# PGO_X (build.sh env PGO_X): extra flags for every HLE object and the generated units other than the EE program's and
+# the VU1 translations (pack natives, VU0 / native generated units, core runtime) - the PGO lane's profile flags
+PGO_X   ?=
+GEN_X_O := $(foreach o,$(GEN_O),$(if $(or $(findstring vu1,$(o)),$(filter obj/gen/main_% obj/gen/ov1_% obj/gen/ov2_% obj/gen/ov3_%,$(o))),,$(o)))
+ifneq ($(strip $(PGO_X)),)
+$(HLE_O): CFLAGS_HLE += $(PGO_X)
+$(GEN_X_O): GEN_EE = $(PGO_X)
+endif
 # IOP_OPT (from build.sh's environment): extra flags for the IOP units IOP_OBJS (the later -O / -marm win)
 IOP_OPT  ?=
 IOP_OBJS ?=
 ifneq ($(strip $(IOP_OPT)),)
 $(IOP_OBJS): CFLAGS_HLE += $(IOP_OPT)
 endif
+# -lgcov: __gcov_info_to_gcda for hle_vita_pgo.c (a PGO training build's dump; ~1 KB, idle in other builds). The
+# training / use flags go to the EE units through build.sh Y_GEN_EE (see hle_vita_pgo.c and work/pgo/PGO.md)
 # SceNet / SceNetCtl: --netlog only (the module is loaded at run time, hle_vita_netlog.c)
 LIBS     = -lvitashark -lSceShaccCgExt -ltaihen_stub -lSceShaccCg_stub \
            -lSceGxm_stub -lSceSysmodule_stub -lSceAppMgr_stub -lSceDisplay_stub -lSceCtrl_stub -lSceTouch_stub -lScePower_stub -lSceSysmem_stub -lSceIofilemgr_stub \
-           -lSceLibKernel_stub -lSceKernelThreadMgr_stub -lSceNet_stub -lSceNetCtl_stub -lSceRtc_stub -lSceAudio_stub -lz -lm -lstdc++
+           -lSceLibKernel_stub -lSceKernelThreadMgr_stub -lSceNet_stub -lSceNetCtl_stub -lSceRtc_stub -lSceAudio_stub -lz -lm -lstdc++ -lgcov
 # the VPK: title id / name from build.sh (VITA_TITLEID: 9 characters, VITA_TITLE)
 VITA_TITLEID ?= PSRC00001
 VITA_TITLE   ?= PS2RC
