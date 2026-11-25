@@ -28,6 +28,17 @@ typedef union __attribute__((aligned(16))) {
     int8_t sb[16];
 } R5900Reg128;
 
+/* RT_V128: the helpers below that take or return R5900Reg128 BY VALUE. Forced inline on ARM (2026-11-25, PGO crash):
+   AAPCS only guarantees an 8-byte stack, and GCC places a call's return slot and its by-value argument copies for
+   this 16-aligned type at 8-byte alignment, while an out-of-line copy of the helper uses NEON accesses with the
+   ":128" alignment hint on them (vst2.8 {..}, [r0 :128]) -> alignment fault (data abort). Plain -O2 inlines every
+   one of these, so it never showed; profile-guided builds leave the cold call sites out of line. */
+#if defined(__arm__)
+#define RT_V128 static inline __attribute__((always_inline))
+#else
+#define RT_V128 static inline
+#endif
+
 /* VU0 state for COP2 macro mode (see the "VU0 macro mode" section below) */
 typedef struct R5900VU0 {
     R5900Reg128 vf[32];          /* VF00-VF31. vf[0] is never read or written: VF00 = (0, 0, 0, 1.0) is a constant */
@@ -516,48 +527,48 @@ static inline uint64_t fpu_cfc1(R5900Ctx *c, int fs) {
 }
 
 /* ------------------------------------------------------------------ MMI (128-bit, lanes) */
-static inline R5900Reg128 R(const R5900Ctx *c, int n) { return c->r[n]; }
+RT_V128 R5900Reg128 R(const R5900Ctx *c, int n) { return c->r[n]; }
 static inline uint32_t sat_u32(uint64_t v) { return v > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)v; }
 static inline int32_t sat_s32(int64_t v) { return v > 0x7FFFFFFF ? 0x7FFFFFFF : v < -0x7FFFFFFFLL - 1 ? (int32_t)0x80000000 : (int32_t)v; }
 
-static inline R5900Reg128 mmi_paddw(R5900Reg128 a, R5900Reg128 b) { for (int i = 0; i < 4; i++) a.w[i] += b.w[i]; return a; }
-static inline R5900Reg128 mmi_psubw(R5900Reg128 a, R5900Reg128 b) { for (int i = 0; i < 4; i++) a.w[i] -= b.w[i]; return a; }
-static inline R5900Reg128 mmi_psubb(R5900Reg128 a, R5900Reg128 b) { for (int i = 0; i < 16; i++) a.b[i] -= b.b[i]; return a; }
-static inline R5900Reg128 mmi_paddub(R5900Reg128 a, R5900Reg128 b) {
+RT_V128 R5900Reg128 mmi_paddw(R5900Reg128 a, R5900Reg128 b) { for (int i = 0; i < 4; i++) a.w[i] += b.w[i]; return a; }
+RT_V128 R5900Reg128 mmi_psubw(R5900Reg128 a, R5900Reg128 b) { for (int i = 0; i < 4; i++) a.w[i] -= b.w[i]; return a; }
+RT_V128 R5900Reg128 mmi_psubb(R5900Reg128 a, R5900Reg128 b) { for (int i = 0; i < 16; i++) a.b[i] -= b.b[i]; return a; }
+RT_V128 R5900Reg128 mmi_paddub(R5900Reg128 a, R5900Reg128 b) {
     for (int i = 0; i < 16; i++) { unsigned v = a.b[i] + b.b[i]; a.b[i] = v > 255 ? 255 : v; } return a;
 }
-static inline R5900Reg128 mmi_padduw(R5900Reg128 a, R5900Reg128 b) {
+RT_V128 R5900Reg128 mmi_padduw(R5900Reg128 a, R5900Reg128 b) {
     for (int i = 0; i < 4; i++) a.w[i] = sat_u32((uint64_t)a.w[i] + b.w[i]);
 
     return a;
 }
-static inline R5900Reg128 mmi_psubsw(R5900Reg128 a, R5900Reg128 b) {
+RT_V128 R5900Reg128 mmi_psubsw(R5900Reg128 a, R5900Reg128 b) {
     for (int i = 0; i < 4; i++) a.sw[i] = sat_s32((int64_t)a.sw[i] - b.sw[i]);
 
     return a;
 }
-static inline R5900Reg128 mmi_pand(R5900Reg128 a, R5900Reg128 b) { a.d[0] &= b.d[0]; a.d[1] &= b.d[1]; return a; }
-static inline R5900Reg128 mmi_por(R5900Reg128 a, R5900Reg128 b) { a.d[0] |= b.d[0]; a.d[1] |= b.d[1]; return a; }
-static inline R5900Reg128 mmi_pxor(R5900Reg128 a, R5900Reg128 b) { a.d[0] ^= b.d[0]; a.d[1] ^= b.d[1]; return a; }
-static inline R5900Reg128 mmi_pnor(R5900Reg128 a, R5900Reg128 b) { a.d[0] = ~(a.d[0] | b.d[0]); a.d[1] = ~(a.d[1] | b.d[1]); return a; }
-static inline R5900Reg128 mmi_pcpyld(R5900Reg128 s, R5900Reg128 t) { R5900Reg128 r; r.d[0] = t.d[0]; r.d[1] = s.d[0]; return r; }
-static inline R5900Reg128 mmi_pcpyud(R5900Reg128 s, R5900Reg128 t) { R5900Reg128 r; r.d[0] = s.d[1]; r.d[1] = t.d[1]; return r; }
-static inline R5900Reg128 mmi_pextlw(R5900Reg128 s, R5900Reg128 t) {
+RT_V128 R5900Reg128 mmi_pand(R5900Reg128 a, R5900Reg128 b) { a.d[0] &= b.d[0]; a.d[1] &= b.d[1]; return a; }
+RT_V128 R5900Reg128 mmi_por(R5900Reg128 a, R5900Reg128 b) { a.d[0] |= b.d[0]; a.d[1] |= b.d[1]; return a; }
+RT_V128 R5900Reg128 mmi_pxor(R5900Reg128 a, R5900Reg128 b) { a.d[0] ^= b.d[0]; a.d[1] ^= b.d[1]; return a; }
+RT_V128 R5900Reg128 mmi_pnor(R5900Reg128 a, R5900Reg128 b) { a.d[0] = ~(a.d[0] | b.d[0]); a.d[1] = ~(a.d[1] | b.d[1]); return a; }
+RT_V128 R5900Reg128 mmi_pcpyld(R5900Reg128 s, R5900Reg128 t) { R5900Reg128 r; r.d[0] = t.d[0]; r.d[1] = s.d[0]; return r; }
+RT_V128 R5900Reg128 mmi_pcpyud(R5900Reg128 s, R5900Reg128 t) { R5900Reg128 r; r.d[0] = s.d[1]; r.d[1] = t.d[1]; return r; }
+RT_V128 R5900Reg128 mmi_pextlw(R5900Reg128 s, R5900Reg128 t) {
     R5900Reg128 r; r.w[0] = t.w[0]; r.w[1] = s.w[0]; r.w[2] = t.w[1]; r.w[3] = s.w[1]; return r;
 }
-static inline R5900Reg128 mmi_pextuw(R5900Reg128 s, R5900Reg128 t) {
+RT_V128 R5900Reg128 mmi_pextuw(R5900Reg128 s, R5900Reg128 t) {
     R5900Reg128 r; r.w[0] = t.w[2]; r.w[1] = s.w[2]; r.w[2] = t.w[3]; r.w[3] = s.w[3]; return r;
 }
-static inline R5900Reg128 mmi_pextlh(R5900Reg128 s, R5900Reg128 t) {
+RT_V128 R5900Reg128 mmi_pextlh(R5900Reg128 s, R5900Reg128 t) {
     R5900Reg128 r; for (int i = 0; i < 4; i++) { r.h[2 * i] = t.h[i]; r.h[2 * i + 1] = s.h[i]; } return r;
 }
-static inline R5900Reg128 mmi_pextlb(R5900Reg128 s, R5900Reg128 t) {
+RT_V128 R5900Reg128 mmi_pextlb(R5900Reg128 s, R5900Reg128 t) {
     R5900Reg128 r; for (int i = 0; i < 8; i++) { r.b[2 * i] = t.b[i]; r.b[2 * i + 1] = s.b[i]; } return r;
 }
-static inline R5900Reg128 mmi_ppacw(R5900Reg128 s, R5900Reg128 t) {
+RT_V128 R5900Reg128 mmi_ppacw(R5900Reg128 s, R5900Reg128 t) {
     R5900Reg128 r; r.w[0] = t.w[0]; r.w[1] = t.w[2]; r.w[2] = s.w[0]; r.w[3] = s.w[2]; return r;
 }
-static inline R5900Reg128 mmi_ppac5(R5900Reg128 t) {
+RT_V128 R5900Reg128 mmi_ppac5(R5900Reg128 t) {
     R5900Reg128 r;
     for (int i = 0; i < 4; i++) {
         uint32_t v = t.w[i];
@@ -565,32 +576,32 @@ static inline R5900Reg128 mmi_ppac5(R5900Reg128 t) {
     }
     return r;
 }
-static inline R5900Reg128 mmi_pexew(R5900Reg128 t) { R5900Reg128 r = t; r.w[0] = t.w[2]; r.w[2] = t.w[0]; return r; }
-static inline R5900Reg128 mmi_prot3w(R5900Reg128 t) { R5900Reg128 r = t; r.w[0] = t.w[1]; r.w[1] = t.w[2]; r.w[2] = t.w[0]; return r; }
-static inline R5900Reg128 mmi_pcpyh(R5900Reg128 t) {
+RT_V128 R5900Reg128 mmi_pexew(R5900Reg128 t) { R5900Reg128 r = t; r.w[0] = t.w[2]; r.w[2] = t.w[0]; return r; }
+RT_V128 R5900Reg128 mmi_prot3w(R5900Reg128 t) { R5900Reg128 r = t; r.w[0] = t.w[1]; r.w[1] = t.w[2]; r.w[2] = t.w[0]; return r; }
+RT_V128 R5900Reg128 mmi_pcpyh(R5900Reg128 t) {
     R5900Reg128 r; for (int i = 0; i < 4; i++) { r.h[i] = t.h[0]; r.h[4 + i] = t.h[4]; } return r;
 }
-static inline R5900Reg128 mmi_pinteh(R5900Reg128 s, R5900Reg128 t) {
+RT_V128 R5900Reg128 mmi_pinteh(R5900Reg128 s, R5900Reg128 t) {
     R5900Reg128 r; for (int i = 0; i < 4; i++) { r.h[2 * i] = t.h[2 * i]; r.h[2 * i + 1] = s.h[2 * i]; } return r;
 }
-static inline R5900Reg128 mmi_psllw(R5900Reg128 t, int sa) { for (int i = 0; i < 4; i++) t.w[i] <<= sa; return t; }
-static inline R5900Reg128 mmi_psrlw(R5900Reg128 t, int sa) { for (int i = 0; i < 4; i++) t.w[i] >>= sa; return t; }
-static inline R5900Reg128 mmi_pcgtw(R5900Reg128 a, R5900Reg128 b) {
+RT_V128 R5900Reg128 mmi_psllw(R5900Reg128 t, int sa) { for (int i = 0; i < 4; i++) t.w[i] <<= sa; return t; }
+RT_V128 R5900Reg128 mmi_psrlw(R5900Reg128 t, int sa) { for (int i = 0; i < 4; i++) t.w[i] >>= sa; return t; }
+RT_V128 R5900Reg128 mmi_pcgtw(R5900Reg128 a, R5900Reg128 b) {
     for (int i = 0; i < 4; i++) a.w[i] = a.sw[i] > b.sw[i] ? 0xFFFFFFFFu : 0;
 
     return a;
 }
-static inline R5900Reg128 mmi_pceqw(R5900Reg128 a, R5900Reg128 b) {
+RT_V128 R5900Reg128 mmi_pceqw(R5900Reg128 a, R5900Reg128 b) {
     for (int i = 0; i < 4; i++) a.w[i] = a.w[i] == b.w[i] ? 0xFFFFFFFFu : 0;
 
     return a;
 }
-static inline R5900Reg128 mmi_pmaxw(R5900Reg128 a, R5900Reg128 b) {
+RT_V128 R5900Reg128 mmi_pmaxw(R5900Reg128 a, R5900Reg128 b) {
     for (int i = 0; i < 4; i++) if (b.sw[i] > a.sw[i]) a.sw[i] = b.sw[i];
 
     return a;
 }
-static inline R5900Reg128 mmi_pminw(R5900Reg128 a, R5900Reg128 b) {
+RT_V128 R5900Reg128 mmi_pminw(R5900Reg128 a, R5900Reg128 b) {
     for (int i = 0; i < 4; i++) if (b.sw[i] < a.sw[i]) a.sw[i] = b.sw[i];
 
     return a;
@@ -601,10 +612,10 @@ static inline uint32_t plzcw1(int32_t v) {           /* leading bits equal to th
     for (int i = 31; i >= 0 && !((x >> i) & 1); i--) n++;
     return n - 1;
 }
-static inline R5900Reg128 mmi_plzcw(R5900Reg128 old, R5900Reg128 s) {
+RT_V128 R5900Reg128 mmi_plzcw(R5900Reg128 old, R5900Reg128 s) {
     old.w[0] = plzcw1(s.sw[0]); old.w[1] = plzcw1(s.sw[1]); return old;
 }
-static inline R5900Reg128 mmi_qfsrv(R5900Reg128 s, R5900Reg128 t, uint32_t shift_bits) {
+RT_V128 R5900Reg128 mmi_qfsrv(R5900Reg128 s, R5900Reg128 t, uint32_t shift_bits) {
     /* 256-bit {s:t} >> sa, low 128 bits */
     unsigned n = shift_bits & 127;
     uint64_t q[4] = {t.d[0], t.d[1], s.d[0], s.d[1]};
@@ -618,58 +629,58 @@ static inline R5900Reg128 mmi_qfsrv(R5900Reg128 s, R5900Reg128 t, uint32_t shift
 }
 /* halfword/byte MMI (as Sony's libipu uses them), PCSX2 MMI.cpp semantics: wrap-around adds, signed compares, shift
    count & 15 */
-static inline R5900Reg128 mmi_paddh(R5900Reg128 a, R5900Reg128 b) { for (int i = 0; i < 8; i++) a.h[i] += b.h[i]; return a; }
-static inline R5900Reg128 mmi_pcgth(R5900Reg128 a, R5900Reg128 b) {
+RT_V128 R5900Reg128 mmi_paddh(R5900Reg128 a, R5900Reg128 b) { for (int i = 0; i < 8; i++) a.h[i] += b.h[i]; return a; }
+RT_V128 R5900Reg128 mmi_pcgth(R5900Reg128 a, R5900Reg128 b) {
     for (int i = 0; i < 8; i++) a.h[i] = a.sh[i] > b.sh[i] ? 0xFFFFu : 0;
     return a;
 }
-static inline R5900Reg128 mmi_pmaxh(R5900Reg128 a, R5900Reg128 b) {
+RT_V128 R5900Reg128 mmi_pmaxh(R5900Reg128 a, R5900Reg128 b) {
     for (int i = 0; i < 8; i++) if (b.sh[i] >= a.sh[i]) a.sh[i] = b.sh[i];
     return a;
 }
-static inline R5900Reg128 mmi_pminh(R5900Reg128 a, R5900Reg128 b) {
+RT_V128 R5900Reg128 mmi_pminh(R5900Reg128 a, R5900Reg128 b) {
     for (int i = 0; i < 8; i++) if (b.sh[i] <= a.sh[i]) a.sh[i] = b.sh[i];
     return a;
 }
-static inline R5900Reg128 mmi_ppacb(R5900Reg128 s, R5900Reg128 t) {
+RT_V128 R5900Reg128 mmi_ppacb(R5900Reg128 s, R5900Reg128 t) {
     R5900Reg128 r; for (int i = 0; i < 8; i++) { r.b[i] = t.b[2 * i]; r.b[8 + i] = s.b[2 * i]; } return r;
 }
-static inline R5900Reg128 mmi_pextub(R5900Reg128 s, R5900Reg128 t) {
+RT_V128 R5900Reg128 mmi_pextub(R5900Reg128 s, R5900Reg128 t) {
     R5900Reg128 r; for (int i = 0; i < 8; i++) { r.b[2 * i] = t.b[8 + i]; r.b[2 * i + 1] = s.b[8 + i]; } return r;
 }
-static inline R5900Reg128 mmi_psllh(R5900Reg128 t, int sa) { for (int i = 0; i < 8; i++) t.h[i] = (uint16_t)(t.h[i] << (sa & 15)); return t; }
-static inline R5900Reg128 mmi_psrlh(R5900Reg128 t, int sa) { for (int i = 0; i < 8; i++) t.h[i] = (uint16_t)(t.h[i] >> (sa & 15)); return t; }
-static inline R5900Reg128 mmi_psrah(R5900Reg128 t, int sa) { for (int i = 0; i < 8; i++) t.sh[i] = (int16_t)(t.sh[i] >> (sa & 15)); return t; }
-static inline R5900Reg128 mmi_psraw(R5900Reg128 t, int sa) { for (int i = 0; i < 4; i++) t.sw[i] = t.sw[i] >> (sa & 31); return t; }
-static inline R5900Reg128 mmi_paddsw(R5900Reg128 a, R5900Reg128 b) {
+RT_V128 R5900Reg128 mmi_psllh(R5900Reg128 t, int sa) { for (int i = 0; i < 8; i++) t.h[i] = (uint16_t)(t.h[i] << (sa & 15)); return t; }
+RT_V128 R5900Reg128 mmi_psrlh(R5900Reg128 t, int sa) { for (int i = 0; i < 8; i++) t.h[i] = (uint16_t)(t.h[i] >> (sa & 15)); return t; }
+RT_V128 R5900Reg128 mmi_psrah(R5900Reg128 t, int sa) { for (int i = 0; i < 8; i++) t.sh[i] = (int16_t)(t.sh[i] >> (sa & 15)); return t; }
+RT_V128 R5900Reg128 mmi_psraw(R5900Reg128 t, int sa) { for (int i = 0; i < 4; i++) t.sw[i] = t.sw[i] >> (sa & 31); return t; }
+RT_V128 R5900Reg128 mmi_paddsw(R5900Reg128 a, R5900Reg128 b) {
     for (int i = 0; i < 4; i++) a.sw[i] = sat_s32((int64_t)a.sw[i] + b.sw[i]);
     return a;
 }
-static inline R5900Reg128 mmi_psubub(R5900Reg128 a, R5900Reg128 b) {
+RT_V128 R5900Reg128 mmi_psubub(R5900Reg128 a, R5900Reg128 b) {
     for (int i = 0; i < 16; i++) a.b[i] = a.b[i] > b.b[i] ? (uint8_t)(a.b[i] - b.b[i]) : 0;
     return a;
 }
 /* PPACH: rd halfwords 0-3 = rt halfwords 0, 2, 4, 6; 4-7 = rs halfwords 0, 2, 4, 6 */
-static inline R5900Reg128 mmi_ppach(R5900Reg128 s, R5900Reg128 t) {
+RT_V128 R5900Reg128 mmi_ppach(R5900Reg128 s, R5900Reg128 t) {
     R5900Reg128 r; for (int i = 0; i < 4; i++) { r.h[i] = t.h[2 * i]; r.h[4 + i] = s.h[2 * i]; } return r;
 }
 /* PABSW: |word|, 0x80000000 saturates to 0x7FFFFFFF */
-static inline R5900Reg128 mmi_pabsw(R5900Reg128 t) {
+RT_V128 R5900Reg128 mmi_pabsw(R5900Reg128 t) {
     for (int i = 0; i < 4; i++) t.w[i] = t.w[i] == 0x80000000u ? 0x7FFFFFFFu : (uint32_t)(t.sw[i] < 0 ? -t.sw[i] : t.sw[i]);
     return t;
 }
-static inline R5900Reg128 mmi_psubh(R5900Reg128 a, R5900Reg128 b) { for (int i = 0; i < 8; i++) a.h[i] -= b.h[i]; return a; }
-static inline R5900Reg128 mmi_padduh(R5900Reg128 a, R5900Reg128 b) {
+RT_V128 R5900Reg128 mmi_psubh(R5900Reg128 a, R5900Reg128 b) { for (int i = 0; i < 8; i++) a.h[i] -= b.h[i]; return a; }
+RT_V128 R5900Reg128 mmi_padduh(R5900Reg128 a, R5900Reg128 b) {
     for (int i = 0; i < 8; i++) { unsigned v = (unsigned)a.h[i] + b.h[i]; a.h[i] = (uint16_t)(v > 0xFFFF ? 0xFFFF : v); }
     return a;
 }
 /* PEXCW: words 0 2 1 3 of rt; PREVH: the halfwords of each doubleword reversed */
-static inline R5900Reg128 mmi_pexcw(R5900Reg128 t) { R5900Reg128 r = t; r.w[1] = t.w[2]; r.w[2] = t.w[1]; return r; }
-static inline R5900Reg128 mmi_prevh(R5900Reg128 t) {
+RT_V128 R5900Reg128 mmi_pexcw(R5900Reg128 t) { R5900Reg128 r = t; r.w[1] = t.w[2]; r.w[2] = t.w[1]; return r; }
+RT_V128 R5900Reg128 mmi_prevh(R5900Reg128 t) {
     R5900Reg128 r; for (int i = 0; i < 4; i++) { r.h[i] = t.h[3 - i]; r.h[4 + i] = t.h[7 - i]; } return r;
 }
 /* PSLLVW: words 0 and 2 of rt shifted left by rs words 0 / 2 (5 bits), each sign-extended to its doubleword */
-static inline R5900Reg128 mmi_psllvw(R5900Reg128 t, R5900Reg128 s) {
+RT_V128 R5900Reg128 mmi_psllvw(R5900Reg128 t, R5900Reg128 s) {
     R5900Reg128 r;
     r.d[0] = (uint64_t)(int64_t)(int32_t)(t.w[0] << (s.w[0] & 31));
     r.d[1] = (uint64_t)(int64_t)(int32_t)(t.w[2] << (s.w[2] & 31));
@@ -677,21 +688,21 @@ static inline R5900Reg128 mmi_psllvw(R5900Reg128 t, R5900Reg128 s) {
 }
 /* PMFHL.LH: halfwords LO.h0 LO.h2 HI.h0 HI.h2 LO.h4 LO.h6 HI.h4 HI.h6; PMFHL.SH: the words LO.w0 LO.w1 HI.w0 HI.w1
    LO.w2 LO.w3 HI.w2 HI.w3 saturated to signed halfwords */
-static inline R5900Reg128 mmi_pmfhl_lh(R5900Reg128 hi, R5900Reg128 lo) {
+RT_V128 R5900Reg128 mmi_pmfhl_lh(R5900Reg128 hi, R5900Reg128 lo) {
     R5900Reg128 r;
     r.h[0] = lo.h[0]; r.h[1] = lo.h[2]; r.h[2] = hi.h[0]; r.h[3] = hi.h[2];
     r.h[4] = lo.h[4]; r.h[5] = lo.h[6]; r.h[6] = hi.h[4]; r.h[7] = hi.h[6];
     return r;
 }
 static inline int16_t sat_s16(int32_t v) { return (int16_t)(v > 0x7FFF ? 0x7FFF : v < -0x8000 ? -0x8000 : v); }
-static inline R5900Reg128 mmi_pmfhl_sh(R5900Reg128 hi, R5900Reg128 lo) {
+RT_V128 R5900Reg128 mmi_pmfhl_sh(R5900Reg128 hi, R5900Reg128 lo) {
     R5900Reg128 r;
     r.sh[0] = sat_s16(lo.sw[0]); r.sh[1] = sat_s16(lo.sw[1]); r.sh[2] = sat_s16(hi.sw[0]); r.sh[3] = sat_s16(hi.sw[1]);
     r.sh[4] = sat_s16(lo.sw[2]); r.sh[5] = sat_s16(lo.sw[3]); r.sh[6] = sat_s16(hi.sw[2]); r.sh[7] = sat_s16(hi.sw[3]);
     return r;
 }
 /* PMADDH: HI/LO words += the halfword products in PMULTH's layout; rd = LO.w0 HI.w0 LO.w2 HI.w2 */
-static inline void mmi_pmaddh(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R5900Reg128 *hi, R5900Reg128 *lo) {
+RT_V128 void mmi_pmaddh(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R5900Reg128 *hi, R5900Reg128 *lo) {
     uint32_t p[8];
     for (int i = 0; i < 8; i++) p[i] = (uint32_t)((int32_t)s.sh[i] * (int32_t)t.sh[i]);
     lo->w[0] += p[0]; lo->w[1] += p[1]; hi->w[0] += p[2]; hi->w[1] += p[3];
@@ -700,7 +711,7 @@ static inline void mmi_pmaddh(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R590
 }
 /* PMULTW: signed word products of lanes 0 and 2 (64-bit) -> rd doublewords 0 / 1; LO.d[k] / HI.d[k] = the low /
    high word of product k, sign-extended */
-static inline void mmi_pmultw(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R5900Reg128 *hi, R5900Reg128 *lo) {
+RT_V128 void mmi_pmultw(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R5900Reg128 *hi, R5900Reg128 *lo) {
     for (int k = 0; k < 2; k++) {
         int64_t p = (int64_t)s.sw[2 * k] * (int64_t)t.sw[2 * k];
         d->d[k] = (uint64_t)p;
@@ -711,14 +722,14 @@ static inline void mmi_pmultw(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R590
 /* PMULTH / PHMADH: halfword products p0..p7 (rs.h[i] * rt.h[i], signed). PMULTH: LO words = p0 p1 p4 p5, HI words =
    p2 p3 p6 p7, rd = p0 p2 p4 p6. PHMADH: LO words = p1+p0, p1, p5+p4, p5; HI = p3+p2, p3, p7+p6, p7; rd = LO.w0,
    HI.w0, LO.w2, HI.w2 (sums wrap). */
-static inline void mmi_pmulth(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R5900Reg128 *hi, R5900Reg128 *lo) {
+RT_V128 void mmi_pmulth(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R5900Reg128 *hi, R5900Reg128 *lo) {
     uint32_t p[8];
     for (int i = 0; i < 8; i++) p[i] = (uint32_t)((int32_t)s.sh[i] * (int32_t)t.sh[i]);
     lo->w[0] = p[0]; lo->w[1] = p[1]; hi->w[0] = p[2]; hi->w[1] = p[3];
     lo->w[2] = p[4]; lo->w[3] = p[5]; hi->w[2] = p[6]; hi->w[3] = p[7];
     d->w[0] = p[0]; d->w[1] = p[2]; d->w[2] = p[4]; d->w[3] = p[6];
 }
-static inline void mmi_phmadh(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R5900Reg128 *hi, R5900Reg128 *lo) {
+RT_V128 void mmi_phmadh(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R5900Reg128 *hi, R5900Reg128 *lo) {
     uint32_t p[8];
     for (int i = 0; i < 8; i++) p[i] = (uint32_t)((int32_t)s.sh[i] * (int32_t)t.sh[i]);
     lo->w[0] = p[1] + p[0]; lo->w[1] = p[1]; hi->w[0] = p[3] + p[2]; hi->w[1] = p[3];
