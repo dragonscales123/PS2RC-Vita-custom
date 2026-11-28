@@ -122,7 +122,13 @@ void hle_mem_write(struct R5900Ctx *c, uint32_t a, int size, uint64_t v);
 void hle_mem_read128(struct R5900Ctx *c, uint32_t a, R5900Reg128 *d);
 void hle_mem_write128(struct R5900Ctx *c, uint32_t a, const R5900Reg128 *s);
 void hle_alias_check(uint32_t a);
+#ifndef GTB_TX2
 #define RT_FASTX(a) __builtin_expect((uint32_t)(a) < hle_ram_end, 1)
+#else   /* (lane XM bound, measurement builds only: the RAM-end load done twice - gtb_ram_end2 is hle_ram_end under a
+           second C name, so GCC loads it as often as the first; same value) */
+extern uint32_t gtb_ram_end2 __asm__("hle_ram_end");
+#define RT_FASTX(a) __builtin_expect((uint32_t)(a) < (hle_ram_end & gtb_ram_end2), 1)
+#endif
 #define RTX_PTR(c, a) ((c)->ram + (uint32_t)(a))
 #define RTX_AL(c, a, n) __builtin_assume_aligned(RTX_PTR(c, a), n)
 #define RMX_PTR(m, a) ((m).ram + (uint32_t)(a))
@@ -334,7 +340,21 @@ def patch(text, mode="host", alias="inline", maskbase=False):
     return "\n".join(out)
 
 
-Y_LEVERS = ("mb", "mbk", "mbb", "be", "ca", "ca2", "gctx", "gctx1")  # speed levers, off by default; mb = mbk + mbb
+Y_LEVERS = ("mb", "mbk", "mbb", "be", "ca", "ca2", "gctx", "gctx1", "rend", "mb0")  # speed levers, off by default; mb = mbk + mbb
+# lever "rend" (lane XM): the trap-set accessors compare with the constant end of guest RAM instead of loading
+# hle_ram_end (a global: GCC reloads it after every guest store - a char store may alias it - and often spills its
+# address). The harness refuses to start when hle_ram_end differs (hle_vita.c / hle_psp.c, RT_Y_RAM_END).
+Y_REND_OLD = "#define RT_FASTX(a) __builtin_expect((uint32_t)(a) < hle_ram_end, 1)\n"
+Y_REND_NEW = ("#define RT_Y_RAM_END 0x02000000u   /* lever \"rend\": = hle_ram_end (checked by the harness at start) */\n"
+              "#define RT_FASTX(a) __builtin_expect((uint32_t)(a) < RT_Y_RAM_END, 1)\n")
+Y_REND_AL_OLD = "(((a) >> 29) == 1u && ((a) & 0x0FFFFFFFu) < hle_ram_end)"
+Y_REND_AL_NEW = "(((a) >> 29) == 1u && ((a) & 0x0FFFFFFFu) < RT_Y_RAM_END)"
+# lever "mb0" (lane XM, with mb): a 1-4 byte access at offset 0 (rmb_lh/lw/sh/sw: RMB_AL with n <= 4) addresses
+# ram + (base & mask) without rmb_base's empty asm, so GCC can use the register-offset form `ldr rX, [ram, t]` (no add)
+# - same address; 8 / 16-byte accesses keep the shared pointer (ldrd / strd / vld1 have no register-offset form)
+Y_MB0_OLD = "#define RMB_AL(m, b, o, n) __builtin_assume_aligned(RMB_PTR(m, b, o), n)\n"
+Y_MB0_NEW = ("#define RMB_AL(m, b, o, n) __builtin_assume_aligned(((n) <= 4 && __builtin_constant_p(o) && (int32_t)(o) == 0) "
+             "? (m).ram + ((uint32_t)(b) & 0x01FFFFFFu) : RMB_PTR(m, b, o), n)   /* lever mb0 */\n")
 Y_MB_OLD = "#define RMB_PTR(m, b, o) ((m).ram + ((uint32_t)(b) & (m).mask) + (int32_t)(o))"
 Y_MB_NEW = """/* lever "mb": the window mask is the constant RT_Y_MASK (every R5900Ctx of the HLE has ram_mask =
    HLE_RAM_SIZE - 1; Allegrex: ext, no mask register, no load of c->ram_mask) and ram + (base & mask) goes through an
@@ -342,7 +362,18 @@ Y_MB_NEW = """/* lever "mb": the window mask is the constant RT_Y_MASK (every R5
    host pointer and the offset folds into the load / store immediate (without it GCC hoists one pointer per field). The
    address is the RMB_PTR one. */
 #define RT_Y_MASK 0x01FFFFFFu
+#ifndef GTB_MB2
 static inline uint8_t *rmb_base(R5900Mem m, uint32_t b) { uint8_t *p = m.ram + (b & RT_Y_MASK); __asm__("" : "+r"(p)); return p; }
+#else   /* (lane XM bound, measurement builds only: the mask + base add done twice - a second copy from an opaque copy of
+           b feeds the first's asm, so it is computed wherever the first is and CSEd with it; same value). Every later
+           header helper is forced inline: with the larger bodies PGO left rmb_lw & co out of line (670 calls in one
+           unit; the main build inlines all of them), which would measure calls instead of the mask */
+#define inline inline __attribute__((always_inline))
+static inline __attribute__((always_inline)) uint8_t *rmb_base(R5900Mem m, uint32_t b) {
+    if (__builtin_constant_p(b)) { uint8_t *p = m.ram + (b & RT_Y_MASK); __asm__("" : "+r"(p)); return p; }
+    uint32_t b2; __asm__("" : "=r"(b2) : "0"(b)); uint8_t *q = m.ram + (b2 & RT_Y_MASK);
+    uint8_t *p = m.ram + (b & RT_Y_MASK); __asm__("" : "+r"(p) : "r"(q)); return p; }
+#endif
 #define RMB_PTR(m, b, o) (rmb_base(m, b) + (int32_t)(o))"""
 Y_MBCHK_OLD = "    uint32_t lo = b & m.mask;\n"
 Y_MBCHK_NEW = "    uint32_t lo = b & m.mask;\n    if (m.mask != 0x01FFFFFFu) rmb_mismatch(0xFFFFFFFFu, (int32_t)m.mask);   /* lever mb: constant mask */\n"
@@ -483,6 +514,21 @@ def patch_y(text, levers, mode):
             if text.count(old) != 1:
                 raise SystemExit("patch_rt_header: --y ca2: %r not found exactly once" % old.split("\n")[0])
             text = text.replace(old, new)
+    if "mb0" in levers:
+        if "mbk" not in levers or "mbb" not in levers:
+            raise SystemExit("patch_rt_header: --y mb0 needs mb")
+        if text.count(Y_MB0_OLD) != 1:
+            raise SystemExit("patch_rt_header: --y mb0: RMB_AL not found exactly once")
+        text = text.replace(Y_MB0_OLD, Y_MB0_NEW)
+    if "rend" in levers:
+        if mode == "host":
+            raise SystemExit("patch_rt_header: --y rend is for the trap-set accessors (--mode psp|check)")
+        if text.count(Y_REND_OLD) != 1:
+            raise SystemExit("patch_rt_header: --y rend: RT_FASTX not found exactly once")
+        text = text.replace(Y_REND_OLD, Y_REND_NEW)
+        if text.count(Y_REND_AL_OLD) > 1:
+            raise SystemExit("patch_rt_header: --y rend: RTX_ALIAS found more than once")
+        text = text.replace(Y_REND_AL_OLD, Y_REND_AL_NEW)
     if "be" in levers:
         if text.count(Y_BE_OLD) != 1:
             raise SystemExit("patch_rt_header: --y be: RC_BACKEDGE_AT not found exactly once")

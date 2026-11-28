@@ -508,6 +508,18 @@ static inline __attribute__((always_inline)) uint32_t f_cl255(uint32_t x)
 #endif
 #define f_in5(x) f_cl255(x)
 #define F5(x) u2f(f_cl255(x))
+/* (lane XV, Y_GEN_EE=-DXV_CL3) the same exponent-255 test in 3 instructions: exponent 255 <=> (x << 1) > 0xFEFFFFFF
+   (unsigned), so cmp K, x, lsl #1 leaves "lo" exactly for those words - no and, no temporary */
+#if defined(XV_CL3) && defined(__arm__) && defined(__thumb2__)
+static inline __attribute__((always_inline)) uint32_t f_cl255v(uint32_t x)
+{
+    uint32_t r;
+    __asm__("cmp %1, %0, lsl #1\n\tit lo\n\tbfilo %0, %2, #0, #31" : "=r"(r) : "r"(0xFEFFFFFFu), "r"(F_FMAX), "0"(x) : "cc");
+    return r;
+}
+#else
+#define f_cl255v(x) f_cl255(x)
+#endif
 #endif
 static inline uint32_t fpu_sqrt5(uint32_t t) {
     if ((t & 0x7F800000u) == 0) return t & 0x80000000u;
@@ -771,11 +783,22 @@ extern uint8_t *rt_vu1_mem;
 extern uint32_t rt_vu1_top, rt_vu1_itop, rt_vu0_itop;
 extern void rt_vu1_xgkick(R5900Ctx *c, uint32_t qw);
 /* lane i (0 = x .. 3 = w) of VF[n] (VF00 constant), or the I/Q register */
+/* (lane XV bound, measurement builds only) GTB_VU2: every VU0 register load / store of the helpers below done twice -
+   a second, dead volatile access of the same word (vu0_lane reads, ACC reads of MADD / MSUB, fmac / move / fill stores);
+   its device cost bounds keeping the VU0 registers in locals. Off unless Y_GEN_EE defines it. */
+#ifdef GTB_VU2
+#define GTB_VLD(p) ((void)*(const volatile uint32_t *)(p))
+#define GTB_VST(p, v) (*(volatile uint32_t *)(p) = (v))
+#else
+#define GTB_VLD(p) ((void)0)
+#define GTB_VST(p, v) ((void)0)
+#endif
 VU0_INLINE uint32_t vu0_lane(const R5900Ctx *c, int n, int i)
 {
     if (n == 0) return i == 3 ? 0x3F800000u : 0u;
-    if (n == VU0_IREG) return c->vu0.vi[21];
-    if (n == VU0_QREG) return c->vu0.vi[22];
+    if (n == VU0_IREG) { GTB_VLD(&c->vu0.vi[21]); return c->vu0.vi[21]; }
+    if (n == VU0_QREG) { GTB_VLD(&c->vu0.vi[22]); return c->vu0.vi[22]; }
+    GTB_VLD(&c->vu0.vf[n].w[i]);
     return c->vu0.vf[n].w[i];
 }
 VU0_INLINE R5900Reg128 vu0_vf(const R5900Ctx *c, int n)
@@ -796,12 +819,27 @@ VU0_INLINE uint32_t vu0_clamp(uint32_t x)
    is flushed by the FPU mode), VU0_RESCL = their result clamp (dead: from such operands round-toward-zero + flush-to-zero
    give no infinity, NaN or denormal), VU0_ZERO = "the clamped operand is +-0" tested on the raw word (exponent 0) */
 #ifdef RT_FZ255
-#define VU0_OPCL(x) f_cl255(x)
+#ifdef GTB_VC0       /* (lane XV skip bound, measurement builds only: no VU0 operand clamp - wrong only for exponent-255 operands) */
+#define VU0_OPCL(x) (x)
+#else
+#define VU0_OPCL(x) f_cl255v(x)
+#endif
 #define VU0_RESCL(x) (x)
 #define VU0_ZERO(x) (((x) & 0x7F800000u) == 0)
 #else                                             /* (the original helpers) */
 #define VU0_OPCL(x) vu0_clamp(x)
 #define VU0_RESCL(x) vu0_clamp(x)
+#endif
+/* lever vsh (lane XV; translation variant v5s4ksh): the clamped FMAC operand shadows vs<n>_<i>. With Y_GEN_EE=-DXV_VSH
+   a shadow holds VU0_OPCL(lane) and its uses skip the clamp (cl bits VSH_CL's first argument); without it the shadow
+   holds the raw lane and every use clamps it as v5s4ks does (same code shape: no branch differs, so one translation
+   serves both sides of an A/B) */
+#ifdef XV_VSH
+#define VSH_SRC(x) VU0_OPCL(x)
+#define VSH_CL(on, off) (on)
+#else
+#define VSH_SRC(x) (x)
+#define VSH_CL(on, off) (off)
 #endif
 /* one FMAC lane: s op t (MADD/MSUB: ACC lane a +- s * t). cl: operands known clean (finite, not denormal: no input
    clamp; bit 0 s, bit 1 t, bit 2 a - back-end v3+); fast: no output clamp (v3+) */
@@ -823,16 +861,24 @@ VU0_INLINE void vu0_fmac(R5900Ctx *c, int op, int d, unsigned dest, int s, int t
 {
     uint32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
     const uint32_t *a = c->vu0.acc.w;
+#ifdef GTB_VU2
+    if (op == VU0_MADD || op == VU0_MSUB) {
+        if (dest & 8) GTB_VLD(&a[0]);
+        if (dest & 4) GTB_VLD(&a[1]);
+        if (dest & 2) GTB_VLD(&a[2]);
+        if (dest & 1) GTB_VLD(&a[3]);
+    }
+#endif
     if (dest & 8) r0 = vu0_fmac1(op, a[0], vu0_lane(c, s, 0), vu0_lane(c, t, bc < 0 ? 0 : bc), cl, fast);
     if (dest & 4) r1 = vu0_fmac1(op, a[1], vu0_lane(c, s, 1), vu0_lane(c, t, bc < 0 ? 1 : bc), cl, fast);
     if (dest & 2) r2 = vu0_fmac1(op, a[2], vu0_lane(c, s, 2), vu0_lane(c, t, bc < 0 ? 2 : bc), cl, fast);
     if (dest & 1) r3 = vu0_fmac1(op, a[3], vu0_lane(c, s, 3), vu0_lane(c, t, bc < 0 ? 3 : bc), cl, fast);
     if (d == 0) return;
     uint32_t *w = d == VU0_ACC ? c->vu0.acc.w : c->vu0.vf[d].w;
-    if (dest & 8) w[0] = r0;
-    if (dest & 4) w[1] = r1;
-    if (dest & 2) w[2] = r2;
-    if (dest & 1) w[3] = r3;
+    if (dest & 8) { w[0] = r0; GTB_VST(&w[0], r0); }
+    if (dest & 4) { w[1] = r1; GTB_VST(&w[1], r1); }
+    if (dest & 2) { w[2] = r2; GTB_VST(&w[2], r2); }
+    if (dest & 1) { w[3] = r3; GTB_VST(&w[3], r3); }
 }
 /* Q-register instructions: operands clamped; DIV by +-0 -> +-FLT_MAX (sign s ^ t); SQRT of |t|; RSQRT = s / the
    rounded square root (two roundings). RSQRT by +-0 -> FLT_MAX with the sign of s (s = 0 included): PCSX2's
@@ -872,6 +918,12 @@ VU0_INLINE uint32_t vu0_ftoi(uint32_t x, int n)
 {
     float f = u2f(VU0_OPCL(x));
     if (n) f = f * (float)(1 << n);
+#if defined(XV_FTOI) && defined(__arm__) && defined(__VFP_FP__)
+    /* (lane XV, Y_GEN_EE=-DXV_FTOI) VCVT.S32.F32 rounds toward zero and saturates: >= 2^31 -> 0x7FFFFFFF, <= -2^31 ->
+       0x80000000 (ARM ARM FPToFixed; NaN cannot occur: the operand is clamped) - the C form's two float compares
+       (vcmpe + vmrs each) in one instruction. Same result for every input. */
+    { float r; __asm__("vcvt.s32.f32 %0, %1" : "=t"(r) : "t"(f)); return f2u(r); }
+#endif
     if (f >= 2147483648.0f) return 0x7FFFFFFFu;
     if (f <= -2147483648.0f) return 0x80000000u;
     return (uint32_t)(int32_t)f;
@@ -905,19 +957,19 @@ VU0_INLINE void vu0_move(R5900Ctx *c, unsigned dest, int t, int s, int rot, int 
     uint32_t r0 = vu0_lane(c, s, rot) & m, r1 = vu0_lane(c, s, (1 + rot) & 3) & m;
     uint32_t r2 = vu0_lane(c, s, (2 + rot) & 3) & m, r3 = vu0_lane(c, s, (3 + rot) & 3) & m;
     if (t == 0) return;
-    if (dest & 8) c->vu0.vf[t].w[0] = r0;
-    if (dest & 4) c->vu0.vf[t].w[1] = r1;
-    if (dest & 2) c->vu0.vf[t].w[2] = r2;
-    if (dest & 1) c->vu0.vf[t].w[3] = r3;
+    if (dest & 8) { c->vu0.vf[t].w[0] = r0; GTB_VST(&c->vu0.vf[t].w[0], r0); }
+    if (dest & 4) { c->vu0.vf[t].w[1] = r1; GTB_VST(&c->vu0.vf[t].w[1], r1); }
+    if (dest & 2) { c->vu0.vf[t].w[2] = r2; GTB_VST(&c->vu0.vf[t].w[2], r2); }
+    if (dest & 1) { c->vu0.vf[t].w[3] = r3; GTB_VST(&c->vu0.vf[t].w[3], r3); }
 }
 /* VRGET/VRNEXT destination: the dest lanes of VF[t] = v */
 VU0_INLINE void vu0_fill(R5900Ctx *c, unsigned dest, int t, uint32_t v)
 {
     if (t == 0) return;
-    if (dest & 8) c->vu0.vf[t].w[0] = v;
-    if (dest & 4) c->vu0.vf[t].w[1] = v;
-    if (dest & 2) c->vu0.vf[t].w[2] = v;
-    if (dest & 1) c->vu0.vf[t].w[3] = v;
+    if (dest & 8) { c->vu0.vf[t].w[0] = v; GTB_VST(&c->vu0.vf[t].w[0], v); }
+    if (dest & 4) { c->vu0.vf[t].w[1] = v; GTB_VST(&c->vu0.vf[t].w[1], v); }
+    if (dest & 2) { c->vu0.vf[t].w[2] = v; GTB_VST(&c->vu0.vf[t].w[2], v); }
+    if (dest & 1) { c->vu0.vf[t].w[3] = v; GTB_VST(&c->vu0.vf[t].w[3], v); }
 }
 /* R register (CCR[2,20]): 23-bit LFSR, held as 1.0 + mantissa; PCSX2 VUops.cpp AdvanceLFSR / microVU mVU_RNEXT */
 VU0_INLINE void vu0_rinit(R5900Ctx *c, uint32_t v) { c->vu0.vi[20] = 0x3F800000u | (v & 0x7FFFFFu); }

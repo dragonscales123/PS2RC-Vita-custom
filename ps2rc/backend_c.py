@@ -120,11 +120,30 @@ V5_S4KS = V5_S4 | {"nocsr"}
 V5_S4KSR = V5_S4KS | {"rlive"}
 V5_S4KSX = V5_S4KS | {"argx"}
 V5_S4KSRX = V5_S4KS | {"rlive", "argx"}
+#   v5s4ksu    (lane XM) v5s4ks + ufuse: the shipped back-end with the adjacent unaligned pairs fused (one unaligned
+#              ARM access instead of two merges with variable 64-bit shifts and masks; exact, see ufuse)
+V5_S4KSU = V5_S4KS | {"ufuse"}
+#   vsh        (lane XV) VU0 FMAC operand lanes not known clean are clamped once per function into C locals vs<n>_<i>
+#              (vu.macro.shadow_states / stmt_sh) and reused until the lane is written or a call / VCALLMS; emitted
+#              through the header macros VSH_SRC / VSH_CL, active with Y_GEN_EE=-DXV_VSH (else the old per-use clamp)
+V5_S4KSH = V5_S4KS | {"vsh"}
+#   vshx       (lane XV, needs vsh) the shadows survive calls to callees that provably cannot change c->vu0: the
+#              whole-program closure of _vsh_safe (no VF write / VCALLMS / syscall / COP0 / indirect call or jump /
+#              call outside the unit / hook / native / textpatched or trap-set function reachable). Trap-set functions
+#              (MMIO: a VIF0 kick runs VU0 micro code on c->vu0) get no shadows at all. VSH_ROOTS / VSH_TRAP: set by
+#              the driver (ps2rc/pipeline/translate.py) from hooks.def, lists/*.txt, the HLE sources, trapset, textpatch
+V5_S4KSHX = V5_S4KSH | {"vshx"}
+VSH_ROOTS = frozenset()                                   # guest addresses whose code is not the translation's
+VSH_TRAP = frozenset()                                    # guest addresses of the trap-set functions
+#   v5s4ksuh / v5s4ksuhx (batch XM + XV): v5s4ks + ufuse + vsh (+ vshx) - the combined translator batch
+V5_S4KSUH = V5_S4KSH | {"ufuse"}
+V5_S4KSUHX = V5_S4KSHX | {"ufuse"}
 V5_LEVELS = {"v5s1": V5_S1, "v5s2": V5_S2, "v5s3": V5_S3, "v5s4": V5_S4}  # the variants of the PoC harnesses
 V5_STEPS = dict(V5_LEVELS, v5s3a=V5_S3A, v5s4y1=V5_Y1, v5s4y2=V5_Y2, v5s4y3=V5_Y3,   # + size steps + speed steps
                 v5s4y2r=V5_Y2R, v5s4y3r=V5_Y3R, v5s4y3x=V5_Y3X, v5s4y3rx=V5_Y3RX,        # + return / argument widths
                 v5s4y3rxw=V5_Y3RXW, v5s4y3rxm=V5_Y3RXM, v5s4urx=V5_URX, v5s4ks=V5_S4KS,
-                v5s4ksr=V5_S4KSR, v5s4ksx=V5_S4KSX, v5s4ksrx=V5_S4KSRX)                                # + VF write-through, MMI locals
+                v5s4ksr=V5_S4KSR, v5s4ksx=V5_S4KSX, v5s4ksrx=V5_S4KSRX, v5s4ksu=V5_S4KSU, v5s4ksh=V5_S4KSH, v5s4kshx=V5_S4KSHX,
+                v5s4ksuh=V5_S4KSUH, v5s4ksuhx=V5_S4KSUHX)                                # + VF write-through, MMI locals
 # lever rlive: driver settings (ps2rc/pipeline/translate.py --rlive) - on: apply to the next emit_units call(s) whose
 #   unit name is in `units` (the driver sets the pack's main unit); full / indirect: guest addresses (see
 #   analysis.retdemand.solve); stats: filled in
@@ -270,7 +289,9 @@ def stmt(i):
     """C statement(s) for a non-control-flow instruction."""
     m, o = i.mnem, i.ops
     if vu0.handles(i):                                   # COP2: VU0 macro mode and the EE<->VU0 transfers
-        s = (vu0.stmt_loc if _LOCAL.get("vfloc") else vu0.stmt)(i, _LOCAL.get("vpc"), R, W, _mem_addr)
+        s = vu0.stmt_sh(i, _LOCAL.get("vpc"), _LOCAL.get("vsc"), _LOCAL.get("vxc")) if _LOCAL.get("vsh") else None
+        if s is None:
+            s = (vu0.stmt_loc if _LOCAL.get("vfloc") else vu0.stmt)(i, _LOCAL.get("vpc"), R, W, _mem_addr)
         if s is None:
             raise Unsupported("%08x: %s" % (i.pc, i.text))
         t = _vwt_target(i) if _LOCAL.get("vwt") else 0
@@ -532,6 +553,59 @@ def fn_cfg(img, start, addrs, jump_tables, func_starts):
                 f.succ[a].append((t, None))
                 f.pred[t].append((a, None))
     return f
+
+
+_VSH_KILL = ("syscall", "break", "eret", "mfc0", "mtc0", "bc0f", "bc0t", "bc0fl", "bc0tl", "ei", "di", "tlbwi", "tlbr",
+             "tlbp", "tlbwr", "cache")
+
+
+def _vsh_safe(img, funcs, todo, starts):
+    """Lever vshx: guest addresses of the unit's functions after whose call c->vu0 is unchanged - none of their
+    instructions writes a VF register (VCALLMS included), none is a syscall / COP0 / trap, every call and tail call
+    goes to a function of the unit that is safe itself (no indirect call, no jump outside a jump table), and none is a
+    hook, native, textpatched or trap-set function (VSH_ROOTS / VSH_TRAP). Greatest fixpoint from below: start from
+    the directly unsafe set and propagate to callers."""
+    from .vu import macro as _vm
+    bad = set(VSH_ROOTS) | set(VSH_TRAP)
+    callers = {}
+    for a in todo:
+        fn = funcs[a]
+        jt = {jr: targets for jr, _table, targets in fn.jump_tables}
+        f = fn_cfg(img, a, fn.addrs, jt, starts)
+        unsafe = a in bad
+        for x in f.addrs:
+            i = f.insn[x]
+            if i.mnem in _VSH_KILL or i.mnem.startswith(("tlb", "c0")):
+                unsafe = True
+            if _vm.handles(i):
+                w = _vm.vf_writes(i)
+                if w == -1 or w:
+                    unsafe = True
+            for _t, e in f.succ[x]:
+                if e is not None:
+                    if e[1] is None or e[1] not in starts:
+                        unsafe = True
+                    else:
+                        callers.setdefault(e[1], set()).add(a)
+            for e in f.exits[x]:
+                if e[0] in ("tail", "call"):
+                    if e[1] is None:
+                        if not (e[0] == "tail" and x in jt or x - 4 in jt):
+                            unsafe = True
+                    elif e[1] not in starts:
+                        unsafe = True
+                    elif e[1] != a:
+                        callers.setdefault(e[1], set()).add(a)
+        if unsafe:
+            bad.add(a)
+    work = [a for a in bad]
+    while work:
+        t = work.pop()
+        for c in callers.get(t, ()):
+            if c not in bad:
+                bad.add(c)
+                work.append(c)
+    return frozenset(a for a in todo if a not in bad)
 
 
 def own_jumps(img, addrs):
@@ -1260,6 +1334,10 @@ def _stmt(i, cache):
     _LOCAL["fpc"] = fstates.get(i.pc) if fstates else None
     vstates = _LOCAL.get("vstates")
     _LOCAL["vpc"] = vstates.get(i.pc) if vstates else None
+    vshst = _LOCAL.get("vshst")
+    _LOCAL["vsc"] = vshst.get(i.pc) if vshst else None
+    vx = _LOCAL.get("vxstates")
+    _LOCAL["vxc"] = vx.get(i.pc) if vx else None
     if not cache:
         return stmt(i)
     if i.pc in _LOCAL.get("drop", ()):                  # v5 nocs: callee-saved save/restore without code
@@ -1466,6 +1544,13 @@ def translate_function(img, start, addrs, jump_tables=None, func_starts=(), cach
     vfloc_on = bool(cache and "vfloc" in levers and _LOCAL["vstates"] is not None and f is not None and
                     fname(start) not in VFLOC_SKIP)
     _LOCAL["vfloc"] = vfloc_on
+    vsh_on = bool("vsh" in levers and _LOCAL["vstates"] is not None and not vfloc_on and
+                  start not in _LOCAL.get("vsh_trap", ()))                               # lever vsh (lane XV)
+    _LOCAL["vsh"] = vsh_on
+    vsafe = _LOCAL.get("vsh_safe") if vsh_on and "vshx" in levers else None
+    _LOCAL["vxstates"] = vu0.clean_states(img, start, addrs, jump_tables, func_starts, vsafe) if vsafe else None
+    _LOCAL["vshst"] = vu0.shadow_states(img, start, addrs, jump_tables, func_starts, _LOCAL["vstates"], vsafe,
+                                        _LOCAL["vxstates"]) if vsh_on else None
     vwt_on = vfloc_on and "vwt" in levers                    # lever vwt (needs vfloc)
     _LOCAL["vwt"] = vwt_on
     own_starts = "starts" not in _LOCAL                  # called directly (not from emit_program)
@@ -1476,6 +1561,7 @@ def translate_function(img, start, addrs, jump_tables=None, func_starts=(), cach
     finally:
         _LOCAL["on"], _LOCAL["narrow"], _LOCAL["fstates"], _LOCAL["fpc"] = False, frozenset(), None, None
         _LOCAL["vstates"], _LOCAL["vpc"] = None, None
+        _LOCAL["vsh"], _LOCAL["vshst"], _LOCAL["vsc"], _LOCAL["vxstates"], _LOCAL["vxc"] = False, None, None, None, None
         if own_starts:
             del _LOCAL["starts"]
         for k in _FN_STATE:
@@ -1487,6 +1573,9 @@ def translate_function(img, start, addrs, jump_tables=None, func_starts=(), cach
         if "/*B*/" in body:
             raise AssertionError("maskbase address outside an rm_* accessor in %s" % fname(start))
     head = ["void %s(R5900Ctx *c)" % fname(start), "{"]
+    vsh_names = sorted(set(re.findall(r"\bvs\d+_\d\b", body)), key=lambda x: tuple(map(int, x[2:].split("_"))))
+    if vsh_names:                                          # lever vsh: the clamped operand shadows
+        head.append("    uint32_t %s;" % ", ".join(vsh_names))
     if not cache:
         body = re.sub(r"/\*FLUSH@[io][0-9a-f]{8}\|[^*]*\*/ ?", "", body).replace(" /*RELOAD*/", "")
         body = body.replace(" /*RELOADSYS*/", "").replace(" /*RELOADALL*/", "")
@@ -1812,6 +1901,13 @@ def _emit_parts(img, fs, roots, cache, prefix, narrow, fpu_fast, abi, livein, ex
             RLIVE["stats"]["argx_%s" % unit] = {"candidates": n0,
                                                 "one_word": sum(bin(m).count("1") for m in lowonly.values())}
         _LOCAL["lowonly"] = lowonly
+        lv = _levers(v5, cache, fpu_fast, abi)
+        if "vsh" in lv:                                  # lever vsh / vshx (lane XV)
+            _LOCAL["vsh_trap"] = frozenset(VSH_TRAP)
+            _LOCAL["vsh_safe"] = _vsh_safe(img, funcs, todo, starts) if "vshx" in lv else frozenset()
+            if "vshx" in lv:
+                print("  vshx %s: %d of %d functions vu0-safe callees" % (unit, len(_LOCAL["vsh_safe"]), len(todo)),
+                      flush=True)
         if do_rl:
             dem, ind = _RD.solve(rsum, full=RLIVE["full"] | exempt, indirect=RLIVE["indirect"])
             _LOCAL["retdem"] = dem

@@ -684,6 +684,21 @@ def translate(p, variant, out, functions=None, use_exempt=False, overlays=False,
     if vfloc_skip:                                        # functions kept off lever vfloc (one C name a line)
         vskip = [ln.split()[0] for ln in open(vfloc_skip, encoding="utf-8") if ln.strip() and not ln.startswith("#")]
         backend_c.VFLOC_SKIP = frozenset(vskip)
+    if variant in V5_STEPS and "vsh" in V5_STEPS[variant]:   # lever vsh / vshx (lane XV): code that is not this
+        names = set()                                           # translation's own (it may change c->vu0)
+        trap = set()
+        if p.get("build.trapset") and os.path.exists(p.path("build.trapset")):
+            trap = {int(m, 16) for m in re.findall(r"fn_([0-9a-f]{8})", open(p.path("build.trapset")).read())}
+        if p.get("build.textpatch") and os.path.exists(p.path("build.textpatch")):
+            for ln in open(p.path("build.textpatch"), encoding="utf-8"):
+                m = re.match(r"fn_([0-9a-f]{8})\t", ln)
+                if m:
+                    names.add(int(m.group(1), 16))
+        roots = set(hooked_addresses(p.path("build.hooks"))) | names | hle_named_addresses(p)
+        roots |= list_addresses(p, p.get("translate.rlive_lists") or ["lists/*.txt"])
+        backend_c.VSH_ROOTS, backend_c.VSH_TRAP = frozenset(roots), frozenset(trap)
+        print("  vsh: %d functions not this translation's (hooks, natives, textpatched, HLE-named), %d trap-set"
+              % (len(roots), len(trap)), flush=True)
     nkeep = sorted(list_addresses(p, p.get("translate.nocs_keep"))) if p.get("translate.nocs_keep") else []
     os.environ["PS2RC_NOCS_KEEP_ADDRS"] = ",".join("%x" % a for a in nkeep)   # off lever nocs (backend_c._nocs_on)
     rules = _PspRules(hooked_addresses(p.path("build.hooks"))) if psp_rules and variant != "v0" else None

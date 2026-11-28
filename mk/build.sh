@@ -87,6 +87,7 @@ HLE_BUILD=${HLE_BUILD:-21}
 HLE_DEFS="-DHLE_BUILD_NUM=$HLE_BUILD"
 [ -n "$Y_NATIVE" ] && HLE_DEFS="$HLE_DEFS -DHLE_YNATIVE"          # the pack's native fast paths are compiled in
 for d in $PACK_DEFINES; do HLE_DEFS="$HLE_DEFS -D$d"; done       # pack [build] defines
+for d in ${HLE_XDEFS:-}; do HLE_DEFS="$HLE_DEFS -D$d"; done      # (env, measurement builds) extra HLE defines, e.g. HLE_VITA_HEAP_MB=104
 # the credit splash before the boot (hle/psp/hle_splash.c, PSP only): SPLASH=1 compiles it in (-DHLE_SPLASH),
 #   SPLASH=0 = no splash code; default 1 for the default build dir, 0 for every BDIR build; SPLASH=test = the
 #   automatic-press check variant (emulator checks only, never a package)

@@ -429,7 +429,7 @@ def transfer(insn, st):
     return st
 
 
-def clean_states(img, start, addrs, jump_tables, func_starts):
+def clean_states(img, start, addrs, jump_tables, func_starts, safe=None):
     """{address: clean-lane state before the instruction} (None: unreachable) for one function, or None when the
     function has no VU0 instruction. Function entry and every call return start with nothing known."""
     import heapq
@@ -447,8 +447,8 @@ def clean_states(img, start, addrs, jump_tables, func_starts):
         a = heapq.heappop(work)
         pending.discard(a)
         out = transfer(f.insn[a], din[a])
-        for t, e in f.succ[a]:
-            v = 0 if e is not None else out
+        for t, e in f.succ[a]:                      # safe (lever vshx): the calls of vu0-safe callees keep the state
+            v = out if e is None or (safe and e[1] is not None and e[1] in safe) else 0
             cur = din[t]
             new = v if cur is None else cur & v
             if new != cur:
@@ -457,3 +457,140 @@ def clean_states(img, start, addrs, jump_tables, func_starts):
                     pending.add(t)
                     heapq.heappush(work, t)
     return din
+
+
+# ---------------------------------------------------------------- lever vsh (lane XV): clamped operand shadows
+# An FMAC operand lane that is not known clean is clamped (VU0_OPCL) at its use. With lever vsh the first such use in a
+# function stores the clamped lane in a C local vs<n>_<i> and later uses read the local, while no instruction of the
+# function has written that lane since (shadow_states: forward dataflow, intersection at joins; every call return and
+# the function entry start empty, VCALLMS empties it, any write of VF[n] drops its lanes). Exact: the local holds
+# VU0_OPCL of the very word every later use would clamp (the soundness class of clean_states: the context's VF
+# registers change only through this function's own instructions between calls). Emitted through the header macros
+# VSH_SRC / VSH_CL (runtime/r5900_rt.h): without XV_VSH the shadow holds the raw word and the use clamps it as before.
+def _sh_uses(insn, st, stx=None):
+    """bits (4*n+i) of the FMAC operand lanes the instruction reads unclamped-unknown (clean state st), else 0"""
+    m, o = insn.mnem, insn.ops
+    if not m.startswith("v"):
+        return 0
+    f = fmac(base_mnem(m))
+    if f is None:
+        return 0
+    fam, acc, kind = f
+    comps = o[0][1] if o[0][0] == "acc" else o[0][2]
+    d = ACC if o[0][0] == "acc" else o[0][1]
+    if d == 0:
+        return 0
+    bits = 0
+    s = o[1][1]
+    unk = (lambda n, i: not _clean(st, n, i) and not (stx is not None and _clean(stx, n, i)))
+    for i in _lanes(comps):
+        if s and unk(s, i):
+            bits |= 1 << (4 * s + i)
+    if kind not in ("q", "i"):
+        t = o[2][1]
+        if t:
+            for i in ([FIELDS.index(kind)] if kind else _lanes(comps)):
+                if unk(t, i):
+                    bits |= 1 << (4 * t + i)
+    return bits
+
+
+_SH_KILL = ("syscall", "break", "eret", "mfc0", "mtc0", "bc0f", "bc0t", "bc0fl", "bc0tl", "ei", "di", "cache")
+
+
+def _sh_transfer(insn, st, sh, stx=None):
+    if insn.mnem in _SH_KILL:                      # the HLE runs here (syscalls, DMA polls): it may touch c->vu0
+        return 0
+    w = vf_writes(insn) if handles(insn) else set()
+    if w == -1:
+        return 0
+    sh |= _sh_uses(insn, st, stx)
+    for n in w:
+        if n != ACC:
+            sh &= ~(0xF << 4 * n)
+    return sh
+
+
+def shadow_states(img, start, addrs, jump_tables, func_starts, cstates, safe=None, xstates=None):
+    """{address: shadow bits before the instruction} for one function (cstates: clean_states of it, not None)"""
+    import heapq
+
+    from ..backend_c import fn_cfg
+    f = fn_cfg(img, start, addrs, jump_tables, func_starts)
+    din = {a: None for a in f.addrs}
+    if start not in din:
+        return din
+    din[start] = 0
+    work, pending = [start], {start}
+    while work:
+        a = heapq.heappop(work)
+        pending.discard(a)
+        cs = cstates.get(a)
+        xs = xstates.get(a) if xstates else None
+        out = _sh_transfer(f.insn[a], cs if cs is not None else 0, din[a], xs)
+        for t, e in f.succ[a]:                      # lever vshx: a call of a vu0-safe callee keeps the shadows
+            v = out if e is None or (safe and e[1] is not None and e[1] in safe) else 0
+            cur = din[t]
+            new = v if cur is None else cur & v
+            if new != cur:
+                din[t] = new
+                if t not in pending:
+                    pending.add(t)
+                    heapq.heappush(work, t)
+    return din
+
+
+def stmt_sh(insn, st, sh, stx=None):
+    """FMAC with lever vsh (context form), or None for every other instruction (the caller uses stmt()). stx (lever
+    vshx): the clean state with the vu0-safe calls kept - a lane clean there but not in st reads the context word with
+    the clamp skipped only under XV_VSH (VSH_CL)"""
+    if st is None or sh is None:
+        return None
+    m, o = insn.mnem, insn.ops
+    f = fmac(base_mnem(m)) if m.startswith("v") else None
+    if f is None:
+        return None
+    fam, acc, kind = f
+    comps = o[0][1] if o[0][0] == "acc" else o[0][2]
+    d = ACC if o[0][0] == "acc" else o[0][1]
+    if d == 0:
+        return ";"
+    need = _sh_uses(insn, st, stx)
+    new = need & ~sh
+    pre = ["vs%d_%d = VSH_SRC(c->vu0.vf[%d].w[%d]);" % (b // 4, b % 4, b // 4, b % 4)
+           for b in range(128) if new >> b & 1]
+    have = sh | need
+
+    def opnd(n, i):                       # (C expression, clean without the shadow, shadowed)
+        if n == 0:
+            return ("0x3F800000u" if i == 3 else "0u"), True, False
+        if _clean(st, n, i):
+            return "c->vu0.vf[%d].w[%d]" % (n, i), True, False
+        if have >> (4 * n + i) & 1:
+            return "vs%d_%d" % (n, i), False, True
+        if stx is not None and _clean(stx, n, i):
+            return "c->vu0.vf[%d].w[%d]" % (n, i), False, True
+        return "c->vu0.vf[%d].w[%d]" % (n, i), False, False
+    calc, assign = [], []
+    s = o[1][1]
+    for i in _lanes(comps):
+        se, sc, ss = opnd(s, i)
+        if kind == "q":
+            te, tc, ts = "c->vu0.vi[22]", False, False
+        elif kind == "i":
+            te, tc, ts = "c->vu0.vi[21]", False, False
+        else:
+            te, tc, ts = opnd(o[2][1], FIELDS.index(kind) if kind else i)
+        base_cl = (1 if sc else 0) | (2 if tc else 0)
+        sh_cl = base_cl | (1 if ss else 0) | (2 if ts else 0)
+        if fam in ("vmadd", "vmsub"):
+            a = "c->vu0.acc.w[%d]" % i
+            if _clean(st, ACC, i):
+                base_cl |= 4
+                sh_cl |= 4
+        else:
+            a = "0u"
+        clx = ("%d" % base_cl) if sh_cl == base_cl else "VSH_CL(%d, %d)" % (sh_cl, base_cl)
+        calc.append("x%d_ = vu0_fmac1(%s, %s, %s, %s, %s, 1)" % (i, _OP[fam], a, se, te, clx))
+        assign.append(("c->vu0.acc.w[%d] = x%d_;" if d == ACC else "c->vu0.vf[%d].w[%%d] = x%%d_;" % d) % (i, i))
+    return "{ %s uint32_t %s; %s }" % (" ".join(pre), ", ".join(calc), " ".join(assign))

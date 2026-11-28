@@ -33,6 +33,8 @@
  *     kept in the register is never seen raw.
  */
 #define RT_FZ255 1
+#define XV_CL3 1                          /* (lane XV) the 3-instruction operand test too */
+#define XV_FTOI 1                         /* (lane XV) the VCVT form of vu0_ftoi is checked against ref_ftoi too */
 #pragma GCC optimize("signaling-nans")   /* as the RT_FZ255 build's Y_GEN_EE: no folding of x * 1.0f to x */
 #include <stdint.h>
 #include <string.h>

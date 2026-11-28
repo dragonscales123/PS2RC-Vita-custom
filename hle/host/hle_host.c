@@ -720,6 +720,12 @@ int main(int argc, char **argv)
         else if (hle_pack_host_arg && hle_pack_host_arg(argc, argv, &i)) ;   /* the game pack's options */
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
+#ifdef RT_Y_RAM_END                                  /* runtime-header lever "rend": constant end of RAM */
+    if (hle_ram_end != RT_Y_RAM_END) {
+        fprintf(stderr, "lever rend needs hle_ram_end 0x%08x, the run has 0x%08x\n", (unsigned)RT_Y_RAM_END, (unsigned)hle_ram_end);
+        return 2;
+    }
+#endif
     if (!hle_elf_path || !disc || !discmap) {
         fprintf(stderr, "usage: %s --elf " HLE_PACK_BOOT_ELF " --disc DIR --discmap FILE [--log FILE] [--max-seconds N] "
                 "[--max-frames N] [--verbose N] [--psp-layout] ...\n", argv[0]);

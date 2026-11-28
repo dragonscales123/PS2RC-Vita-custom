@@ -1109,6 +1109,12 @@ static int app_main(void)
     LOG("VITA: guest RAM %p + 2 x %u KB guard\n", ram, (unsigned)(RMB_GUARD >> 10));
     memset(hle_ram, 0, HLE_RAM_SIZE);
     if (psp_layout) { hle_ram_end = HLE_PACK_RAM_END_PSP; memset(hle_ram + HLE_CODE_LO, 0xA5, HLE_CODE_HI - HLE_CODE_LO); }
+#ifdef RT_Y_RAM_END                                          /* runtime-header lever "rend": constant end of RAM */
+    if (hle_ram_end != RT_Y_RAM_END) {
+        LOG("VITA: lever rend needs hle_ram_end 0x%08x, the run has 0x%08x\n", (unsigned)RT_Y_RAM_END, (unsigned)hle_ram_end);
+        hle_plat_exit(4);
+    }
+#endif
     hle_elf_path = VITA_DATA_DIR "/disc/" HLE_PACK_BOOT_ELF;
     uint32_t entry = 0;
     if (!load_elf(hle_elf_path, &entry)) {

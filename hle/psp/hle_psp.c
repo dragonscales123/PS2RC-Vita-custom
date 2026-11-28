@@ -1473,6 +1473,10 @@ static int game_main(SceSize args, void *argp)
     if ((uintptr_t)base & 63) fail("guest window not 64-byte aligned");
     hle_ram = base;
     hle_ram_end = window_size;                     /* above the pack's RAM end with heap_extra_kb (the game's heap end) */
+#ifdef RT_Y_RAM_END                               /* runtime-header lever "rend": constant end of RAM */
+    if (hle_ram_end != RT_Y_RAM_END) { say("lever rend needs hle_ram_end 0x%08x, the window ends at 0x%08x\n",
+                                           (unsigned)RT_Y_RAM_END, (unsigned)hle_ram_end); fail("lever rend: hle_ram_end differs"); }
+#endif
 
     /* 2. the game's data (the code region stays host memory: the hole) */
     say("step 2: load the game's data from " HLE_PACK_BOOT_ELF "\n");
