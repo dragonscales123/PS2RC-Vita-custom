@@ -675,7 +675,7 @@ int hle_plat_write_file(const char *name, const void *data, size_t n)
 /* The kernel kills a thread whose sp is outside its own stack when it makes a system call (sceIoWrite from a
    heap-allocated coroutine stack crashed in the svc), so every coroutine stack is carved from the bottom of one
    big thread stack: the emulator runs in that thread (main) and keeps its own frames at the top. */
-#define APP_STACK_BYTES   (24u << 20)
+#define APP_STACK_BYTES   (8u << 20)    /* (lane MEM 2026-11-28: was 24; 45-52 KB of the app stack is ever touched, coroutine stacks carve ~7.9 MB) */
 #define APP_STACK_RESERVE (2u << 20)                          /* the app thread's own frames, at the top */
 /* --appstack MB (lane MEM, default 24): the app thread's stack, read from args.txt before the thread is made. The
    kernel takes the whole stack from main memory at once: the carve region beyond what the coroutine stacks use
