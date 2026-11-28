@@ -581,6 +581,7 @@ void __assert_func(const char *file, int line, const char *func, const char *exp
     for (;;) sceKernelDelayThread(1000000);
 }
 
+static void stacks_log(const char *why);                     /* (the coroutine stacks: below) */
 /* ------------------------------------------------------------------ system memory (outside the newlib heap) */
 static volatile unsigned min_main_kb = ~0u;
 static void free_kb(unsigned *main_kb, unsigned *cdram_kb, unsigned *phy_kb)
@@ -609,6 +610,8 @@ void hle_vita_mem_log(const char *why)
         (unsigned)(mi.fordblks >> 10), (unsigned)(_newlib_heap_size_user >> 10),
         (unsigned)(((size_t)_newlib_heap_size_user > mi.arena ? (size_t)_newlib_heap_size_user - mi.arena : 0) >> 10));
     hle_heap_acct_report(why);                                /* --heapacct: the callers holding it */
+    stacks_log(why);
+    hle_vita_memmap(why);                                     /* --memmap: the whole block map */
 }
 void hle_vita_mem_fatal(const char *what, size_t bytes, int err)
 {
@@ -674,16 +677,43 @@ int hle_plat_write_file(const char *name, const void *data, size_t n)
    big thread stack: the emulator runs in that thread (main) and keeps its own frames at the top. */
 #define APP_STACK_BYTES   (24u << 20)
 #define APP_STACK_RESERVE (2u << 20)                          /* the app thread's own frames, at the top */
-static uint8_t *carve_lo, *carve_hi;
+/* --appstack MB (lane MEM, default 24): the app thread's stack, read from args.txt before the thread is made. The
+   kernel takes the whole stack from main memory at once: the carve region beyond what the coroutine stacks use
+   (EE 1 MB + 256 KB a thread, IOP 256 KB a thread: ~7 MB in FF12) is main memory nobody uses */
+static unsigned app_stack_mb = APP_STACK_BYTES >> 20;
+static uint8_t *carve_lo, *carve_hi, *carve_base;
+#define STK_N 128
+static struct { uint8_t *p; uint32_t n; } stk[STK_N];        /* (the carved stacks: --memmap's high-water marks) */
+static unsigned nstk, stk_out;                                /* (stk_out: stacks outside the carve region) */
+static void stacks_log(const char *why)
+{
+    unsigned used = 0, worst = 0, worst_n = 0;
+    if (hle_vita_memmap_on)                                   /* (a scan of every painted stack: ~10 ms a MB) */
+        for (unsigned i = 0; i < nstk && i < STK_N; i++) {
+            size_t u = hle_plat_stack_used(stk[i].p, stk[i].n);
+            used += (unsigned)u;
+            if (u * 100 / stk[i].n > worst) worst = (unsigned)(u * 100 / stk[i].n), worst_n = stk[i].n;
+        }
+    LOG("VITA stacks: %s: app thread %u KB (--appstack %u), coroutine stacks %u (%u outside), carved %u KB of %u KB%s",
+        why, app_stack_mb << 10, app_stack_mb, nstk, stk_out,
+        carve_base ? (unsigned)((carve_lo - carve_base) >> 10) : 0u,
+        carve_base ? (unsigned)((carve_hi - carve_base) >> 10) : 0u, hle_vita_memmap_on ? "" : "\n");
+    if (hle_vita_memmap_on) LOG("; touched %u KB in all, the fullest %u %% of its %u KB\n", used >> 10, worst, worst_n >> 10);
+}
 void *hle_plat_stack_alloc(size_t size)
 {
     size = (size + 15) & ~(size_t)15;
     void *p;
-    if (carve_lo && carve_lo + size <= carve_hi) { p = carve_lo; carve_lo += size; }
+    if (carve_lo && carve_lo + size <= carve_hi) {
+        p = carve_lo; carve_lo += size;
+        if (nstk < STK_N) stk[nstk].p = p, stk[nstk].n = (uint32_t)size;
+        nstk++;
+    }
     else {
         LOG("VITA: coroutine stack of %u bytes outside the thread stack (carve region full); system calls from it "
             "will crash\n", (unsigned)size);
         p = memalign(16, size);
+        stk_out++;
     }
     if (p) memset(p, 0x5A, size);                             /* painted: hle_plat_stack_used */
     return p;
@@ -945,6 +975,13 @@ static void read_args(void)
         else if (!strcmp(a, "--gpuclock") && v) gpu_mhz = atoi(argv[++i]);    /* 0: leave the GPU clocks as they are */
         else if (!strcmp(a, "--xbarclock") && v) xbar_mhz = atoi(argv[++i]);
         else if (!strcmp(a, "--prof")) hle_pz_opt_on = 1;
+        else if (!strcmp(a, "--memmap") && v) hle_vita_memmap_on = atoi(argv[++i]);
+        else if (!strcmp(a, "--appstack") && v) ++i;           /* (read in main, before the app thread) */
+        else if (!strcmp(a, "--iopstack") && v) {              /* KB per IOP thread's host stack (16-256; default 256) */
+            extern unsigned hle_iop_stack_kb __attribute__((weak));   /* (builds without the IOP runtime: none) */
+            int k = atoi(argv[++i]);
+            if (&hle_iop_stack_kb && k >= 16 && k <= 256) hle_iop_stack_kb = (unsigned)k;
+        }
         else if (!strcmp(a, "--heapacct")) { extern void hle_heap_acct_begin(void); hle_heap_acct_begin(); }
         else if (!strcmp(a, "--heaplow") && v) hle_heap_low_kb = (unsigned)atoi(argv[++i]);
         else if (!strcmp(a, "--heaphigh") && v) hle_heap_high_kb = (unsigned)atoi(argv[++i]);
@@ -969,7 +1006,7 @@ static int app_thread(SceSize args, void *argp)
     memset(&ti, 0, sizeof ti);
     ti.size = sizeof ti;
     if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &ti) >= 0 && ti.stackSize > (int)APP_STACK_RESERVE) {
-        carve_lo = (uint8_t *)ti.stack;
+        carve_lo = carve_base = (uint8_t *)ti.stack;
         carve_hi = carve_lo + ti.stackSize - APP_STACK_RESERVE;
     }
     sceKernelExitThread(app_main());
@@ -980,8 +1017,21 @@ int main(void)
 {
     /* the emulator runs in its own thread, with the coroutine stacks inside that thread's stack (see above) */
     SceUID th = -1;
-    for (unsigned mb = APP_STACK_BYTES >> 20; th < 0 && mb >= 8; mb -= 4)
+    {   /* --appstack MB: args.txt before the thread exists (read_args comes later, inside it) */
+        static char ab[16384];
+        SceUID fd = sceIoOpen(VITA_DATA_DIR "/args.txt", SCE_O_RDONLY, 0);
+        if (fd >= 0) {
+            int n = sceIoRead(fd, ab, sizeof ab - 1);
+            sceIoClose(fd);
+            ab[n > 0 ? n : 0] = 0;
+            const char *q = strstr(ab, "--appstack ");
+            if (q) { int v = atoi(q + 11); if (v >= 8 && v <= 64) app_stack_mb = (unsigned)v; }
+        }
+    }
+    for (unsigned mb = app_stack_mb; th < 0 && mb >= 8; mb -= 4) {
         th = sceKernelCreateThread("ps2rc", app_thread, 0x10000100, mb << 20, 0, SCE_KERNEL_CPU_MASK_USER_0, NULL);
+        if (th >= 0) app_stack_mb = mb;
+    }
         { void hle_vita_thr_note(const char *, SceUID); hle_vita_thr_note("emu", th); }
     if (th < 0) return app_main();                            /* no big stack: the old way (crashes on syscalls) */
     sceKernelStartThread(th, 0, NULL);

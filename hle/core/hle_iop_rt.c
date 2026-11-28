@@ -48,7 +48,9 @@
 #ifdef HLE_PSP
 #define IOP_THREAD_STACK (32u * 1024u)
 #else
-#define IOP_THREAD_STACK (256u * 1024u)
+/* (Vita: --iopstack KB, lane MEM 2026-11-27; FF12's 21 IOP threads touch under 8 KB each - painted stacks, device g5) */
+unsigned hle_iop_stack_kb = 256;
+#define IOP_THREAD_STACK ((size_t)hle_iop_stack_kb * 1024u)
 #endif
 #define IOP_START_PRIO 8                          /* priority of the loader thread that runs a module's start */
 #define IOP_MAX_TIMERS 16

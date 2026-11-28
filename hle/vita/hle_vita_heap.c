@@ -7,6 +7,7 @@
 #include <malloc.h>
 #include <reent.h>
 #include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/processmgr.h>
 #include "hle.h"
 #include "hle_vita_heap.h"
 #include "hle_fast.h"
@@ -296,4 +297,111 @@ void hle_heap_check(void)
         LOG("VITA heap: low-heap guard: %u KB free before, %u KB after (%u KB dropped); largest free block %u KB\n",
             (unsigned)(fr >> 10), (unsigned)(hle_heap_free_bytes() >> 10), (unsigned)(got >> 10), (unsigned)(big >> 10));
     }
+}
+
+/* ------------------------------------------------------------------ memory blocks: names (always) and --memmap */
+/* Every sceKernelAllocMemBlock / sceKernelFreeMemBlock of the program goes through these wrappers (Makefile.vita:
+   -Wl,--wrap): the live blocks' names, sizes and types are kept in a small table (a few hundred blocks; a spin lock,
+   blocks are rare). --memmap 1: every "VITA mem" line is followed by the process's whole block map - a walk of the user
+   address space with sceKernelGetMemBlockInfoByAddr, which also finds the blocks of the system's libraries (the GPU
+   driver's, sceAvPlayer's, thread stacks, the ELF's segments) - each block of 64 KB or more named from the table where
+   it is ours, the rest summed per type, and the totals per type. Diagnostic: the walk takes tens of ms. */
+SceUID __real_sceKernelAllocMemBlock(const char *name, SceKernelMemBlockType type, SceSize size,
+                                     SceKernelAllocMemBlockOpt *opt);
+int __real_sceKernelFreeMemBlock(SceUID uid);
+#define MB_N 512
+typedef struct { SceUID uid; uint32_t base, size, type; char name[24]; } MbRec;
+static MbRec mb_tab[MB_N];
+static unsigned mb_lost;                           /* (table full: not named) */
+static volatile int mb_spin;
+int hle_vita_memmap_on;                            /* --memmap */
+static void mb_lock(void) { while (__atomic_test_and_set(&mb_spin, __ATOMIC_ACQUIRE)) ; }
+static void mb_unlock(void) { __atomic_clear(&mb_spin, __ATOMIC_RELEASE); }
+SceUID __wrap_sceKernelAllocMemBlock(const char *name, SceKernelMemBlockType type, SceSize size,
+                                     SceKernelAllocMemBlockOpt *opt)
+{
+    SceUID u = __real_sceKernelAllocMemBlock(name, type, size, opt);
+    if (u < 0) return u;
+    void *base = NULL;
+    sceKernelGetMemBlockBase(u, &base);
+    mb_lock();
+    int k = -1;
+    for (int i = 0; i < MB_N && k < 0; i++) if (!mb_tab[i].uid) k = i;
+    if (k >= 0) {
+        mb_tab[k].uid = u, mb_tab[k].base = (uint32_t)(uintptr_t)base, mb_tab[k].size = size, mb_tab[k].type = type;
+        unsigned j = 0;                            /* (no stdio: newlib's heap block comes through here before main) */
+        for (const char *q = name ? name : "?"; *q && j < sizeof mb_tab[k].name - 1; q++) mb_tab[k].name[j++] = *q;
+        mb_tab[k].name[j] = 0;
+    } else mb_lost++;
+    mb_unlock();
+    return u;
+}
+int __wrap_sceKernelFreeMemBlock(SceUID uid)
+{
+    mb_lock();
+    for (int i = 0; i < MB_N; i++) if (mb_tab[i].uid == uid) { mb_tab[i].uid = 0; break; }
+    mb_unlock();
+    return __real_sceKernelFreeMemBlock(uid);
+}
+static const char *mb_name(uint32_t base, uint32_t size)
+{
+    for (int i = 0; i < MB_N; i++)
+        if (mb_tab[i].uid && mb_tab[i].base < base + size && base < mb_tab[i].base + mb_tab[i].size) return mb_tab[i].name;
+    return NULL;
+}
+static const char *mb_type(uint32_t t)
+{
+    switch (t) {
+    case SCE_KERNEL_MEMBLOCK_TYPE_USER_RW: return "main";
+    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW: return "main-nc";
+    case SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW: return "cdram";
+    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW: return "phycont";
+    case SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW: return "phycont-nc";
+    default: return "other";
+    }
+}
+void hle_vita_memmap(const char *why)
+{
+    if (!hle_vita_memmap_on) return;
+    static uint32_t sum_t[8], sum_n[8], small_sz[8], small_n[8], tcode[8];
+    int nt = 0;
+    memset(sum_t, 0, sizeof sum_t); memset(sum_n, 0, sizeof sum_n);
+    memset(small_sz, 0, sizeof small_sz); memset(small_n, 0, sizeof small_n);
+    uint64_t t0 = sceKernelGetProcessTimeWide();
+    unsigned probes = 0, shown = 0;
+    LOG("MEMMAP %s: blocks of 64 KB and more (base, KB, type, name; ? = not ours):\n", why);
+    mb_lock();
+    for (uint64_t a = 0x40000000u; a < 0xE0000000u; ) {
+        SceKernelMemBlockInfo bi;
+        memset(&bi, 0, sizeof bi);
+        bi.size = sizeof bi;
+        probes++;
+        if (sceKernelGetMemBlockInfoByAddr((void *)(uintptr_t)a, &bi) < 0 || !bi.mappedSize) {
+            a = (a + 0x10000u) & ~(uint64_t)0xFFFFu;
+            continue;
+        }
+        uint32_t b = (uint32_t)(uintptr_t)bi.mappedBase, s = (uint32_t)bi.mappedSize, ty = (uint32_t)bi.type;
+        int k;
+        for (k = 0; k < nt && tcode[k] != ty; k++) ;
+        if (k == nt && nt < 8) tcode[nt++] = ty;
+        if (k < 8) {
+            sum_t[k] += s, sum_n[k]++;
+            if (s < 0x10000u) small_sz[k] += s, small_n[k]++;
+        }
+        if (s >= 0x10000u) {
+            const char *nm = mb_name(b, s);
+            LOG("MEMMAP  %08x %7u KB %-10s %08x %s\n", (unsigned)b, (unsigned)(s >> 10), mb_type(ty), (unsigned)ty,
+                nm ? nm : "?");
+            shown++;
+        }
+        uint64_t nx = (uint64_t)b + s;
+        a = nx > a ? (nx + 0xFFFu) & ~(uint64_t)0xFFFu : a + 0x1000u;
+    }
+    mb_unlock();
+    for (int k = 0; k < nt; k++)
+        LOG("MEMMAP %s: type %-10s %08x: %u blocks, %u KB (under 64 KB: %u blocks, %u KB)\n", why, mb_type(tcode[k]),
+            (unsigned)tcode[k], (unsigned)sum_n[k], (unsigned)(sum_t[k] >> 10), (unsigned)small_n[k],
+            (unsigned)(small_sz[k] >> 10));
+    LOG("MEMMAP %s: %u blocks shown, %u probes, %llu ms; unnamed (table full) %u\n", why, shown, probes,
+        (unsigned long long)((sceKernelGetProcessTimeWide() - t0) / 1000), mb_lost);
 }

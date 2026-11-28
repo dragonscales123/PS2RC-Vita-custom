@@ -60,8 +60,10 @@ obj/hle/%.o: hle/%.S
 	@mkdir -p obj/hle
 	$(CC) $(ARCH) -c $< -o $@
 
-# hle_vita_heap.c: every allocation of the program through the wrappers (failures named, --heapacct)
-HEAP_WRAP = -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=memalign,--wrap=free,--wrap=abort
+# hle_vita_heap.c: every allocation of the program through the wrappers (failures named, --heapacct); memory blocks
+# too (names kept for --memmap)
+HEAP_WRAP = -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=memalign,--wrap=free,--wrap=abort \
+            -Wl,--wrap=sceKernelAllocMemBlock,--wrap=sceKernelFreeMemBlock
 
 # vita-elf-create appends its SCE data to the text segment, and the linker script starts the data segment at the next
 # 64 KB boundary: when the text ends less than 8 KB before it, the link is redone with an 8 KB pad at the end of the

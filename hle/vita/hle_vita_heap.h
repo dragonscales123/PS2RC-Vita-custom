@@ -35,4 +35,9 @@ extern volatile int hle_heap_low;
 extern volatile uint32_t hle_heap_low_events;      /* checks that found the heap low (a pack's --loudfb shows them) */
 extern volatile uint32_t hle_heap_fail_count;      /* allocations that failed (malloc / calloc / memalign / realloc) */
 extern unsigned hle_heap_low_kb, hle_heap_high_kb; /* --heaplow KB / --heaphigh KB (defaults 6144 / 12288) */
+
+/* memory blocks (hle_vita_heap.c): the program's sceKernelAllocMemBlock / FreeMemBlock wrapped (names kept);
+   --memmap 1: hle_vita_memmap logs the process's whole block map ("MEMMAP" lines; every "VITA mem" line calls it) */
+extern int hle_vita_memmap_on;
+void hle_vita_memmap(const char *why);
 #endif
