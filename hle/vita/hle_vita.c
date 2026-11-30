@@ -609,9 +609,6 @@ void hle_vita_mem_log(const char *why)
         "inside, of %u KB (%u KB never used)\n", why, m, c, p, min_main_kb, (unsigned)(mi.uordblks >> 10),
         (unsigned)(mi.fordblks >> 10), (unsigned)(_newlib_heap_size_user >> 10),
         (unsigned)(((size_t)_newlib_heap_size_user > mi.arena ? (size_t)_newlib_heap_size_user - mi.arena : 0) >> 10));
-    LOG("VITA power: %s: battery %d %%, %s, charging %d, %d mV, battery temp %d (0.01 C), ARM %d MHz, GPU %d MHz\n", why,
-        scePowerGetBatteryLifePercent(), scePowerIsPowerOnline() ? "on AC" : "on battery", scePowerIsBatteryCharging(),
-        scePowerGetBatteryVolt(), scePowerGetBatteryTemp(), scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency());
     hle_heap_acct_report(why);                                /* --heapacct: the callers holding it */
     stacks_log(why);
     hle_vita_memmap(why);                                     /* --memmap: the whole block map */
