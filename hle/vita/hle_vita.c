@@ -78,12 +78,20 @@ void hle_plat_pace_adjust(int64_t us) { pace_shift_us += us; }
    a stretch that runs faster than real time after a slow one is held to 100 % instead of catching up; 0 = the old
    behaviour (the whole run's lag kept, no cap until virtual time catches up with the real clock) */
 static int pace_lag_ms = 50, pacelag_set;
+/* --pacelead MS (default 33 with --rtclock 1, else 0 = as before): an idle point waits only while virtual time is more
+   than MS ahead of the pacing clock. Under --rtclock virtual time sits on the real clock, so every guest wait for a scheduled
+   event (a VBlank edge, an alarm) became a real sleep of up to a VBlank at the idle points (device, CATCHUP2: the game
+   thread asleep 10-14 % of a slow scene); with a lead the wait is borrowed and paid back while the frames run longer than
+   their virtual cost (the catch-up stops while virtual time is ahead); a fast stretch is still held at the clock + MS */
+static int pace_lead_ms = -1;                                 /* -1: 33 with --rtclock 1 (device A/B, CATCHUP2), else 0 */
 static uint64_t pace_forgiven_us;
 void hle_plat_pace(uint64_t vtime)
 {
     if (!paced) return;
     uint64_t due = vtime * 1000000ull / EE_HZ, now = hle_plat_pace_now_us();
-    if (due > now) sceKernelDelayThread((SceUInt)(due - now));
+    const uint64_t lead = pace_lead_ms > 0 ? (uint64_t)pace_lead_ms * 1000u : 0;
+    if (due > now + lead) sceKernelDelayThread((SceUInt)(due - now - lead));
+    else if (due > now) ;                                     /* (inside the lead: borrowed) */
     else if (pace_lag_ms > 0 && now - due > (uint64_t)pace_lag_ms * 1000u) {
         uint64_t f = now - due - (uint64_t)pace_lag_ms * 1000u;
         pace_shift_us += (int64_t)f;
@@ -957,6 +965,7 @@ static void read_args(void)
         else if (!strcmp(a, "--paced"))                   /* --paced, --paced 1: on; --paced 0: off */
             paced = v && (!strcmp(v, "0") || !strcmp(v, "1")) ? atoi(argv[++i]) : 1;
         else if (!strcmp(a, "--pacelag") && v) pace_lag_ms = atoi(argv[++i]), pacelag_set = 1;
+        else if (!strcmp(a, "--pacelead") && v) pace_lead_ms = atoi(argv[++i]);
         else if (!strcmp(a, "--rtclock") && v) hle_rtclock_on = atoi(argv[++i]);          /* hle_bootpace.h */
         else if (!strcmp(a, "--discslim") && v) hle_x_set("discslim", atoi(argv[++i]));   /* hle_disc.c: disc/DISC.SLIM */
         else if (!strcmp(a, "--fz255test") && v) hle_x_set("fz255test", atoi(argv[++i]));   /* hle_fz255.c self-test */
@@ -996,8 +1005,9 @@ static void read_args(void)
     memset(fbl_ok, 0, sizeof fbl_ok);                         /* (x_statlite: every line drawn again once) */
     /* --rtclock: the idle points forgive no lag the catch-up still takes (--pacelag at least --rtclockmax) */
     if (hle_rtclock_on && !pacelag_set && pace_lag_ms < hle_rtclock_max_ms) pace_lag_ms = hle_rtclock_max_ms;
-    LOG("CONFIG core: verbose=%d paced=%d aspect=%s rtclock=%d rtclockmax=%d pacelag=%d\n", hle_verbose, paced,
-        aspect_wide ? "16:9" : "4:3", hle_rtclock_on, hle_rtclock_max_ms, pace_lag_ms);
+    if (pace_lead_ms < 0) pace_lead_ms = hle_rtclock_on ? 33 : 0;
+    LOG("CONFIG core: verbose=%d paced=%d aspect=%s rtclock=%d rtclockmax=%d pacelag=%d pacelead=%d\n", hle_verbose, paced,
+        aspect_wide ? "16:9" : "4:3", hle_rtclock_on, hle_rtclock_max_ms, pace_lag_ms, pace_lead_ms);
     hle_rtclock_start();
 }
 

@@ -707,15 +707,19 @@ static int sp_check = -1;
 int hle_safe_points_quiet(uint64_t cost, uint32_t n)
 {
     return next_due && hle_vtime + cost * n < next_due && !hle_bootpace_on &&
-           (hle_rtpace_mode != 2 || hle_rtpace_ctr + n < hle_rtpace_per) && !(interrupts_allowed() && pending_work()) &&
-           hle_check_limits_quiet(n);
+           (hle_rtpace_mode != 2 || hle_rtpace_ctr + n < hle_rtpace_per || hle_rtclock_on) &&
+           !(interrupts_allowed() && pending_work()) && hle_check_limits_quiet(n);
 }
 void hle_safe_points(R5900Ctx *c, uint64_t cost, uint32_t n)
 {
     if (!n) return;
     const uint64_t span = cost * n;
+    /* --rtclock: a span may cross the real-time sync's period (the run follows the real clock - not deterministic
+       anyway): it goes at once and the sync runs after it, at one safe point of its own (CATCHUP2: with the term the
+       spans of 64+ points went one by one, 10x the one-by-one spans on the device) */
     int fast = next_due && hle_vtime + span < next_due && !hle_bootpace_on &&
-               (hle_rtpace_mode != 2 || hle_rtpace_ctr + n < hle_rtpace_per) && !(interrupts_allowed() && pending_work());
+               (hle_rtpace_mode != 2 || hle_rtpace_ctr + n < hle_rtpace_per || hle_rtclock_on) &&
+               !(interrupts_allowed() && pending_work());
 #ifndef HLE_PSP
     if (sp_check < 0) { const char *e = getenv("HLE_SAFEPTS_CHECK"); sp_check = e && *e == '1'; }
     if (fast && sp_check) {                         /* (check: the same span one by one, the prediction compared) */
@@ -736,6 +740,10 @@ void hle_safe_points(R5900Ctx *c, uint64_t cost, uint32_t n)
         hle_vtime += span;
         if (hle_rtpace_mode == 2) hle_rtpace_ctr += n;
         hle_stat_sp_batched++; hle_stat_sp_batched_n += n;
+        if (hle_rtpace_mode == 2 && hle_rtpace_ctr >= hle_rtpace_per) {   /* (--rtclock: the sync it crossed, now) */
+            hle_rtpace_ctr = hle_rtpace_per - 1;
+            hle_safe_point(c, 0);
+        }
         return;
     }
     hle_stat_sp_single++;
