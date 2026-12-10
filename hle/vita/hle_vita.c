@@ -290,6 +290,7 @@ static void gpu_init(void)
     if (tried) return;
     tried = 1;
     if (!hle_gxm_init()) { direct_screen(); return; }
+    if (hle_x_opt("gpuprobe", 0) & 1) { hle_gxm_probe("boot"); hle_gxm_probe_done(); }   /* (lane GPUMODE) */
     SceUID uid;
     for (int k = 0; k < 2; k++)
         text_mem[k] = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, FB_W * FB_H * 4, &uid);
@@ -861,6 +862,7 @@ void hle_plat_exit(int code)
     hle_heap_acct_final();                                    /* --heapacct: every caller's high-water mark */
     hole_check();
     guard_check("exit");
+    if (hle_x_opt("gpuprobe", 0) & 2) { hle_gxm_probe("exit"); hle_gxm_probe_done(); }   /* (lane GPUMODE) */
     { extern int hle_vita_pgo_dump(void); hle_vita_pgo_dump(); }   /* a PGO training build: its counts (pgo.bin) */
     LOG("VITA: exit code %d after %.1f s\n", code, hle_host_seconds());
     hle_plat_log_flush();
@@ -971,6 +973,7 @@ static void read_args(void)
         else if (!strcmp(a, "--fz255test") && v) hle_x_set("fz255test", atoi(argv[++i]));   /* hle_fz255.c self-test */
         else if (!strcmp(a, "--rtclockmax") && v) hle_rtclock_max_ms = atoi(argv[++i]);
         else if (hle_ffwd_arg(argc, argv, &i)) ;                   /* --ffwd N, --ffwd-at (hle_bootpace.h) */
+        else if (!strcmp(a, "--gpuprobe") && v) hle_x_set("gpuprobe", atoi(argv[++i]));   /* hle_vita_gxm.c: GPUPROBE lines */
         else if (!strcmp(a, "--presentstate") && v) hle_x_set("presentstate", atoi(argv[++i]));   /* x_presentstate: hle_vita_gxm.c */
         else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */
         else if (!strcmp(a, "--osdshift") && v) osd_shift = atoi(argv[++i]);              /* OLED: text moved, dimmed */

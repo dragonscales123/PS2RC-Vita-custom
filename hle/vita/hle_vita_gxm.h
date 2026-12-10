@@ -58,4 +58,9 @@ void hle_gxm_finish(void);
 void hle_gxm_present(const SceGxmTexture *game, float x0, float y0, float x1, float y1, const float uv[4],
                      const SceGxmTexture *overlay);
 
+/* --gpuprobe N (lane GPUMODE, diagnostics): synthetic GPU / CPU memory timings in one "GPUPROBE <why>" log line
+   (bit 0: at boot, bit 1: at the exit). hle_gxm_probe_done frees the probe's buffers */
+void hle_gxm_probe(const char *why);
+void hle_gxm_probe_done(void);
+
 #endif

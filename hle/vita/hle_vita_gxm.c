@@ -503,3 +503,160 @@ void hle_gxm_present(const SceGxmTexture *game, float x0, float y0, float x1, fl
     disp_front = disp_back;
     disp_back = (disp_back + 1) % DISP_N;
 }
+
+/* ------------------------------------------------------------------ GPU mode probe (--gpuprobe N, diagnostics)
+   Lane GPUMODE (2026-12-10): the Vita runs some app launches in a "slow GPU mode" (the same GPU work ~27 % slower,
+   alternating per launch). This probe times small synthetic GPU and CPU workloads right after the GPU is up, each
+   with its buffers in main uncached, phycont uncached and CDRAM memory, so one log line per launch says which mode the
+   launch is in and which memory / unit is slow:
+     fillS   16 full-screen blended layers, 8 x 8 texture (fragment rate + tile stores, no texture traffic)
+     fillT*  16 full-screen blended layers sampling a 1024 x 512 RGBA8 texture ~1:1 (texture fetch from that memory)
+     vtx*    one draw of 20 000 tiny triangles, vertices + indices in that memory (vertex fetch + tiling)
+     scn     20 scenes of one tiny draw each (per-scene cost)
+     cpyW*   CPU memcpy of 1 MB (cached source) into that memory; rd* CPU read of 1 MB of it
+   Each test: median of 5 rounds (us; GPU times are sceGxmFinish deltas from an idle GPU). */
+static int probe_ready;
+static SceUID probe_uid[3][2];
+static void *probe_tex_mem[3], *probe_vtx_mem[3];
+static SceGxmTexture probe_tex[3];
+static const char *probe_mem_name[3] = {"M", "P", "C"};   /* main NC, phycont NC, CDRAM */
+static const unsigned probe_mem_type[3] = {SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW,
+                                           SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW};
+#define PROBE_TEX 1024
+#define PROBE_TEXH 512
+#define PROBE_TRIS 20000
+#define PROBE_VTX_BYTES (1u << 20)                   /* 60 000 QuadV (960 000 B) + 2 B indices from 960 000: 1 MB + */
+#define PROBE_VTX_ALLOC (2u << 20)
+static int probe_alloc(void)
+{
+    for (int m = 0; m < 3; m++) {
+        probe_tex_mem[m] = hle_gxm_mem_alloc_named(probe_mem_type[m], PROBE_TEX * PROBE_TEXH * 4, &probe_uid[m][0], "ps2rc_probe_tex");
+        probe_vtx_mem[m] = hle_gxm_mem_alloc_named(probe_mem_type[m], PROBE_VTX_ALLOC, &probe_uid[m][1], "ps2rc_probe_vtx");
+        if (!probe_tex_mem[m] || !probe_vtx_mem[m]) return 0;
+        uint32_t *t = probe_tex_mem[m];
+        for (unsigned i = 0; i < PROBE_TEX * PROBE_TEXH; i++) t[i] = 0x80000000u | (i * 2654435761u >> 8);
+        sceGxmTextureInitLinear(&probe_tex[m], t, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, PROBE_TEX, PROBE_TEXH, 0);
+        QuadV *v = probe_vtx_mem[m];
+        for (int i = 0; i < PROBE_TRIS; i++) {
+            float x = (float)((i * 37) % 940) + 4, y = (float)((i * 53) % 530) + 4;
+            v[3 * i + 0] = (QuadV){x, y, 0, 0};
+            v[3 * i + 1] = (QuadV){x + 3, y, 0.01f, 0};
+            v[3 * i + 2] = (QuadV){x, y + 3, 0, 0.01f};
+        }
+        uint16_t *ix = (uint16_t *)((uint8_t *)probe_vtx_mem[m] + 960000);
+        for (int i = 0; i < 3 * PROBE_TRIS; i++) ix[i] = (uint16_t)i;
+    }
+    return 1;
+}
+static void probe_free(void)
+{
+    for (int m = 0; m < 3; m++) for (int k = 0; k < 2; k++) if (probe_uid[m][k] > 0) hle_gxm_mem_free(probe_uid[m][k]), probe_uid[m][k] = -1;
+    probe_ready = 0;
+}
+static void probe_state(void)
+{
+    sceGxmSetDefaultRegionClipAndViewport(hle_gxm_ctx, DISP_W, DISP_H);
+    sceGxmSetViewport(hle_gxm_ctx, DISP_W / 2.0f, DISP_W / 2.0f, DISP_H / 2.0f, DISP_H / 2.0f, 0.5f, 0.5f);
+    sceGxmSetCullMode(hle_gxm_ctx, SCE_GXM_CULL_NONE);
+    sceGxmSetFrontDepthFunc(hle_gxm_ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(hle_gxm_ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    sceGxmSetTwoSidedEnable(hle_gxm_ctx, SCE_GXM_TWO_SIDED_DISABLED);
+    sceGxmSetFrontStencilFunc(hle_gxm_ctx, SCE_GXM_STENCIL_FUNC_ALWAYS, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
+                              SCE_GXM_STENCIL_OP_KEEP, 0xFF, 0xFF);
+    sceGxmSetVertexProgram(hle_gxm_ctx, blit_vp);
+}
+static void probe_draw(const SceGxmTexture *t, const SceGxmFragmentProgram *fp, const void *vtx, const uint16_t *ix, unsigned n,
+                       SceGxmPrimitiveType prim)
+{
+    sceGxmSetFragmentProgram(hle_gxm_ctx, fp);
+    void *ub;
+    sceGxmReserveVertexDefaultUniformBuffer(hle_gxm_ctx, &ub);
+    float scr[2] = {2.0f / DISP_W, 2.0f / DISP_H};
+    sceGxmSetUniformDataF(ub, blit_u_scr, 0, 2, scr);
+    sceGxmSetFragmentTexture(hle_gxm_ctx, sceGxmProgramParameterGetResourceIndex(blit_u_tex), t);
+    sceGxmSetVertexStream(hle_gxm_ctx, 0, vtx);
+    sceGxmDraw(hle_gxm_ctx, prim, SCE_GXM_INDEX_FORMAT_U16, ix, n);
+}
+/* one GPU test, us from an idle GPU to idle again. kind: 0 fillS, 1 fillT (mem m), 2 vtx (mem m), 3 scenes */
+static unsigned probe_gpu(int kind, int m)
+{
+    static QuadV *lay;                              /* 16 layer quads (main NC, the screen's quad memory is too small) */
+    static SceUID lay_uid = -1;
+    if (!lay) {
+        lay = hle_gxm_mem_alloc_named(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, 4096, &lay_uid, "ps2rc_probe_q");
+        if (!lay) return 0;
+    }
+    sceGxmFinish(hle_gxm_ctx);
+    SceInt64 t0 = sceKernelGetProcessTimeWide();
+    int scenes = kind == 3 ? 20 : 1;
+    for (int s = 0; s < scenes; s++) {
+        if (sceGxmBeginScene(hle_gxm_ctx, 0, disp_rt, NULL, NULL, NULL, &disp_surf[2], &disp_ds) < 0) return 0;
+        probe_state();
+        if (kind == 2) probe_draw(&black_tex, blit_fp, probe_vtx_mem[m], (const uint16_t *)((uint8_t *)probe_vtx_mem[m] + 960000),
+                                  3 * PROBE_TRIS, SCE_GXM_PRIMITIVE_TRIANGLES);
+        else if (kind == 3) {
+            QuadV *q = lay + 4 * 16;
+            q[0] = (QuadV){0, 0, 0, 0}; q[1] = (QuadV){8, 0, 1, 0}; q[2] = (QuadV){0, 8, 0, 1}; q[3] = (QuadV){8, 8, 1, 1};
+            probe_draw(&black_tex, blit_fp, q, quad_idx, 4, SCE_GXM_PRIMITIVE_TRIANGLE_STRIP);
+        } else
+            for (int l = 0; l < 16; l++) {
+                QuadV *q = lay + 4 * l;
+                float u0 = (float)((l * 7) % 8) * (1.0f / 128), v0 = (float)((l * 3) % 8) * (1.0f / 16);   /* (no reuse between layers) */
+                float u1 = u0 + (float)DISP_W / PROBE_TEX, v1 = v0 + 1.0f;
+                q[0] = (QuadV){0, 0, u0, v0}; q[1] = (QuadV){DISP_W, 0, u1, v0};
+                q[2] = (QuadV){0, DISP_H, u0, v1}; q[3] = (QuadV){DISP_W, DISP_H, u1, v1};
+                probe_draw(kind == 0 ? &black_tex : &probe_tex[m], blit_fp_alpha, q, quad_idx, 4, SCE_GXM_PRIMITIVE_TRIANGLE_STRIP);
+            }
+        sceGxmEndScene(hle_gxm_ctx, NULL, NULL);
+    }
+    sceGxmFinish(hle_gxm_ctx);
+    return (unsigned)(sceKernelGetProcessTimeWide() - t0);
+}
+static unsigned probe_cpu(int kind, int m)
+{
+    static uint8_t *src;
+    if (!src && !(src = malloc(1u << 20))) return 0;
+    void *dst = probe_tex_mem[m];
+    memset(src, 0x5a, 1u << 20);                     /* (hot in L2 as far as it fits, as vitabench's "hot") */
+    SceInt64 t0 = sceKernelGetProcessTimeWide();
+    volatile uint32_t acc = 0;
+    if (kind == 0) memcpy(dst, src, 1u << 20);   /* (the texture block: 2 MB) */
+    else { const uint32_t *p = dst; uint32_t a = 0; for (unsigned i = 0; i < (1u << 18); i += 8) a += p[i] + p[i + 4]; acc = a; }
+    (void)acc;
+    return (unsigned)(sceKernelGetProcessTimeWide() - t0);
+}
+static int probe_cmp(const void *a, const void *b) { unsigned x = *(const unsigned *)a, y = *(const unsigned *)b; return x < y ? -1 : x > y; }
+void hle_gxm_probe(const char *why)
+{
+    if (!hle_gxm_ctx || !blit_vp) return;
+    hle_gxm_close_scene();
+    if (!probe_ready) {
+        if (!probe_alloc()) { LOG("GPUPROBE %s: no memory for the probe\n", why); probe_free(); return; }
+        probe_ready = 1;
+        LOG("GPUPROBE blocks: tex M %08x P %08x C %08x, vtx M %08x P %08x C %08x\n", (unsigned)(uintptr_t)probe_tex_mem[0],
+            (unsigned)(uintptr_t)probe_tex_mem[1], (unsigned)(uintptr_t)probe_tex_mem[2], (unsigned)(uintptr_t)probe_vtx_mem[0],
+            (unsigned)(uintptr_t)probe_vtx_mem[1], (unsigned)(uintptr_t)probe_vtx_mem[2]);
+    }
+    enum { NT = 15, NR = 5 };
+    static const char *nm[NT] = {"fillS", "fillTM", "fillTP", "fillTC", "vtxM", "vtxP", "vtxC", "scn",
+                                 "cpyWM", "cpyWP", "cpyWC", "rdM", "rdP", "rdC", "fillS2"};
+    unsigned r[NT][NR];
+    for (int k = 0; k < NR; k++) {
+        r[0][k] = probe_gpu(0, 0);
+        for (int m = 0; m < 3; m++) r[1 + m][k] = probe_gpu(1, m);
+        for (int m = 0; m < 3; m++) r[4 + m][k] = probe_gpu(2, m);
+        r[7][k] = probe_gpu(3, 0);
+        for (int m = 0; m < 3; m++) r[8 + m][k] = probe_cpu(0, m);
+        for (int m = 0; m < 3; m++) r[11 + m][k] = probe_cpu(1, m);
+        r[14][k] = probe_gpu(0, 0);
+    }
+    char line[512];
+    int o = snprintf(line, sizeof line, "GPUPROBE %s (us, median of %d):", why, NR);
+    for (int t = 0; t < NT; t++) {
+        qsort(r[t], NR, sizeof r[t][0], probe_cmp);
+        o += snprintf(line + o, sizeof line - o, " %s %u", nm[t], r[t][NR / 2]);
+    }
+    LOG("%s\n", line);
+    (void)probe_mem_name;
+}
+void hle_gxm_probe_done(void) { if (probe_ready) probe_free(); }
