@@ -21,7 +21,7 @@
  */
 #include <psp2/ctrl.h>
 #include <psp2/display.h>
-#include <psp2/io/devctl.h>
+#include <psp2/appmgr.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
@@ -292,13 +292,11 @@ static void gpu_init(void)
     tried = 1;
     if (!hle_gxm_init()) { direct_screen(); return; }
     if (hle_x_opt("gpuprobe", 1) & 1) { hle_gxm_probe("boot"); hle_gxm_probe_done(); }   /* (lane GPUMODE) */
-    {   /* ux0 free space on every launch: a full card makes exit-time writes (pgo.bin, shots) hang (12-10) */
-        struct { SceOff max_size, free_size; SceSize cluster_size; void *unk; } di;
-        memset(&di, 0, sizeof di);
-        int r = sceIoDevctl("ux0:", 0x3001, NULL, 0, &di, sizeof di);
-        if (r < 0) LOG("VITA storage: ux0 devctl failed %08x\n", (unsigned)r);
-        else LOG("VITA storage: ux0 free %lld MB of %lld MB (cluster %u)\n", (long long)(di.free_size >> 20),
-                 (long long)(di.max_size >> 20), (unsigned)di.cluster_size);
+    {   /* ux0 free space on every launch (user-mode call; devctl 0x3001 is refused for apps) */
+        uint64_t mx = 0, fr = 0;
+        int r = sceAppMgrGetDevInfo("ux0:", &mx, &fr);
+        if (r < 0) LOG("VITA storage: ux0 GetDevInfo failed %08x\n", (unsigned)r);
+        else LOG("VITA storage: ux0 free %llu MB of %llu MB\n", (unsigned long long)(fr >> 20), (unsigned long long)(mx >> 20));
     }
     SceUID uid;
     for (int k = 0; k < 2; k++)
