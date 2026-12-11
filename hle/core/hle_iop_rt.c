@@ -280,6 +280,12 @@ static uint32_t c1_wspin_us;                          /* x_iopc1wspin (default 0
 static void c1_join(int why);
 static void c1_sync(void (*fn)(void *), void *arg);
 static void c1_init(void);   /* x_iopcore1 1: run fn on the worker, wait (the IOP's stacks are its) */
+/* (lane GTHREAD) the pack's load hint, asked at each vblank under x_iopcore1 1: 0 no opinion, 1 the worker as is, 2 the
+   step at its join (on the worker, the game waiting: the lockstep's timing without its concurrency - for windows where
+   the VIF1 / GS threads, not the game thread, are the wall). Same game semantics either way. */
+int hle_pack_iopc1_mode(void) __attribute__((weak));
+static int c1_defer;
+static uint64_t c1_defer_n;
                                                       /* c1_sync_on (above disc_read): the worker runs a synchronous call, the game thread is blocked */
 static void (*c1_call_fn)(void *);
 static void *c1_call_arg;
@@ -673,7 +679,7 @@ static void c1_start(void)
     c1_due = 0;
     c1_pending = 1;
     c1_in_job = 1;
-    if (c1_mode == 2) return;                         /* (runs at the join) */
+    if (c1_mode == 2 || c1_defer) return;             /* (runs at the join; c1_defer: on the worker, at the join) */
     C1_ST(&c1_state, J_RUN);
     hle_plat_sema_signal(c1_sem_work);
 }
@@ -708,6 +714,12 @@ static void c1_join(int why)
         c1_in_job = 0;
         return;
     }
+    if (c1_defer) {                                   /* (the pack's load hint: the step at the join, on the worker -
+                                                         its coroutine stacks are the worker's - while the game waits) */
+        c1_defer_n++;
+        C1_ST(&c1_state, J_RUN);
+        hle_plat_sema_signal(c1_sem_work);
+    }
     uint64_t t0 = c1_now();
     int late = C1_LD(&c1_state) != J_DONE;
     for (;;) {
@@ -739,6 +751,10 @@ static void c1_vblank(void)
 {
     if (c1_due) { c1_start(); c1_late_start++; }
     c1_join(0);
+    if (c1_mode == 1 && hle_pack_iopc1_mode) {        /* (no step pending here: the mode may change) */
+        const int h = hle_pack_iopc1_mode();
+        if (h) c1_defer = h == 2;
+    }
     c1_last_vbl_vt = hle_vtime;
     c1_target = hle_vtime * 1000000ull / EE_HZ;
     c1_hz = hle_vblank_hz;
@@ -849,6 +865,7 @@ void hle_iop_rt_report(void)
             (unsigned long long)c1_svc_n_[SVC_READ], (unsigned long long)c1_svc_n_[SVC_WRITE], c1_lost_log,
             (unsigned long long)c1_pad_samples, (unsigned long long)c1_touch_before, (unsigned long long)c1_late_start,
             (unsigned long long)c1_sync_n, c1_sync_n ? (double)c1_sync_us / c1_sync_n : 0.0);
+        if (c1_defer_n) LOG("IOP core1: steps run at the join on the worker (the pack's load hint) %llu\n", (unsigned long long)c1_defer_n);
         LOG("IOP core1: early joins by the job's age in eighths of a frame: %llu %llu %llu %llu %llu %llu %llu %llu\n",
             (unsigned long long)c1_ee_gap[0], (unsigned long long)c1_ee_gap[1], (unsigned long long)c1_ee_gap[2],
             (unsigned long long)c1_ee_gap[3], (unsigned long long)c1_ee_gap[4], (unsigned long long)c1_ee_gap[5],
