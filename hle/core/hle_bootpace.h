@@ -48,15 +48,14 @@ void hle_rtclock_start(void);                 /* the platform, after its options
 void hle_rtclock_report(void);                /* end of run */
 
 /* --rtrec FILE / --rtplay FILE (core, host and Vita; default off; lane SNAP 2026-12-10): a --rtclock run made replayable.
- * Under --rtclock the only real-clock input to guest state is the jump hle_rtclock_sync makes at each check (every
- * hle_rtpace_per time charges): the checks themselves come at deterministic points, so their number identifies one.
- * --rtrec writes every check that jumped (check number, lag in us after the --rtclockmax clamp), a CHECK record every
- * RTLOG_CHECK_EVERY checks (VBlank number, virtual time) and MARK records (hle_rtlog_mark: the user's mark button) into
- * FILE (binary, varints after a text header; a few KB/s). --rtplay FILE (with --rtclock 1) reads no clock: each check
- * takes the recorded jump, so the run follows the recorded session exactly when its input is replayed too
- * (--replay-input of the session's --record-input file, from the session's card snapshot); a CHECK that differs is
- * logged as RTPLAY OUT OF STEP (the first few), a MARK as RTPLAY MARK. After the file's end the run goes on without
- * jumps (deterministic, like a run without --rtclock). The platform resolves relative names (Vita: the data folder). */
+ * Under --rtclock the only real-clock input to guest state is the jump hle_rtclock_sync makes at its checks. --rtrec
+ * writes each jump (the vtime it was made at, its cycles), a CHECK record every 256 frames (frame, vtime) and MARK
+ * records (hle_rtlog_mark: the user's mark) into FILE (binary varints after a text header; 4-5 KB/s). --rtplay FILE
+ * (with --rtclock 1) reads no clock: each check takes the next recorded jump once virtual time has reached its vtime.
+ * Keyed by virtual time, not by check number: the number of time charges varies between device runs (polls of the
+ * asynchronous GS / VIF1 threads) and between host and device, virtual time does not. On the host a replay of a host
+ * recording is exact; across runs / platforms it follows to within a check (CHECK lines: RTPLAY drift). After the
+ * file's end the run goes on without jumps. The platform resolves relative names (Vita: the data folder). */
 extern int hle_rtlog_mode;                    /* 0 off, 1 recording, 2 playing */
 int hle_rtlog_arg(int argc, char **argv, int *i);   /* --rtrec FILE, --rtplay FILE (1 when argv[*i] was one) */
 extern const char *hle_rtlog_dir;             /* the platform: prefix for relative names (Vita: the data folder + '/') */
