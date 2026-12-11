@@ -41,7 +41,14 @@ void hle_bootpace_pace(uint64_t vtime);       /* hle_sched.c idle points, before
  * --rtclockmax ms (default 250: a hitch, a movie, a load, the HOME menu) is forgiven (the clock moves back): the game
  * pauses instead of jumping. With --paced (never ahead) it is a two-sided lock. Not with a pack's own
  * hle_pack_rt_sync (that one is used instead). */
-extern int hle_rtclock_on;                    /* --rtclock 1 (the platform sets hle_rtpace_mode = 2 with it) */
+extern int hle_rtclock_on;                    /* --rtclock 1 (the platform sets hle_rtpace_mode = 2 with it); 2 = below */
+/* --rtclock 2 (lane SNAP; default off): no jumps while the guest works; at an idle point (a known wait loop, the
+ * scheduler's idle), when the real clock is ahead, virtual time advances event by event (each VBlank delivered) to
+ * min(real clock, vtime + --rtclockmax). A slow frame still ends with the VBlanks it took (the pacer's count), but the
+ * catch-up points are guest-deterministic, so --rtrec / --rtplay (format 3: per catch-up the frame and the absolute
+ * target) replay a device session on the device or the host; mode 1's mid-work jumps land where the device's
+ * run-to-run charge noise puts them. */
+uint64_t hle_rtidle_target(uint64_t next_event);   /* hle_sched.c idle points: target vtime, 0 = none */
 extern int hle_rtclock_max_ms;                /* --rtclockmax MS */
 void hle_rtclock_sync(void);                  /* hle_time_charge (hle_rtpace_mode 2, no pack sync) */
 void hle_rtclock_start(void);                 /* the platform, after its options: logs, sets hle_rtpace_mode */

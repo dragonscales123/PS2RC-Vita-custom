@@ -655,6 +655,32 @@ void hle_deliver_interrupts(void)
     hle_reschedule();
 }
 
+/* --rtclock 2 (hle_bootpace.h): at an idle point, when the real clock is ahead, virtual time advances event by event
+   to an absolute target (hle_rtidle_target: the clock, or the --rtplay recording), each event processed and its
+   interrupts run in turn (several VBlanks at once would coalesce in the INTC bit); stops early at an event whose
+   interrupt cannot be delivered now. The caller's normal idle step follows. */
+static int in_rtidle;
+static void rtidle(void)
+{
+    if (in_rtidle) return;
+    uint64_t tgt = hle_rtidle_target(next_event_time());
+    if (!tgt) return;
+    in_rtidle = 1;
+    for (int guard = 0; guard < 4096; guard++) {
+        uint64_t e = next_event_time();
+        if (!e || e > tgt) break;
+        if (e > hle_vtime) hle_vtime = e;
+        due_events();
+        if (pending_work()) {
+            if (!interrupts_allowed()) break;
+            run_interrupts();
+        }
+    }
+    if (tgt > hle_vtime && next_event_time() > tgt) hle_vtime = tgt;
+    due_events();
+    in_rtidle = 0;
+}
+
 /* loop back-edges (RC_BACKEDGE in the harness runtime header): every RC_BACKEDGE_PERIOD backward branches of guest
    code are a safe point that also accounts the work as virtual time (8 EE cycles per back-edge, a rough loop-body
    cost) - deterministic, and it lets RAM polling loops observe interrupts (VBlank counters, DMA flags). */
@@ -683,6 +709,7 @@ void hle_backedge_slow(R5900Ctx *c)
     int skip = hle_opt_idle_skip && w == last_slow_where && is_wait_loop(w);
     last_slow_where = w;
     if (!skip) return;
+    if (hle_rtclock_on == 2) rtidle();                  /* (--rtclock 2: the catch-up, at idle points only) */
     uint64_t t = next_event_time();
     if (t > hle_vtime) {
         { PZ_SCOPE_G(pace); hle_bootpace_pace(t); if (hle_pack_pace) hle_pack_pace(t); hle_plat_pace(t); }   /* never ahead of real time (PAL frame pacing) */
@@ -760,6 +787,7 @@ void hle_safe_point(R5900Ctx *c, uint64_t cost)
 
 void hle_idle_advance(void)
 {
+    if (hle_rtclock_on == 2) rtidle();                  /* (--rtclock 2) */
     uint64_t t = next_event_time();
     if (t > hle_vtime) {
         { PZ_SCOPE_G(pace); hle_bootpace_pace(t); if (hle_pack_pace) hle_pack_pace(t); hle_plat_pace(t); }   /* PSP: real time catches up with the next event */

@@ -144,7 +144,7 @@ static int rl_want, rl_opened;                          /* 1 rec, 2 play (from t
 static FILE *rl_f;
 static uint64_t rl_vbase, rl_fbase, rl_last_ck_frame;   /* the last JUMP's end vtime; the last CHECK / MARK frame */
 static uint64_t rl_n_jump, rl_n_check, rl_n_mark, rl_bad, rl_flush_frame, rl_late, rl_maxdrift_us;
-static int rl_next_type = -1, rl_eof;                   /* playing: the next record */
+static int rl_next_type = -1, rl_eof, rl_fmt;            /* playing: the next record; the file format (2 / 3) */
 static uint64_t rl_next_a, rl_next_b;
 int hle_rtlog_arg(int argc, char **argv, int *i)
 {
@@ -183,7 +183,8 @@ static void rl_read_next(void)
     if (rl_eof || !get_v(&t)) { rl_eof = 1; return; }
     int ty = (int)(t & 3);
     if (ty == 3 || !get_v(&x)) { rl_eof = 1; return; }
-    if (ty == 0) { rl_next_a = rl_vbase + (t >> 2); rl_next_b = x; }          /* P, c */
+    if (ty == 0 && rl_fmt == 3) { rl_fbase += t >> 2; rl_next_a = rl_fbase; rl_vbase += x; rl_next_b = rl_vbase; }   /* F, target */
+    else if (ty == 0) { rl_next_a = rl_vbase + (t >> 2); rl_next_b = x; }     /* P, c */
     else { rl_fbase += t >> 2; rl_next_a = rl_fbase; rl_next_b = x; }          /* F, vtime | n */
     rl_next_type = ty;
 }
@@ -198,7 +199,8 @@ static void rtlog_open(void)
         if (!(rl_f = fopen(path, "wb"))) { LOG("rtlog: --rtrec: cannot create %s: not recorded\n", path); return; }
         setvbuf(rl_f, NULL, _IOFBF, 64 * 1024);
         fprintf(rl_f, "# ps2rc rtclock recording (--rtrec): the --rtclock jumps of a run, for --rtplay\n"
-                      "# format: 2\n# build: %s\n# rtclockmax: %d\n# per: %u\n#end\n", HLE_BUILD_ID, hle_rtclock_max_ms,
+                      "# format: %d\n# build: %s\n# rtclockmax: %d\n# per: %u\n#end\n", hle_rtclock_on == 2 ? 3 : 2,
+                HLE_BUILD_ID, hle_rtclock_max_ms,
                 (unsigned)hle_rtpace_per);
         hle_rtlog_mode = 1;
         LOG("rtlog: --rtrec: recording the --rtclock jumps to %s\n", path);
@@ -211,7 +213,13 @@ static void rtlog_open(void)
             if (!strncmp(line, "# format: ", 10)) fmt = atoi(line + 10);
             else if (!strncmp(line, "# build: ", 9)) LOG("rtlog: --rtplay: %s recorded on %s", rl_name, line + 9);
         }
-        if (fmt != 2) { LOG("rtlog: --rtplay: %s is format %d, not 2: not replayed\n", path, fmt); fclose(rl_f); rl_f = NULL; return; }
+        int want = hle_rtclock_on == 2 ? 3 : 2;
+        if (fmt != want) {
+            LOG("rtlog: --rtplay: %s is format %d (--rtclock %d), this run --rtclock %d: not replayed\n", path, fmt,
+                fmt == 3 ? 2 : 1, hle_rtclock_on);
+            fclose(rl_f); rl_f = NULL; return;
+        }
+        rl_fmt = fmt;
         hle_rtlog_mode = 2;
         rl_read_next();
         LOG("rtlog: --rtplay: the --rtclock jumps come from %s (no clock read)\n", path);
@@ -285,6 +293,70 @@ static void rtlog_play(void)
     }
     rtlog_play_jump = c;
 }
+/* --rtclock 2: the idle-point catch-up (hle_sched.c rtidle). Returns the absolute vtime to advance to, 0 = none. */
+static uint64_t rl_idle_n, rl_idle_late;
+uint64_t hle_rtidle_target(uint64_t t)
+{
+    if (__builtin_expect(rl_want && !rl_opened, 0)) rtlog_open();
+    if (hle_rtlog_mode == 2) {
+        uint64_t tgt = 0;
+        while (rl_next_type >= 0 && hle_frame >= rl_next_a) {
+            if (rl_next_type == 0) {
+                if (tgt) break;                         /* (one catch-up per idle point) */
+                if (rl_next_b > hle_vtime) tgt = rl_next_b;
+                else rl_idle_late++;
+                rl_idle_n++;
+            } else if (rl_next_type == 1) {
+                rl_n_check++;
+                int64_t d = (int64_t)hle_vtime - (int64_t)rl_next_b;
+                uint64_t dus = cyc_to_us((uint64_t)(d < 0 ? -d : d));
+                if (dus > rl_maxdrift_us) rl_maxdrift_us = dus;
+                if (d && rl_bad++ < 12)
+                    LOG("RTPLAY drift at frame %llu: vtime %llu, recorded %llu (%+lld cycles, %llu us)\n",
+                        (unsigned long long)hle_frame, (unsigned long long)hle_vtime, (unsigned long long)rl_next_b,
+                        (long long)d, (unsigned long long)dus);
+            } else {
+                rl_n_mark++;
+                LOG("RTPLAY MARK %llu reached: frame %llu (recorded at frame %llu), vtime %llu (%.3f s)\n",
+                    (unsigned long long)rl_next_b, (unsigned long long)hle_frame, (unsigned long long)rl_next_a,
+                    (unsigned long long)hle_vtime, (double)hle_vtime / EE_HZ);
+                if (hle_rtlog_on_mark) hle_rtlog_on_mark((unsigned)rl_next_b, hle_frame);
+            }
+            rl_read_next();
+            if (rl_eof && rl_next_type < 0)
+                LOG("rtlog: --rtplay: the recording ends at frame %llu (vtime %.3f s): %llu catch-ups (%llu already "
+                    "passed), %llu checks (%llu with drift, max %llu us), %llu marks; no catch-up from here on\n",
+                    (unsigned long long)hle_frame, (double)hle_vtime / EE_HZ, (unsigned long long)rl_idle_n,
+                    (unsigned long long)rl_idle_late, (unsigned long long)rl_n_check, (unsigned long long)rl_bad,
+                    (unsigned long long)rl_maxdrift_us, (unsigned long long)rl_n_mark);
+        }
+        if (tgt) { rc_jump_cyc += tgt - hle_vtime; rc_jumps++; }
+        return tgt;
+    }
+    if (hle_rtlog_mode == 1) rtlog_rec_check();
+    rc_syncs++;
+    uint64_t now = hle_plat_pace_now_us(), v = cyc_to_us(hle_vtime);
+    if (now <= v) return 0;
+    uint64_t lag = now - v, max = (uint64_t)hle_rtclock_max_ms * 1000u;
+    if (lag > max) {
+        hle_plat_pace_adjust((int64_t)(lag - max));
+        rc_forgiven_us += lag - max;
+        rc_forgive_n++;
+        lag = max;
+    }
+    uint64_t tgt = hle_vtime + us_to_cyc(lag);
+    if (tgt <= t) return 0;                             /* (the normal idle step gets there) */
+    rc_jump_cyc += tgt - hle_vtime;
+    rc_jumps++;
+    if (hle_rtlog_mode == 1) {
+        put_v((hle_frame - rl_fbase) << 2 | 0);
+        put_v(tgt - rl_vbase);
+        rl_fbase = hle_frame;
+        rl_vbase = tgt;
+        rl_n_jump++;
+    }
+    return tgt;
+}
 void hle_rtlog_close(void)
 {
     if (!rl_f) return;
@@ -308,11 +380,16 @@ void hle_rtclock_start(void)
     if (!hle_rtclock_on) return;
     if (hle_rtclock_max_ms < 0) hle_rtclock_max_ms = 0;
     hle_rtpace_mode = 2;
-    LOG("config: --rtclock 1 --rtclockmax %d: virtual time follows the real clock (checks every %u time charges)\n",
-        hle_rtclock_max_ms, (unsigned)hle_rtpace_per);
+    if (hle_rtclock_on == 2)
+        LOG("config: --rtclock 2 --rtclockmax %d: virtual time catches up with the real clock at idle points only (event "
+            "by event)\n", hle_rtclock_max_ms);
+    else
+        LOG("config: --rtclock 1 --rtclockmax %d: virtual time follows the real clock (checks every %u time charges)\n",
+            hle_rtclock_max_ms, (unsigned)hle_rtpace_per);
 }
 void hle_rtclock_sync(void)
 {
+    if (hle_rtclock_on == 2) return;                    /* (--rtclock 2: idle points only, hle_rtidle_target) */
     rc_syncs++;
     uint64_t c;
     if (__builtin_expect(rl_want && !rl_opened, 0)) rtlog_open();   /* (at the first check: the platform has named it) */
