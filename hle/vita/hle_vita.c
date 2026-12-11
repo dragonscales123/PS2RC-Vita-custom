@@ -40,6 +40,7 @@
 #include "hle_vita_gxm.h"
 #include "hle_vita_pad.h"
 #include "hle_vita_netlog.h"
+#include "hle_hact.h"
 #include "hle_vita_heap.h"                       /* --heapacct, the low-heap guard */
 #include "hle_fast.h"                            /* x_statthread */
 
@@ -68,6 +69,7 @@ static int paced, max_seconds_set, psp_layout = 1, clock_mhz = 444, gpu_mhz = 22
 /* ------------------------------------------------------------------ time */
 static uint64_t now_us(void) { return sceKernelGetProcessTimeWide() - t0_us; }
 double hle_host_seconds(void) { return (double)now_us() / 1e6; }
+uint64_t hle_vita_real_us(void) { return now_us(); }
 static int64_t pace_shift_us;
 uint64_t hle_plat_pace_now_us(void)
 {
@@ -314,9 +316,14 @@ static void gpu_init(void)
     gpu_ok = 1;
 }
 /* one screen: the current game picture (when `game`), then the text */
+int hle_vita_hitch_arg(int argc, char **argv, int *i);
+void hle_vita_hitch_start(void);
+void hle_vita_hitch_frame(void);
+extern volatile uint64_t hle_vita_present_n;
 static void present(int game)
 {
     if (!gpu_ok) return;
+    if (game) hle_vita_present_n++;
     static int gw, gh;
     static uintptr_t gpu_tex;
     static float gpu_uv[4];
@@ -534,6 +541,26 @@ static int log_bk;
 static volatile int file_busy;
 static void file_lock(void) { while (__atomic_test_and_set(&file_busy, __ATOMIC_ACQUIRE)) sceKernelDelayThread(100); }
 static void file_unlock(void) { __atomic_clear(&file_busy, __ATOMIC_RELEASE); }
+/* the freeze detector's writer: waits at most ~200 ms for the log lock (the game thread may hang holding it), and never
+   flushes; 0 = not written (try again). *net_done: the netlog got the text already (never set here: the ring has one writer
+   under the log lock) */
+int hle_vita_log_try(const char *s, size_t n, int *net_done)
+{
+    (void)net_done;
+    if (n > LOGBUF) n = LOGBUF;
+    int got = 0;
+    for (int k = 0; k < 200 && !got; k++) {
+        if (!__atomic_test_and_set(&log_busy, __ATOMIC_ACQUIRE)) got = 1;
+        else sceKernelDelayThread(1000);
+    }
+    if (!got) return 0;
+    if (log_bon && log_bn + n > LOGBUF) { log_unlock(); return 0; }
+    if (log_bon) { memcpy(log_b[log_bk] + log_bn, s, n); log_bn += n; }
+    else if (logf_) fwrite(s, 1, n, logf_);
+    if (hle_vita_netlog_on) hle_vita_netlog_put(s, n);
+    log_unlock();
+    return 1;
+}
 void hle_plat_log_flush(void);
 void hle_plat_log_write(const char *s, size_t n)
 {
@@ -559,8 +586,10 @@ void hle_plat_log_flush(void)
     log_bk ^= 1;
     log_bn = 0;
     log_unlock();
+    HACT_ENTER(HA_LOG);
     if (logf_ && m) fwrite(log_b[k], 1, m, logf_);
     if (logf_) fflush(logf_);
+    HACT_LEAVE(HA_LOG);
     file_unlock();
 }
 
@@ -771,7 +800,10 @@ int hle_plat_open(const char *path)
 int64_t hle_plat_pread(int h, uint64_t off, void *dst, uint32_t n)
 {
     if (h < 0 || h >= nfds) return -1;
-    return sceIoPread(fds[h], dst, n, (SceOff)off);
+    HACT_ENTER(HA_DISC);
+    int64_t r = sceIoPread(fds[h], dst, n, (SceOff)off);
+    HACT_LEAVE(HA_DISC);
+    return r;
 }
 int64_t hle_plat_size(int h)
 {
@@ -805,6 +837,9 @@ void hle_plat_frame(void)
     }
     g_last = t0;
     extern void hle_vita_overlay_poll(void);
+    static int hitch_up;
+    if (__builtin_expect(!hitch_up, 0)) hitch_up = 1, hle_vita_hitch_start();   /* the freeze detector (hle_vita_hitch.c) */
+    hle_vita_hitch_frame();
     hle_vita_overlay_poll();
     t1 = sceKernelGetProcessTimeWide();
     if (!st_thread()) status_update(0);
@@ -969,6 +1004,7 @@ static void read_args(void)
         else if (!strcmp(a, "--verbose") && v) hle_verbose = atoi(argv[++i]);
         else if (hle_vita_pad_arg(argc, argv, &i)) ;              /* --pad, --input, --pad-map, ... */
         else if (hle_vita_netlog_arg(argc, argv, &i)) ;           /* --netlog IP:PORT */
+        else if (hle_vita_hitch_arg(argc, argv, &i)) ;            /* --hitch MS, --hitchtest N (hle_vita_hitch.c) */
         else if (hle_vita_snd_arg(argc, argv, &i)) ;              /* --snd, --sndcore, --sndlat, --sndvol */
         else if (!strcmp(a, "--statlite") && v) hle_x_set("statlite", atoi(argv[++i]));   /* x_statlite: see statlite() */
         else if (!strcmp(a, "--paced"))                   /* --paced, --paced 1: on; --paced 0: off */

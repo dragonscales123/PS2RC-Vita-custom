@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include "hle.h"
 #include "hle_memcard.h"
+#include "hle_hact.h"
 
 const char *hle_mc_host_dir;              /* --memcard DIR */
 
@@ -119,16 +120,20 @@ static char cpath[1024];
 
 void hle_plat_mc_release(void)
 {
+    HACT_ENTER(HA_MC);
     if (cfd >= 0) close(cfd);
     cfd = -1;
     cpath[0] = 0;
+    HACT_LEAVE(HA_MC);
 }
 
 static int cached(const char *path, int wr, int create)
 {
     if (cfd >= 0 && !create && !strcmp(cpath, path) && (cfd_wr || !wr)) return cfd;
     hle_plat_mc_release();
+    HACT_ENTER(HA_MC);
     int fd = wr ? open(path, O_RDWR | (create ? O_CREAT | O_TRUNC : 0), 0644) : open(path, O_RDONLY);
+    HACT_LEAVE(HA_MC);
     if (fd < 0) return -1;
     cfd = fd;
     cfd_wr = wr;
@@ -144,14 +149,19 @@ int hle_plat_mc_rename(const char *from, const char *to)
     hle_plat_mc_release();
     if (getenv("HLE_MC_NO_RENAME")) return -EPERM;        /* tests: the core's copy fallback */
     if (hle_plat_mc_exists(to)) return -EEXIST;           /* the PSP's FAT refuses it too */
-    return rename(from, to) == 0 ? 0 : -errno;
+    HACT_ENTER(HA_MC);
+    int rr = rename(from, to);
+    HACT_LEAVE(HA_MC);
+    return rr == 0 ? 0 : -errno;
 }
 
 int64_t hle_plat_mc_read(const char *path, uint32_t off, void *dst, uint32_t n)
 {
     int fd = cached(path, 0, 0);
     if (fd < 0) return -1;
+    HACT_ENTER(HA_MC);
     ssize_t r = pread(fd, dst, n, (off_t)off);
+    HACT_LEAVE(HA_MC);
     return r < 0 ? -1 : (int64_t)r;
 }
 
@@ -160,7 +170,9 @@ int64_t hle_plat_mc_write(const char *path, uint32_t off, const void *src, uint3
     int fd = cached(path, 1, create);
     if (fd < 0) return -1;
     if (!n) return 0;
+    HACT_ENTER(HA_MC);
     ssize_t w = pwrite(fd, src, n, (off_t)off);
+    HACT_LEAVE(HA_MC);
     return w < 0 ? -1 : (int64_t)w;
 }
 #endif

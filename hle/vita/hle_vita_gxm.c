@@ -16,6 +16,7 @@
 #include "hle.h"
 #include "hle_vita_gxm.h"
 #include "hle_prof.h"
+#include "hle_hact.h"
 #include "hle_fast.h"                      /* hle_x_opt (x_presentstate) */
 
 #define DISP_W 960
@@ -95,7 +96,9 @@ void hle_gxm_close_scene(void)
 void hle_gxm_finish(void)
 {
     hle_gxm_close_scene();
+    HACT_ENTER(HA_GXMFIN);
     sceGxmFinish(hle_gxm_ctx);
+    HACT_LEAVE(HA_GXMFIN);
     hle_gxm_epoch++;
 }
 
@@ -198,7 +201,7 @@ static SceGxmProgram *compile_now(const char *src, int fragment, uint32_t *out_s
     return copy;
 }
 
-SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
+static SceGxmProgram *gxm_compile_(const char *src, int fragment, const char *what)
 {
     uint64_t h = shc_hash(src, fragment);
     SceGxmProgram *copy = shc_load(h);
@@ -214,6 +217,14 @@ SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
     else { shc_failed++; LOG("GXM: the %s shader (%s) did not compile\n", what, fragment ? "fragment" : "vertex"); }
     hle_plat_log_flush();
     return copy;
+}
+/* (the whole of it is the freeze detector's SHADER flag: the cache file read, the compile, the cache file write) */
+SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
+{
+    HACT_ENTER(HA_SHADER);
+    SceGxmProgram *r = gxm_compile_(src, fragment, what);
+    HACT_LEAVE(HA_SHADER);
+    return r;
 }
 
 void hle_gxm_shader_stats(void)
