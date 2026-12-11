@@ -42,6 +42,7 @@
 #include "hle_prof.h"
 #include "hle_iop_rt.h"
 #include "hle_fast.h"                                /* x_ioptick */
+#include "hle_bootpace.h"                            /* hle_rtclock_on (x_iopcore1 default) */
 
 #ifdef HLE_HAVE_IOP_RT
 
@@ -570,7 +571,11 @@ static void c1_worker(void);
 /* x_iopcore1: start (first vblank, game thread) */
 static void c1_init(void)
 {
-    c1_mode = hle_x_opt("iopcore1", 0);
+    /* default (x_iopcore1 not given): the worker under --rtclock 1 (play), where the run follows the real clock anyway
+       and the game thread is the wall in battles next to an idle core (lane GTHREAD 2026-12-11); off otherwise, so
+       deterministic replays and goldens keep the lockstep step */
+    c1_mode = hle_x_opt("iopcore1", -1);
+    if (c1_mode < 0) c1_mode = hle_rtclock_on == 1 && hle_plat_worker_start ? 1 : 0;
     if (c1_mode <= 0) { c1_mode = 0; return; }
     c1_delay_us = (uint32_t)hle_x_opt("iopc1delay", 500);
     c1_spin_us = (uint32_t)hle_x_opt("iopc1spin", 200);

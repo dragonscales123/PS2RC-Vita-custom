@@ -395,14 +395,18 @@ int hle_plat_worker_start(int kind, void (*fn)(void))
     worker_fn = fn;
     SceUID th = -1;
     unsigned mb;
-    for (mb = 12; th < 0 && mb >= 4; mb -= 2)
+    /* its stack holds the IOP threads' coroutine stacks (~1.6 MB for FF12's 25) + a 512 KB reserve: x_iopc1stack MB
+       (default 4; was 12, which cost 12 MB of main memory - lowest main 20 -> 8 MB on the Mimic Queen) */
+    int want = (int)hle_x_opt("iopc1stack", 4);
+    if (want < 2) want = 2;
+    for (mb = (unsigned)want; th < 0 && mb >= 2; mb -= 1)
         th = sceKernelCreateThread("ps2rc_iopc1", worker_main, iopc1_prio, mb << 20, 0, iopc1_mask, NULL);
     if (th < 0) { LOG("VITA: worker thread not created (%08x)\n", (unsigned)th); return -1; }
     worker_th = th;
     hle_vita_thr_note("iopc1", th);
     int r = sceKernelStartThread(th, 0, NULL);
     LOG("VITA: worker thread iopc1 priority %#x mask %#x stack %u MB start %08x\n", (unsigned)iopc1_prio,
-        (unsigned)iopc1_mask, mb + 2, (unsigned)r);
+        (unsigned)iopc1_mask, mb + 1, (unsigned)r);
     return r < 0 ? -1 : 0;
 }
 int hle_plat_sema_new(void) { SceUID s = sceKernelCreateSema("ps2rc_wk", 0, 0, 0x7FFFFFFF, NULL); return s < 0 ? -1 : (int)s; }
@@ -1071,7 +1075,7 @@ static void read_args(void)
         else if (!strcmp(a, "--gpuprobe") && v) hle_x_set("gpuprobe", atoi(argv[++i]));   /* hle_vita_gxm.c: GPUPROBE lines */
         else if (!strcmp(a, "--presentstate") && v) hle_x_set("presentstate", atoi(argv[++i]));   /* x_presentstate: hle_vita_gxm.c */
         else if (!strcmp(a, "--iopc1") && v) hle_x_set("iopcore1", atoi(argv[++i]));   /* x_iopcore1: core hle_iop_rt.c */
-        else if ((!strcmp(a, "--iopc1delay") || !strcmp(a, "--iopc1spin") || !strcmp(a, "--iopc1wspin")) && v) hle_x_set(a + 2, atoi(argv[++i]));   /* x_iopc1delay / x_iopc1spin */
+        else if ((!strcmp(a, "--iopc1delay") || !strcmp(a, "--iopc1spin") || !strcmp(a, "--iopc1wspin") || !strcmp(a, "--iopc1stack")) && v) hle_x_set(a + 2, atoi(argv[++i]));   /* x_iopc1delay / x_iopc1spin */
         else if (!strcmp(a, "--iopc1prio") && v) iopc1_prio = (int)strtol(argv[++i], NULL, 0);   /* its thread's priority */
         else if (!strcmp(a, "--iopc1mask") && v) iopc1_mask = (int)strtol(argv[++i], NULL, 0);   /* its CPU affinity */
         else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */
