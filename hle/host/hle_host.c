@@ -697,6 +697,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--rtclock") && i + 1 < argc) hle_rtclock_on = atoi(argv[++i]);   /* hle_bootpace.h */
         else if (!strcmp(argv[i], "--rtclockmax") && i + 1 < argc) hle_rtclock_max_ms = atoi(argv[++i]);
         else if (hle_ffwd_arg(argc, argv, &i)) ;              /* --ffwd N, --ffwd-at F0-F1,... (hle_bootpace.h) */
+        else if (hle_rtlog_arg(argc, argv, &i)) ;             /* --rtrec FILE, --rtplay FILE (hle_bootpace.h) */
         else if (!strcmp(argv[i], "--no-idle-skip")) hle_opt_idle_skip = 0;
         else if (!strcmp(argv[i], "--pad") && i + 1 < argc) pad_script(argv[++i]);
         else if (!strcmp(argv[i], "--memcard") && i + 1 < argc) hle_mc_host_dir = argv[++i];

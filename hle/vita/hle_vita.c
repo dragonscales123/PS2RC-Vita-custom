@@ -980,6 +980,7 @@ static void read_args(void)
         else if (!strcmp(a, "--fz255test") && v) hle_x_set("fz255test", atoi(argv[++i]));   /* hle_fz255.c self-test */
         else if (!strcmp(a, "--rtclockmax") && v) hle_rtclock_max_ms = atoi(argv[++i]);
         else if (hle_ffwd_arg(argc, argv, &i)) ;                   /* --ffwd N, --ffwd-at (hle_bootpace.h) */
+        else if (hle_rtlog_arg(argc, argv, &i)) ;                  /* --rtrec FILE, --rtplay FILE (hle_bootpace.h) */
         else if (!strcmp(a, "--gpuprobe") && v) hle_x_set("gpuprobe", atoi(argv[++i]));   /* hle_vita_gxm.c: GPUPROBE lines */
         else if (!strcmp(a, "--presentstate") && v) hle_x_set("presentstate", atoi(argv[++i]));   /* x_presentstate: hle_vita_gxm.c */
         else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */
@@ -1018,6 +1019,7 @@ static void read_args(void)
     if (pace_lead_ms < 0) pace_lead_ms = hle_rtclock_on ? 33 : 0;
     LOG("CONFIG core: verbose=%d paced=%d aspect=%s rtclock=%d rtclockmax=%d pacelag=%d pacelead=%d\n", hle_verbose, paced,
         aspect_wide ? "16:9" : "4:3", hle_rtclock_on, hle_rtclock_max_ms, pace_lag_ms, pace_lead_ms);
+    hle_rtlog_dir = VITA_DATA_DIR "/";                       /* (--rtrec / --rtplay names: the data folder) */
     hle_rtclock_start();
 }
 

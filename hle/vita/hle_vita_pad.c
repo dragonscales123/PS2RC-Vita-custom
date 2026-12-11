@@ -239,18 +239,34 @@ static unsigned touch_zones(void)
 
 /* every vblank (hle_vita.c), also while the game does not read the pad: a new touch on the picture (front panel,
    between the bars) shows / hides the status text */
+/* --mark N (default 0 = off; lane SNAP; meant with --record-input): two fingers on the picture at once = a MARK - "here is
+   the glitch": the game thread logs "MARK n: frame ...", writes "# MARK" into the input recording and a MARK record into
+   the --rtrec file (flushing both), and the pack takes a shot (shot_mark<n>_<frame>.ppm). With marks on, the status
+   text toggles when a one-finger touch of the picture is lifted (under 1 s), so a mark does not toggle it. */
+static int mark_opt = -1;
+volatile unsigned hle_vita_mark_req;                          /* marks asked (the poll); the game thread takes them */
 void hle_vita_overlay_poll(void)
 {
-    static int was;
+    static int was, maxf;
+    static uint64_t t_down;
     if (!live_on || panel[0].w <= 0) return;
     SceTouchData td;
     if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &td, 1) < 0) return;
     int on = 0;
     for (unsigned r = 0; r < td.reportNum && r < SCE_TOUCH_MAX_REPORT; r++) {
         float x = (td.report[r].x - panel[0].x0) / panel[0].w;
-        if (x >= 0.122f && x <= 0.878f) on = 1;
+        if (x >= 0.122f && x <= 0.878f) on++;
     }
-    if (on && !was) hle_vita_overlay_on = !hle_vita_overlay_on;
+    if (mark_opt <= 0) {
+        if (on && !was) hle_vita_overlay_on = !hle_vita_overlay_on;
+        was = on;
+        return;
+    }
+    if (on && !was) { t_down = sceKernelGetProcessTimeWide(); maxf = 0; }
+    if (on >= 2 && maxf < 2) hle_vita_mark_req++;              /* (once per touch) */
+    if (on > maxf) maxf = on;
+    if (!on && was && maxf == 1 && sceKernelGetProcessTimeWide() - t_down < 1000000u)
+        hle_vita_overlay_on = !hle_vita_overlay_on;
     was = on;
 }
 
@@ -562,9 +578,25 @@ static uint16_t replay_read(uint8_t sticks[4])
     return m;
 }
 
+static void mark_take(void)                                   /* (game thread) */
+{
+    static unsigned seen, n;
+    if (seen == hle_vita_mark_req) return;
+    seen = hle_vita_mark_req;
+    n++;
+    hle_rtlog_mark(n);                                        /* (the log line; the --rtrec record) */
+    if (rec_f) {
+        fprintf(rec_f, "# MARK %u frame %llu vtime %llu read %u\n", n, (unsigned long long)hle_frame,
+                (unsigned long long)hle_vtime, hle_vita_pad_reads);
+        fflush(rec_f);
+    }
+    extern void hle_pack_mark(unsigned n) __attribute__((weak));   /* (the pack: a shot of the next present) */
+    if (hle_pack_mark) hle_pack_mark(n);
+}
 uint16_t hle_plat_pad_read(uint8_t sticks[4])
 {
     hle_vita_pad_reads++;
+    if (mark_opt > 0) mark_take();
     double t = (double)hle_vtime / EE_HZ;
     uint16_t m;
     if (rep) m = rep_timed ? replay_timed_read(sticks) : replay_read(sticks);
@@ -588,6 +620,7 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
         (*i)++;
         return 1;
     }
+    if (!strcmp(a, "--mark")) { mark_opt = atoi(v); (*i)++; return 1; }
     if (!strcmp(a, "--ffwdtoggle")) { ffwd_toggle = atoi(v) != 0; (*i)++; return 1; }
     if (!strcmp(a, "--ffwdkey")) { snprintf(ffwd_key_name, sizeof ffwd_key_name, "%s", v); (*i)++; return 1; }
     if (!strcmp(a, "--invert-rs")) { invert_rs = atoi(v) & 3; (*i)++; return 1; }
@@ -613,6 +646,19 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
 int hle_vita_pad_setup(void)
 {
     if (rec_name[0] && rec_session != 0) { rec_session = 1; session_start(); }
+    if (mark_opt < 0) mark_opt = 0;                       /* (debug switch: off unless asked; --mark 1 in play args) */
+    {   /* --rtrec 1 (or auto): the --rtclock jumps beside the input recording: <recording without .txt>.rt */
+        const char *rn = hle_rtlog_name();
+        if (rn && (!strcmp(rn, "1") || !strcmp(rn, "auto"))) {
+            char b[220];
+            snprintf(b, sizeof b, "%s", rec_name[0] ? rec_name : "rtrec.txt");
+            size_t l = strlen(b);
+            if (l > 4 && !strcmp(b + l - 4, ".txt")) b[l - 4] = 0;
+            strcat(b, ".rt");
+            hle_rtlog_set_rec(b);
+        }
+    }
+    if (mark_opt > 0) LOG("pad: --mark %d: two fingers on the picture = a MARK (log, input recording, --rtrec, shot)\n", mark_opt);
     if (rep_name[0]) {
         replay_load();
         if (rep) in_mode = IN_SCRIPT;                 /* (the Vita's controls off; no --pad presses either) */
