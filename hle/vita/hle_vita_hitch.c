@@ -204,7 +204,7 @@ static int hitch_main(SceSize args, void *argp)
             flush_blk();
         } else if (stall && emitted && !mid && (us - prog_us) >= 2000000u) {
             mid = 1;
-            put("HITCH still stalled at %u ms: ", (unsigned)((us - prog_us) / 1000u));
+            put("HITCH still stalled at %u ms\n", (unsigned)((us - prog_us) / 1000u));
             state_lines(where, (uint32_t)((us - where_us) / 1000u));
             who((uint32_t)((us - prog_us) / 1000u), run0);
             acts(&s0);
