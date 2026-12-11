@@ -256,7 +256,14 @@ static uint16_t replay_read(uint8_t sticks[4])
     return m;
 }
 
+static uint16_t pad_read_(uint8_t sticks[4]);
 uint16_t hle_plat_pad_read(uint8_t sticks[4])
+{
+    uint16_t m = pad_read_(sticks);
+    hle_ffwd_pad();                                         /* (--ffwd: the key's state at this read; hle_bootpace.h) */
+    return m;
+}
+static uint16_t pad_read_(uint8_t sticks[4])
 {
     double t = (double)hle_vtime / EE_HZ;
     if (n_pokes) pokes_apply(t);

@@ -141,7 +141,7 @@ const char *hle_rtlog_dir;
 void (*hle_rtlog_on_mark)(unsigned n, uint64_t frame);
 static char rl_name[256];
 static int rl_want, rl_opened;                          /* 1 rec, 2 play (from the options); the file opened */
-static FILE *rl_f;
+static FILE *rl_f, *rl_ff;                              /* (rl_ff: the FFWD records' own handle) */
 static uint64_t rl_vbase, rl_fbase, rl_last_ck_frame;   /* the last JUMP's end vtime; the last CHECK / MARK frame */
 static uint64_t rl_n_jump, rl_n_check, rl_n_mark, rl_bad, rl_flush_frame, rl_late, rl_maxdrift_us;
 static int rl_next_type = -1, rl_eof, rl_fmt;            /* playing: the next record; the file format (2 / 3) */
@@ -182,6 +182,11 @@ static void rl_read_next(void)
     rl_next_type = -1;
     if (rl_eof || !get_v(&t)) { rl_eof = 1; return; }
     int ty = (int)(t & 3);
+    while (ty == 3 && (t >> 2) == 1) {                  /* (FFWD records: the second reader's, hle_ffwd_pad) */
+        uint64_t r_, h_;
+        if (!get_v(&r_) || !get_v(&h_) || !get_v(&t)) { rl_eof = 1; return; }
+        ty = (int)(t & 3);
+    }
     if (ty == 3 || !get_v(&x)) { rl_eof = 1; return; }
     if (ty == 0 && rl_fmt == 3) { rl_fbase += t >> 2; rl_next_a = rl_fbase; rl_vbase += x; rl_next_b = rl_vbase; }   /* F, target */
     else if (ty == 0) { rl_next_a = rl_vbase + (t >> 2); rl_next_b = x; }     /* P, c */
@@ -220,6 +225,10 @@ static void rtlog_open(void)
             fclose(rl_f); rl_f = NULL; return;
         }
         rl_fmt = fmt;
+        if ((rl_ff = fopen(path, "rb"))) {               /* (the FFWD records: read by hle_ffwd_pad, at pad reads) */
+            setvbuf(rl_ff, NULL, _IOFBF, 4096);
+            while (fgets(line, sizeof line, rl_ff) && strcmp(line, "#end\n")) ;
+        }
         hle_rtlog_mode = 2;
         rl_read_next();
         LOG("rtlog: --rtplay: the --rtclock jumps come from %s (no clock read)\n", path);
@@ -292,6 +301,60 @@ static void rtlog_play(void)
                 (unsigned long long)rl_n_mark);
     }
     rtlog_play_jump = c;
+}
+/* fast-forward key (hle_bootpace.h hle_ffwd_pad) */
+static uint64_t ff_reads, ff_next_read = ~0ull, ff_n;
+static int ff_next_held, ff_last_rec;
+#define FFK_MAX 32
+static struct { uint64_t f0, f1; } ffk_at[FFK_MAX];
+static int n_ffk_at;
+static void ff_read_next(void)                         /* playing: the next FFWD record of the second handle */
+{
+    ff_next_read = ~0ull;
+    if (!rl_ff) return;
+    for (;;) {
+        uint64_t t, a, b;
+        int c = 0;
+        FILE *keep = rl_f;
+        rl_f = rl_ff;                                   /* (get_v reads rl_f) */
+        if (!get_v(&t)) c = -1;
+        else if ((t & 3) == 3 && (t >> 2) == 1) c = get_v(&a) && get_v(&b) ? 1 : -1;
+        else if ((t & 3) == 3) c = -1;                  /* END */
+        else c = get_v(&a) ? 0 : -1;                    /* (another record: one field) */
+        rl_f = keep;
+        if (c < 0) { fclose(rl_ff); rl_ff = NULL; return; }
+        if (c == 1) { ff_next_read = a; ff_next_held = (int)b; return; }
+    }
+}
+void hle_ffwd_pad(void)
+{
+    ff_reads++;
+    if (n_ffk_at) {                                     /* --ffwd-key-at: the scripted key */
+        int h = 0;
+        for (int k = 0; k < n_ffk_at; k++)
+            if (hle_frame >= ffk_at[k].f0 && hle_frame < ffk_at[k].f1) h = 1;
+        hle_ffwd_held = h;
+    }
+    if (__builtin_expect(rl_want && !rl_opened, 0)) rtlog_open();
+    if (hle_rtlog_mode == 2) {
+        static int primed;
+        if (!primed) { primed = 1; ff_read_next(); }
+        while (ff_next_read <= ff_reads) {
+            hle_ffwd_held = ff_next_held;
+            ff_n++;
+            LOG("RTPLAY FFWD %s at pad read %llu (frame %llu)\n", ff_next_held ? "on" : "off",
+                (unsigned long long)ff_reads, (unsigned long long)hle_frame);
+            ff_read_next();
+        }
+    } else if (hle_rtlog_mode == 1 && hle_ffwd_held != ff_last_rec) {
+        ff_last_rec = hle_ffwd_held;
+        put_v(1u << 2 | 3);
+        put_v(ff_reads);
+        put_v((uint64_t)hle_ffwd_held);
+        ff_n++;
+        LOG("rtlog: FFWD %s at pad read %llu (frame %llu)\n", hle_ffwd_held ? "on" : "off",
+            (unsigned long long)ff_reads, (unsigned long long)hle_frame);
+    }
 }
 /* --rtclock 2: the idle-point catch-up (hle_sched.c rtidle). Returns the absolute vtime to advance to, 0 = none. */
 static uint64_t rl_idle_n, rl_idle_late;
@@ -370,6 +433,8 @@ void hle_rtlog_close(void)
             "drift, max %llu us), %llu marks\n", (unsigned long long)hle_frame, (unsigned long long)rl_n_jump,
             (unsigned long long)rl_late, (unsigned long long)rl_n_check, (unsigned long long)rl_bad,
             (unsigned long long)rl_maxdrift_us, (unsigned long long)rl_n_mark);
+    if (ff_n) LOG("rtlog: %llu fast-forward changes %s\n", (unsigned long long)ff_n, hle_rtlog_mode == 1 ? "recorded" : "replayed");
+    if (rl_ff) { fclose(rl_ff); rl_ff = NULL; }
     fclose(rl_f);
     rl_f = NULL;
     hle_rtlog_mode = 0;
@@ -483,6 +548,15 @@ int hle_ffwd_arg(int argc, char **argv, int *i)
             int n = 0;
             if (sscanf(s, "%llu-%llu%n", &f0, &f1, &n) != 2) break;
             ffwd_at[n_ffwd_at].f0 = f0, ffwd_at[n_ffwd_at].f1 = f1, n_ffwd_at++;
+            s += n;
+            if (*s == ',') s++;
+        }
+    } else if (!strcmp(a, "--ffwd-key-at")) {
+        for (const char *s = v; *s && n_ffk_at < FFK_MAX;) {
+            unsigned long long f0, f1;
+            int n = 0;
+            if (sscanf(s, "%llu-%llu%n", &f0, &f1, &n) != 2) break;
+            ffk_at[n_ffk_at].f0 = f0, ffk_at[n_ffk_at].f1 = f1, n_ffk_at++;
             s += n;
             if (*s == ',') s++;
         }

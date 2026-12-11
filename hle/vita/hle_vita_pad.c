@@ -322,7 +322,7 @@ static uint16_t live_read(uint8_t sticks[4])
                 ff_logged++;
                 LOG("pad: fast-forward %s (frame %llu)\n", ff ? "held" : "released", (unsigned long long)hle_frame);
             }
-            hle_ffwd_held = ff;
+            if (hle_rtlog_mode != 2) hle_ffwd_held = ff;   /* (--rtplay: the recording's state, hle_ffwd_pad) */
         }
         static uint16_t last;
         static unsigned logged;
@@ -603,6 +603,14 @@ uint16_t hle_plat_pad_read(uint8_t sticks[4])
     else if (in_mode == IN_SCRIPT || (in_mode == IN_MIX && t < script_end)) m = script_read(t, sticks);
     else m = live_read(sticks);
     rec_put(m, sticks);
+    hle_ffwd_pad();                                           /* (--ffwd: --rtrec records / --rtplay forces the key) */
+    {   /* the fast-forward state changes as comments in the input recording (old readers skip them) */
+        static int ff_last;
+        if (rec_f && hle_ffwd_held != ff_last)
+            fprintf(rec_f, "# FFWD %s read %u frame %llu vtime %llu\n", hle_ffwd_held ? "on" : "off", hle_vita_pad_reads,
+                    (unsigned long long)hle_frame, (unsigned long long)hle_vtime);
+        ff_last = hle_ffwd_held;
+    }
     return m;
 }
 

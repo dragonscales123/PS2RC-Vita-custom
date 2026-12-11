@@ -70,7 +70,12 @@ void hle_rtlog_set_rec(const char *name);     /* the platform: record to this na
 const char *hle_rtlog_name(void);             /* the file's name as given (NULL when off) */
 void hle_rtlog_mark(unsigned n);              /* recording: a MARK record now (game thread; flushes the file) */
 extern void (*hle_rtlog_on_mark)(unsigned n, uint64_t frame);   /* playing: called when a recorded MARK is reached */
-void hle_rtlog_close(void);                   /* end of run (hle_rtclock_report) */
+void hle_rtlog_close(void);
+/* the platform, at the end of every pad read (game thread): the fast-forward key's state. --ffwd-key-at F0-F1,...
+ * (test) holds the key at the reads inside those VBlank ranges (a scripted key, unlike --ffwd-at, which acts in the
+ * pack's step choice); --rtrec writes each change of hle_ffwd_held (FFWD record: the pad read's number, the state);
+ * --rtplay sets hle_ffwd_held from those records at the same reads (the key is not read). */
+void hle_ffwd_pad(void);                   /* end of run (hle_rtclock_report) */
 
 /* --ffwd N (core, host and Vita; default 0 = off): hold-to-fast-forward. The core only says WHEN: while the platform's
  * fast-forward key is held (Vita: --ffwdkey SRC, hle_vita_pad.c; the key is then no longer a game button) or inside a
