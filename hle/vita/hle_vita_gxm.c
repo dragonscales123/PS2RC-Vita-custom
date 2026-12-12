@@ -235,6 +235,18 @@ static SceGxmProgram *shc_load(uint64_t h)
     if (us >= 20000 && shc_slow++ < 32) LOG("GXM shc %016llx: slow load from %s, %u ms\n", (unsigned long long)h, src, us / 1000);
     return p;
 }
+int hle_gxm_bg_save;                               /* (background saves: 0 via a temp file and a rename, 1 straight to the
+                                                      name - a torn file fails shc_check and is compiled again - 2 none) */
+static void shc_save_direct(uint64_t h, const SceGxmProgram *p, uint32_t size)
+{
+    if (!shc_dir_made) { sceIoMkdir(SHC_DIR, 0777); shc_dir_made = 1; }
+    char path[256];
+    shc_path(path, sizeof path, h);
+    SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+    if (fd < 0) return;
+    if (sceIoWrite(fd, p, size) == (int)size) shc_saved++;
+    sceIoClose(fd);
+}
 static void shc_save(uint64_t h, const SceGxmProgram *p, uint32_t size)
 {
     if (!shc_dir_made) { sceIoMkdir(SHC_DIR, 0777); shc_dir_made = 1; }
@@ -333,7 +345,8 @@ static int bg_main(SceSize args, void *argp)
             if (p) {
                 uint32_t psz = sceGxmProgramGetSize(p);
                 bg[i].size = psz >= 32 && psz <= size ? psz : size;
-                shc_save(bg[i].h, p, bg[i].size);      /* (the card write here too: off the caller's thread) */
+                if (hle_gxm_bg_save == 1) shc_save_direct(bg[i].h, p, bg[i].size);   /* (the card write here too: off the caller's thread) */
+                else if (!hle_gxm_bg_save) shc_save(bg[i].h, p, bg[i].size);
             }
             bg[i].prog = p;
             bg[i].ms = (uint32_t)((sceKernelGetProcessTimeWide() - t0) / 1000);
@@ -371,7 +384,7 @@ SceGxmProgram *hle_gxm_compile_async(const char *src, int fragment, const char *
         if (st < 3) { *pending = 1; return NULL; }
         __sync_synchronize();
         SceGxmProgram *p = bg[i].prog;
-        if (st == 3) { shc_compiled++; shc_saved++; shc_bg++; if (bg[i].ms > shc_bg_max_ms) shc_bg_max_ms = bg[i].ms;
+        if (st == 3) { shc_compiled++; shc_bg++; if (bg[i].ms > shc_bg_max_ms) shc_bg_max_ms = bg[i].ms;
                        LOG("GXM shc %016llx compiled (background, %u ms)\n", (unsigned long long)h, bg[i].ms); }
         else { shc_failed++; shc_bgfail++; LOG("GXM: the %s shader (%s) did not compile (background)\n", what,
                                                fragment ? "fragment" : "vertex"); }

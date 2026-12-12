@@ -45,7 +45,7 @@ void hle_gxm_shader_stats(void);                  /* the shader cache's line in 
    hle_gxm_compile_busy: background compiles queued or running */
 SceGxmProgram *hle_gxm_compile_async(const char *src, int fragment, const char *what, int *pending);
 int hle_gxm_compile_busy(void);
-extern int hle_gxm_bg_prio, hle_gxm_bg_mask, hle_gxm_bg_stack_kb, hle_gxm_bg_nocache;
+extern int hle_gxm_bg_prio, hle_gxm_bg_mask, hle_gxm_bg_stack_kb, hle_gxm_bg_nocache, hle_gxm_bg_save;
 /* a pack's warm-up tool run (--shcwarm): src compiled into the card's cache unless a cache holds it; the program is
    not registered nor kept. 1 compiled, 0 already cached, -1 failed */
 int hle_gxm_warm(const char *src, int fragment, const char *what);
