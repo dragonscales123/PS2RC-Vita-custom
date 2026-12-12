@@ -516,7 +516,7 @@ static void status_update(int final)
     uint64_t q4 = sceKernelGetProcessTimeWide();
     if (lite < 2 || final || upd_n % 5 == 0) hle_plat_log_flush();   /* a crash loses at most a second of log (x_statlite 2: 5 s) */
     uint64_t q5 = sceKernelGetProcessTimeWide();
-    { extern void hle_vita_input_flush(void); hle_vita_input_flush(); }   /* --record-input likewise */
+    { extern void hle_vita_input_flush(int final); hle_vita_input_flush(final); }   /* --record-input: asks the game thread (final: now) */
     sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);   /* no dimming or auto-sleep during a run */
     uint64_t q6 = sceKernelGetProcessTimeWide();
     su_t[0] += q1 - q0; su_t[1] += q2 - q1; su_t[2] += q3 - q2; su_t[3] += q4 - q3; su_t[4] += q5 - q4; su_t[5] += q6 - q5;

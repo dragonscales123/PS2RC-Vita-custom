@@ -344,7 +344,18 @@ static FILE *rec_f;                                           /* --record-input 
 static char rec_name[200];
 static int rec_session = -1;                                  /* --record-session: -1 default (on with --record-input) */
 static char rec_args[8192], rec_card[128];                    /* header: the args line, the card folder's name */
-void hle_vita_input_flush(void) { if (rec_f) fflush(rec_f); }   /* once a second (hle_vita.c) and at the end */
+/* the recording is written by the game thread (rec_put, the MARK / FFWD comments); the once-a-second flush comes from
+   the status update, which runs on its own thread under --statthread (the default): an fflush there raced the game
+   thread's fprintf on the same FILE (newlib's FILE is not locked here) and wrote buffer contents twice / at the wrong
+   offset (lane MARK1: 14 damaged places in a 75-minute session, one of them read as every button held). So the status
+   thread only asks; the game thread flushes at its next pad read. final (hle_plat_exit, on the game thread): now. */
+static volatile int rec_flush_req;
+void hle_vita_input_flush(int final)
+{
+    if (!rec_f) return;
+    if (final) { fflush(rec_f); rec_flush_req = 0; }
+    else rec_flush_req = 1;
+}
 const char *hle_vita_input_file(void) { return rec_f ? rec_name : NULL; }   /* the recording (--netlog sends it) */
 void hle_vita_pad_set_args(const char *line) { snprintf(rec_args, sizeof rec_args, "%s", line); }
 
@@ -493,6 +504,7 @@ static void rec_put(uint16_t m, const uint8_t st[4])
             for (size_t o = 0; o < strlen(ra); o += 100) fprintf(rec_f, "# args: %.100s\n", ra + o);
         }
     }
+    if (rec_flush_req) { rec_flush_req = 0; fflush(rec_f); }   /* (the status update's request: on this thread) */
     if (any && m == lm && !memcmp(st, ls, 4)) return;
     any = 1; lm = m; memcpy(ls, st, 4);
     fprintf(rec_f, "%u %llu %04x %02x %02x %02x %02x\n", hle_vita_pad_reads, (unsigned long long)hle_vtime, m, st[0],
