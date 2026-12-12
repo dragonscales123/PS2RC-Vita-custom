@@ -7,6 +7,7 @@
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <stdio.h>
@@ -116,15 +117,25 @@ static void shark_log(const char *msg, shark_log_level level, int line)
    compiled by the Vita's compiler on a test device, packed into the VPK by the build scripts), so a fresh install
    compiles nothing it ships. The name is the hash of the whole source as compiled (and SHC_TAG, vertex / fragment),
    so a changed source (a switch that edits it, e.g. --seamcen) has another name and a stale file can never load.
-   Every program NOT found in app0: is logged once ("GXM shc <hash> ux0|compiled"): the list to harvest. */
+   Every program NOT found in app0: is logged once ("GXM shc <hash> ux0|compiled"): the list to harvest.
+   Shipped pack (lane SHADERS 2026-12-11): app0:shaders.pak, when present, is looked in before app0:shaders/ - one file,
+   opened once, its index (sorted hashes) read at the first lookup, each program one read at its offset: no file open
+   per program (in-game opens of app0: files measured 114-229 ms each, against 4 ms at boot). Format (little-endian):
+   "SHCP", version 1, count, then count x {hash u64, offset u32, size u32} sorted by hash, then the programs.
+   Background compiles (hle_gxm_compile_async): a program found nowhere is compiled on a low-priority thread while the
+   caller draws without it; the next call with the same source takes it. One compiler, one lock: every compile (this
+   thread's or the worker's) holds shc_lock. */
 #ifndef VITA_DATA_DIR
 #define VITA_DATA_DIR "ux0:data/ps2rc/" HLE_PACK_NAME
 #endif
 #define SHC_DIR VITA_DATA_DIR "/shaders"
 #define SHC_APP "app0:shaders"                      /* (the shipped cache, read-only) */
+#define SHC_PAK "app0:shaders.pak"                  /* (the shipped cache as one file; looked in first) */
 #define SHC_TAG "shc1"                              /* (in the hash: a new tag disowns the old files) */
-static unsigned shc_loaded, shc_saved, shc_bad, shc_compiled, shc_failed, shc_app;
+static unsigned shc_loaded, shc_saved, shc_bad, shc_compiled, shc_failed, shc_app, shc_pak, shc_bg, shc_bgfail;
+static unsigned shc_slow, shc_load_max_us, shc_bg_max_ms;
 static int shc_dir_made;
+static SceUID shc_lock = -1;                       /* (the compiler: one caller at a time) */
 static uint64_t shc_hash(const char *src, int fragment)
 {
     uint64_t h = 0xcbf29ce484222325ull;
@@ -138,6 +149,20 @@ static void shc_path_in(char *path, size_t n, const char *dir, uint64_t h)
     snprintf(path, n, "%s/%016llx.gxp", dir, (unsigned long long)h);
 }
 static void shc_path(char *path, size_t n, uint64_t h) { shc_path_in(path, n, SHC_DIR, h); }
+/* a program's bytes (n of them, malloc'd) checked as a whole program; NULL (freed) when not */
+static SceGxmProgram *shc_check(SceGxmProgram *p, long n, size_t got, const char *where)
+{
+    uint32_t psz = 0;
+    int chk = 0;
+    if (p && got == (size_t)n) {                     /* (the compiler's output can be longer than the program) */
+        psz = sceGxmProgramGetSize(p);
+        if (psz >= 32 && psz <= (uint32_t)n && (chk = sceGxmProgramCheck(p)) >= 0) return p;
+    }
+    free(p);
+    if (shc_bad++ < 4) LOG("GXM: shader cache file %s is not a whole program (file %ld bytes, read %u, program size %u, "
+                           "check %08x): compiled again\n", where, n, (unsigned)got, (unsigned)psz, (unsigned)chk);
+    return NULL;
+}
 static SceGxmProgram *shc_load_in(const char *dir, uint64_t h)
 {
     char path[256];
@@ -147,26 +172,67 @@ static SceGxmProgram *shc_load_in(const char *dir, uint64_t h)
     SceGxmProgram *p = NULL;
     long n = (fseek(f, 0, SEEK_END) == 0) ? ftell(f) : -1;
     size_t got = 0;
-    uint32_t psz = 0;
-    int chk = 0;
     if (n >= 32 && n <= (1 << 20) && fseek(f, 0, SEEK_SET) == 0 && (p = malloc((size_t)n)))
         got = fread(p, 1, (size_t)n, f);
     fclose(f);
-    if (p && got == (size_t)n) {                     /* (the compiler's output can be longer than the program) */
-        psz = sceGxmProgramGetSize(p);
-        if (psz >= 32 && psz <= (uint32_t)n && (chk = sceGxmProgramCheck(p)) >= 0) return p;
+    return shc_check(p, n, got, path);
+}
+/* the shipped pack: -1 not looked at yet, 0 none, 1 open */
+static int pak_st = -1;
+static SceUID pak_fd = -1;
+static uint32_t pak_n;
+static uint64_t *pak_ix;                           /* (pak_n x {hash, offset | size << 32}) */
+static void pak_open(void)
+{
+    pak_st = 0;
+    SceInt64 t0 = sceKernelGetProcessTimeWide();
+    SceUID fd = sceIoOpen(SHC_PAK, SCE_O_RDONLY, 0);
+    if (fd < 0) return;
+    uint32_t hd[3];
+    if (sceIoRead(fd, hd, sizeof hd) != (int)sizeof hd || memcmp(hd, "SHCP", 4) || hd[1] != 1 || hd[2] > (1u << 20) ||
+        !(pak_ix = malloc((size_t)hd[2] * 16u)) || sceIoRead(fd, pak_ix, hd[2] * 16u) != (int)(hd[2] * 16u)) {
+        LOG("GXM: %s is not a shader pack (version 1): not used\n", SHC_PAK);
+        free(pak_ix); pak_ix = NULL; sceIoClose(fd);
+        return;
     }
-    free(p);
-    if (shc_bad++ < 4) LOG("GXM: shader cache file %s is not a whole program (file %ld bytes, read %u, program size %u, "
-                           "check %08x): compiled again\n", path, n, (unsigned)got, (unsigned)psz, (unsigned)chk);
-    return NULL;
+    pak_fd = fd; pak_n = hd[2]; pak_st = 1;
+    LOG("GXM shader pack: %u programs in %s (index %u KB, read in %llu ms)\n", pak_n, SHC_PAK, (pak_n * 16u) >> 10,
+        (unsigned long long)((sceKernelGetProcessTimeWide() - t0) / 1000));
+}
+static SceGxmProgram *pak_load(uint64_t h)
+{
+    if (pak_st < 0) pak_open();
+    if (pak_st <= 0) return NULL;
+    uint32_t lo = 0, hi = pak_n;
+    while (lo < hi) {
+        uint32_t m = (lo + hi) / 2;
+        if (pak_ix[2 * m] < h) lo = m + 1; else hi = m;
+    }
+    if (lo >= pak_n || pak_ix[2 * lo] != h) return NULL;
+    uint32_t off = (uint32_t)pak_ix[2 * lo + 1], n = (uint32_t)(pak_ix[2 * lo + 1] >> 32);
+    if (n < 32 || n > (1u << 20)) return NULL;
+    SceGxmProgram *p = malloc(n);
+    if (!p) return NULL;
+    int got = sceIoPread(pak_fd, p, n, (SceOff)off);
+    char where[64];
+    snprintf(where, sizeof where, "%s@%u", SHC_PAK, off);
+    return shc_check(p, n, got > 0 ? (size_t)got : 0, where);
 }
 static SceGxmProgram *shc_load(uint64_t h)
 {
-    SceGxmProgram *p = shc_load_in(SHC_APP, h);
-    if (p) { shc_app++; shc_loaded++; return p; }
-    p = shc_load_in(SHC_DIR, h);
-    if (p) { shc_loaded++; LOG("GXM shc %016llx ux0\n", (unsigned long long)h); }
+    SceInt64 t0 = sceKernelGetProcessTimeWide();
+    const char *src = "pak";
+    SceGxmProgram *p = pak_load(h);
+    if (p) shc_pak++;
+    else if ((p = shc_load_in(SHC_APP, h))) src = "app0";
+    else if ((p = shc_load_in(SHC_DIR, h))) src = "ux0";
+    unsigned us = (unsigned)(sceKernelGetProcessTimeWide() - t0);
+    if (us > shc_load_max_us) shc_load_max_us = us;
+    if (!p) return NULL;
+    if (src[0] != 'u') shc_app++;
+    shc_loaded++;
+    if (src[0] == 'u') LOG("GXM shc %016llx ux0\n", (unsigned long long)h);
+    if (us >= 20000 && shc_slow++ < 32) LOG("GXM shc %016llx: slow load from %s, %u ms\n", (unsigned long long)h, src, us / 1000);
     return p;
 }
 static void shc_save(uint64_t h, const SceGxmProgram *p, uint32_t size)
@@ -191,13 +257,29 @@ static void shc_save(uint64_t h, const SceGxmProgram *p, uint32_t size)
    is not compiled again). */
 static SceGxmProgram *compile_now(const char *src, int fragment, uint32_t *out_size)
 {
+    if (shc_lock >= 0) sceKernelLockMutex(shc_lock, 1, NULL);
     uint32_t size = (uint32_t)strlen(src);           /* in: the source length; out: the program size */
     SceGxmProgram *p = shark_compile_shader_extended(src, &size, fragment ? SHARK_FRAGMENT_SHADER : SHARK_VERTEX_SHADER,
                                                      SHARK_OPT_DEFAULT, 0, 0, 0);
     SceGxmProgram *copy = p && size ? malloc(size) : NULL;
     if (copy) memcpy(copy, p, size);
     shark_clear_output();
+    if (shc_lock >= 0) sceKernelUnlockMutex(shc_lock, 1);
     *out_size = size;
+    return copy;
+}
+/* compiled now and saved to the card (the caller's thread); NULL: failed (logged) */
+static SceGxmProgram *compile_save(uint64_t h, const char *src, int fragment, const char *what, const char *how)
+{
+    uint32_t size = 0;
+    SceGxmProgram *copy = compile_now(src, fragment, &size);
+    if (copy) {
+        shc_compiled++;
+        uint32_t psz = sceGxmProgramGetSize(copy);
+        shc_save(h, copy, psz >= 32 && psz <= size ? psz : size);
+        LOG("GXM shc %016llx compiled%s\n", (unsigned long long)h, how);
+    }
+    else { shc_failed++; LOG("GXM: the %s shader (%s) did not compile\n", what, fragment ? "fragment" : "vertex"); }
     return copy;
 }
 
@@ -206,15 +288,7 @@ static SceGxmProgram *gxm_compile_(const char *src, int fragment, const char *wh
     uint64_t h = shc_hash(src, fragment);
     SceGxmProgram *copy = shc_load(h);
     if (copy) return copy;
-    uint32_t size = 0;
-    copy = compile_now(src, fragment, &size);
-    if (copy) {
-        shc_compiled++;
-        uint32_t psz = sceGxmProgramGetSize(copy);
-        shc_save(h, copy, psz >= 32 && psz <= size ? psz : size);
-        LOG("GXM shc %016llx compiled\n", (unsigned long long)h);
-    }
-    else { shc_failed++; LOG("GXM: the %s shader (%s) did not compile\n", what, fragment ? "fragment" : "vertex"); }
+    copy = compile_save(h, src, fragment, what, "");
     hle_plat_log_flush();
     return copy;
 }
@@ -227,10 +301,132 @@ SceGxmProgram *hle_gxm_compile(const char *src, int fragment, const char *what)
     return r;
 }
 
+/* ---- background compiles: a small table of jobs, one worker thread (made at the first job) */
+#define BG_N 64
+typedef struct {
+    volatile int st;                               /* 0 free, 1 queued, 2 compiling, 3 done, 4 failed */
+    int fragment;
+    uint64_t h;
+    char *src;
+    SceGxmProgram *prog;
+    uint32_t size, ms;
+    const char *what;
+} BgJob;
+static BgJob bg[BG_N];
+static SceUID bg_sema = -1, bg_th = -1;
+int hle_gxm_bg_prio = 0x10000120;                  /* (below every pipeline thread and the status thread) */
+int hle_gxm_bg_mask = SCE_KERNEL_CPU_MASK_USER_ALL;
+int hle_gxm_bg_stack_kb = 1024;
+int hle_gxm_bg_nocache;                            /* (debug: the background path ignores the caches - every program it is
+                                                      asked for compiles there; a test of that path) */
+static int bg_main(SceSize args, void *argp)
+{
+    (void)args; (void)argp;
+    for (;;) {
+        sceKernelWaitSema(bg_sema, 1, NULL);
+        for (int i = 0; i < BG_N; i++) {
+            if (bg[i].st != 1) continue;
+            bg[i].st = 2;
+            SceInt64 t0 = sceKernelGetProcessTimeWide();
+            uint32_t size = 0;
+            SceGxmProgram *p = compile_now(bg[i].src, bg[i].fragment, &size);
+            if (p) {
+                uint32_t psz = sceGxmProgramGetSize(p);
+                bg[i].size = psz >= 32 && psz <= size ? psz : size;
+                shc_save(bg[i].h, p, bg[i].size);      /* (the card write here too: off the caller's thread) */
+            }
+            bg[i].prog = p;
+            bg[i].ms = (uint32_t)((sceKernelGetProcessTimeWide() - t0) / 1000);
+            __sync_synchronize();
+            bg[i].st = p ? 3 : 4;
+        }
+    }
+    return 0;
+}
+static int bg_start(void)
+{
+    if (bg_th >= 0) return 1;
+    if (bg_th == -2) return 0;
+    bg_sema = sceKernelCreateSema("ps2rc_shcbg", 0, 0, 1 << 20, NULL);
+    bg_th = bg_sema >= 0 ? sceKernelCreateThread("ps2rc_shcbg", bg_main, hle_gxm_bg_prio, hle_gxm_bg_stack_kb << 10, 0,
+                                                 hle_gxm_bg_mask, NULL) : -1;
+    if (bg_th < 0 || sceKernelStartThread(bg_th, 0, NULL) < 0) {
+        LOG("GXM: the background shader compile thread did not start (%08x): compiles stay on the caller's thread\n",
+            (unsigned)bg_th);
+        bg_th = -2;
+        return 0;
+    }
+    { extern void hle_vita_thr_note(const char *, SceUID) __attribute__((weak)); if (hle_vita_thr_note) hle_vita_thr_note("shcbg", bg_th); }
+    LOG("GXM: background shader compiles on (priority %08x, mask %05x, stack %d KB)\n", (unsigned)hle_gxm_bg_prio,
+        (unsigned)hle_gxm_bg_mask, hle_gxm_bg_stack_kb);
+    return 1;
+}
+SceGxmProgram *hle_gxm_compile_async(const char *src, int fragment, const char *what, int *pending)
+{
+    *pending = 0;
+    uint64_t h = shc_hash(src, fragment);
+    for (int i = 0; i < BG_N; i++) {
+        if (!bg[i].st || bg[i].h != h || bg[i].fragment != fragment) continue;
+        int st = bg[i].st;
+        if (st < 3) { *pending = 1; return NULL; }
+        __sync_synchronize();
+        SceGxmProgram *p = bg[i].prog;
+        if (st == 3) { shc_compiled++; shc_saved++; shc_bg++; if (bg[i].ms > shc_bg_max_ms) shc_bg_max_ms = bg[i].ms;
+                       LOG("GXM shc %016llx compiled (background, %u ms)\n", (unsigned long long)h, bg[i].ms); }
+        else { shc_failed++; shc_bgfail++; LOG("GXM: the %s shader (%s) did not compile (background)\n", what,
+                                               fragment ? "fragment" : "vertex"); }
+        free(bg[i].src); bg[i].src = NULL; bg[i].prog = NULL;
+        bg[i].st = 0;
+        return p;
+    }
+    HACT_ENTER(HA_SHADER);                         /* (the cache read only, unless the compile stays here) */
+    SceGxmProgram *p = hle_gxm_bg_nocache ? NULL : shc_load(h);
+    if (!p) {
+        int k = -1;
+        if (bg_start()) for (int i = 0; i < BG_N && k < 0; i++) if (!bg[i].st) k = i;
+        char *s = k >= 0 ? strdup(src) : NULL;
+        if (s) {
+            bg[k].h = h; bg[k].fragment = fragment; bg[k].src = s; bg[k].what = what; bg[k].prog = NULL;
+            __sync_synchronize();
+            bg[k].st = 1;
+            sceKernelSignalSema(bg_sema, 1);
+            *pending = 1;
+        } else {
+            p = compile_save(h, src, fragment, what, "");
+            hle_plat_log_flush();
+        }
+    }
+    HACT_LEAVE(HA_SHADER);
+    return p;
+}
+int hle_gxm_compile_busy(void)
+{
+    int n = 0;
+    for (int i = 0; i < BG_N; i++) n += bg[i].st == 1 || bg[i].st == 2;
+    return n;
+}
+
+/* --shcwarm (a pack's tool run): src compiled into the card's cache when no cache holds it; not registered, not kept.
+   1 compiled now, 0 already cached, -1 failed */
+int hle_gxm_warm(const char *src, int fragment, const char *what)
+{
+    uint64_t h = shc_hash(src, fragment);
+    SceGxmProgram *p = shc_load(h);
+    if (p) { free(p); return 0; }
+    HACT_ENTER(HA_SHADER);
+    p = compile_save(h, src, fragment, what, " (warm)");
+    HACT_LEAVE(HA_SHADER);
+    hle_plat_log_flush();
+    if (!p) return -1;
+    free(p);
+    return 1;
+}
+
 void hle_gxm_shader_stats(void)
 {
-    LOG("GXM shader cache: loaded %u (shipped %u), compiled %u (saved %u), failed %u, bad files %u\n", shc_loaded, shc_app,
-        shc_compiled, shc_saved, shc_failed, shc_bad);
+    LOG("GXM shader cache: loaded %u (shipped %u, pack %u), compiled %u (saved %u; background %u, failed there %u, longest "
+        "%u ms), failed %u, bad files %u; slowest load %u ms (%u loads >= 20 ms)\n", shc_loaded, shc_app, shc_pak,
+        shc_compiled, shc_saved, shc_bg, shc_bgfail, shc_bg_max_ms, shc_failed, shc_bad, shc_load_max_us / 1000, shc_slow);
 }
 
 SceGxmShaderPatcherId hle_gxm_register(const SceGxmProgram *p)
@@ -383,6 +579,7 @@ int hle_gxm_init(void)
         return 0;
     }
     shark_install_log_cb(shark_log);
+    shc_lock = sceKernelCreateMutex("ps2rc_shark", 0, 0, NULL);   /* (the foreground and background compiles) */
     SceGxmProgram *vs = hle_gxm_compile(blit_vs, 0, "screen"), *fs = hle_gxm_compile(blit_fs, 1, "screen");
     if (!vs || !fs) return 0;
     SceGxmShaderPatcherId vid = hle_gxm_register(vs), fid = hle_gxm_register(fs);
