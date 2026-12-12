@@ -384,6 +384,9 @@ SceGxmProgram *hle_gxm_compile_async(const char *src, int fragment, const char *
     if (!p) {
         int k = -1;
         if (bg_start()) for (int i = 0; i < BG_N && k < 0; i++) if (!bg[i].st) k = i;
+        for (int i = 0; i < BG_N && k < 0 && bg_th >= 0; i++)   /* (full: a finished job nobody came back for gives its slot;
+                                                      its program is on the card, a later call loads it) */
+            if (bg[i].st >= 3) { free(bg[i].prog); free(bg[i].src); bg[i].prog = NULL; bg[i].src = NULL; bg[i].st = 0; k = i; }
         char *s = k >= 0 ? strdup(src) : NULL;
         if (s) {
             bg[k].h = h; bg[k].fragment = fragment; bg[k].src = s; bg[k].what = what; bg[k].prog = NULL;
