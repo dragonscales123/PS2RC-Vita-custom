@@ -235,8 +235,11 @@ static SceGxmProgram *shc_load(uint64_t h)
     if (us >= 20000 && shc_slow++ < 32) LOG("GXM shc %016llx: slow load from %s, %u ms\n", (unsigned long long)h, src, us / 1000);
     return p;
 }
-int hle_gxm_bg_save;                               /* (background saves: 0 via a temp file and a rename, 1 straight to the
-                                                      name - a torn file fails shc_check and is compiled again - 2 none) */
+int hle_gxm_bg_save = 1;                            /* (background saves: 0 via a temp file and a rename, 1 straight to the
+                                                      name - a torn file fails shc_check and is compiled again - 2 none).
+                                                      1 by default: the remove + rename on ux0 held the game's disc reads
+                                                      0.5-1 s (17 HITCHes in a stress run, device 1211-215159; 0 with 1,
+                                                      1211-225051) */
 static void shc_save_direct(uint64_t h, const SceGxmProgram *p, uint32_t size)
 {
     if (!shc_dir_made) { sceIoMkdir(SHC_DIR, 0777); shc_dir_made = 1; }
