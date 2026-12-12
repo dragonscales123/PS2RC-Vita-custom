@@ -314,7 +314,7 @@ typedef struct {
 } BgJob;
 static BgJob bg[BG_N];
 static SceUID bg_sema = -1, bg_th = -1;
-int hle_gxm_bg_prio = 0x10000120;                  /* (below every pipeline thread and the status thread) */
+int hle_gxm_bg_prio = 0x1000011C;                  /* (below every pipeline thread and the status thread 0x10000118; a relative priority past 0x1000011F is refused: 80028023, device 1211-211947) */
 int hle_gxm_bg_mask = SCE_KERNEL_CPU_MASK_USER_ALL;
 int hle_gxm_bg_stack_kb = 1024;
 int hle_gxm_bg_nocache;                            /* (debug: the background path ignores the caches - every program it is
