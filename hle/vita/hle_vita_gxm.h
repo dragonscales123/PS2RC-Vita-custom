@@ -49,6 +49,14 @@ extern int hle_gxm_bg_prio, hle_gxm_bg_mask, hle_gxm_bg_stack_kb, hle_gxm_bg_noc
 /* a pack's warm-up tool run (--shcwarm): src compiled into the card's cache unless a cache holds it; the program is
    not registered nor kept. 1 compiled, 0 already cached, -1 failed */
 int hle_gxm_warm(const char *src, int fragment, const char *what);
+/* a pack's first-start warm-up (recipe): 1 when a cache (app0:shaders.pak, app0:shaders/, the card's cache) holds the
+   program of src, 0 when not - no program read, no compile (the pack's index, else a stat of the file); the programs
+   compiled so far in this run (any path: in place, background, warm-up) */
+int hle_gxm_have(const char *src, int fragment);
+unsigned hle_gxm_compiled_n(void);
+/* the first-start screen (hle_vita.c): line1 / line2 shown in the status text (NULL leaves a line, "" clears it) and the
+   screen presented now, without a game picture (before the game runs: nothing else presents). 1 when START is held */
+int hle_vita_boot_text(const char *line1, const char *line2);
 /* a program registered with the patcher (NULL on failure) */
 SceGxmShaderPatcherId hle_gxm_register(const SceGxmProgram *p);
 /* the shader patcher's fixed heaps (KB). Every program made with the patcher lives there until released; full heaps make

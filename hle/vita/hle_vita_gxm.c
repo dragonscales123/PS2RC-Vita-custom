@@ -441,6 +441,30 @@ int hle_gxm_warm(const char *src, int fragment, const char *what)
     return 1;
 }
 
+/* (recipe: the first-start warm-up's check) */
+int hle_gxm_have(const char *src, int fragment)
+{
+    uint64_t h = shc_hash(src, fragment);
+    if (pak_st < 0) pak_open();
+    if (pak_st > 0) {
+        uint32_t lo = 0, hi = pak_n;
+        while (lo < hi) {
+            uint32_t m = (lo + hi) / 2;
+            if (pak_ix[2 * m] < h) lo = m + 1; else hi = m;
+        }
+        if (lo < pak_n && pak_ix[2 * lo] == h) return 1;
+    }
+    const char *dirs[2] = {SHC_APP, SHC_DIR};
+    for (int k = 0; k < 2; k++) {
+        char path[256];
+        SceIoStat st;
+        shc_path_in(path, sizeof path, dirs[k], h);
+        if (sceIoGetstat(path, &st) >= 0 && st.st_size >= 32) return 1;   /* (a torn file: shc_check compiles it again) */
+    }
+    return 0;
+}
+unsigned hle_gxm_compiled_n(void) { return shc_compiled; }
+
 void hle_gxm_shader_stats(void)
 {
     LOG("GXM shader cache: loaded %u (shipped %u, pack %u), compiled %u (saved %u; background %u, failed there %u, longest "

@@ -351,6 +351,17 @@ static void present(int game)
     } else hle_gxm_present(NULL, 0, 0, 0, 0, NULL, &tex_text[text_cur]);
 }
 
+/* (recipe: a pack's first-start shader warm-up, before the game runs) two lines of the status text, presented now */
+int hle_vita_boot_text(const char *line1, const char *line2)
+{
+    if (line1) fb_text(2, YELLOW, line1);
+    if (line2) fb_text(3, WHITE, line2);
+    text_publish();
+    present(0);
+    SceCtrlData d;
+    return sceCtrlPeekBufferPositive(0, &d, 1) > 0 && (d.buttons & SCE_CTRL_START);
+}
+
 #define ALERT_LINE 7                                          /* the pack's alert lines: 7 .. 7 + ALERT_MAX - 1 */
 #define ALERT_MAX 14
 /* once per real second (from the vblank hook): the status block, and every 10 s a timeline line in the log */

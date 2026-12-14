@@ -132,6 +132,11 @@ copy_dir() {                                           # *.c *.h *.S of a dir an
 }
 copy_dir "$SRC/hle/core"
 for d in $PACK_SOURCES; do copy_dir "$d"; done
+# pack [build] embed = ["SYM=file", ...]: each file linked in as `const unsigned char SYM[]` (its bytes + a NUL) and
+# `const unsigned int SYM_size` (e.g. a list the pack reads at run time); hle/embed_SYM.c rewritten only when it changes
+for e in ${PACK_EMBED:-}; do
+  python3 "$SRC/mk/embed_c.py" "${e#*=}" "${e%%=*}" "$B/hle/embed_${e%%=*}.c" || exit 1
+done
 cp -pu "$SRC/runtime/r5900_rt.c" "$B/hle/"
 cp -pu "$PACK_HOOKS" "$B/hle/hooks.def"                 # the pack's hook list (hle_traces.c includes it)
 if [ "$TARGET" = psp ]; then
