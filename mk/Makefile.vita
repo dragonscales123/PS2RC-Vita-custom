@@ -13,6 +13,9 @@ HLE_O   := $(patsubst hle/%.c,obj/hle/%.o,$(HLE_C))
 HLE_S   := $(sort $(wildcard hle/*.S))
 OBJS     = $(GEN_O) $(HLE_O) $(patsubst hle/%.S,obj/hle/%.o,$(HLE_S))
 ARCH     = -mcpu=cortex-a9 -mfpu=neon -mthumb
+# no build-machine paths in the eboot (debug line tables, __FILE__): $HOME -> /build. Not -fprofile-prefix-map, so
+# PGO profile lookup is unchanged.
+ARCH    += -fdebug-prefix-map=$(HOME)=/build -fmacro-prefix-map=$(HOME)=/build
 FPFLAGS  = -fno-fast-math -fno-math-errno -frounding-math -ffp-contract=off -fno-strict-aliasing
 GEN_OPT ?= -O2
 CFLAGS_GEN = $(GEN_OPT) $(ARCH) -std=gnu11 -w $(FPFLAGS) -Ihle/rt -Igen $(GEN_EXTRA) $(GEN_EE)
