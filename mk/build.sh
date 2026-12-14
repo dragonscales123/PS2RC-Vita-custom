@@ -233,7 +233,7 @@ if [ "$TARGET" = vita ]; then
   # BUILD_ID from the environment (no spaces) replaces it: a reproducible build (no time in the eboot)
   BUILD_ID="${BUILD_ID:-$(date +%m%d-%H%M)_core-$(rev "$SRC")_pack-$(rev "$PACK_DIR")}"   # no spaces: a make variable
   echo "build id: $BUILD_ID"
-  rm -f obj/hle/hle_vita.o                               # its build id define changes every build
+  rm -f obj/hle/hle_vita.o obj/hle/hle_bootpace.o obj/hle/hle_vita_pad.o   # the units that use the build id define (it changes every build)
   # IOP_OPT (env, default empty): extra compiler flags for the IOP units (the runtime and the translated modules), e.g.
   # IOP_OPT="-O3 -marm"; their objects are rebuilt when it changes
   IOP_OBJS=""
