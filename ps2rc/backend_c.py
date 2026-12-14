@@ -138,12 +138,19 @@ VSH_TRAP = frozenset()                                    # guest addresses of t
 #   v5s4ksuh / v5s4ksuhx (batch XM + XV): v5s4ks + ufuse + vsh (+ vshx) - the combined translator batch
 V5_S4KSUH = V5_S4KSH | {"ufuse"}
 V5_S4KSUHX = V5_S4KSHX | {"ufuse"}
+#   mmil       (lane XMMI, lever q128) every MMI instruction runs on the C locals: low half r<n>, upper half h<n>, HI / LO
+#              in hi_<p> / lo_<p> (lever hilo), through the scalar helpers mq_<op> (runtime/r5900_rt.h; a 128-bit
+#              union temporary for the few without one) instead of a store of its registers to the context, the
+#              by-value mmi_<op> on c->r[] and a reload of the result. The context copies follow the q128 rules
+#              (written where the ABI makes them observable). QMTC2 / QMFC2 (lever mloc) are not part of it
+#   v5s4ksuhxm (lane XMMI) v5s4ksuhx + mmil
+V5_S4KSUHXM = V5_S4KSUHX | {"mmil"}
 V5_LEVELS = {"v5s1": V5_S1, "v5s2": V5_S2, "v5s3": V5_S3, "v5s4": V5_S4}  # the variants of the PoC harnesses
 V5_STEPS = dict(V5_LEVELS, v5s3a=V5_S3A, v5s4y1=V5_Y1, v5s4y2=V5_Y2, v5s4y3=V5_Y3,   # + size steps + speed steps
                 v5s4y2r=V5_Y2R, v5s4y3r=V5_Y3R, v5s4y3x=V5_Y3X, v5s4y3rx=V5_Y3RX,        # + return / argument widths
                 v5s4y3rxw=V5_Y3RXW, v5s4y3rxm=V5_Y3RXM, v5s4urx=V5_URX, v5s4ks=V5_S4KS,
                 v5s4ksr=V5_S4KSR, v5s4ksx=V5_S4KSX, v5s4ksrx=V5_S4KSRX, v5s4ksu=V5_S4KSU, v5s4ksh=V5_S4KSH, v5s4kshx=V5_S4KSHX,
-                v5s4ksuh=V5_S4KSUH, v5s4ksuhx=V5_S4KSUHX)                                # + VF write-through, MMI locals
+                v5s4ksuh=V5_S4KSUH, v5s4ksuhx=V5_S4KSUHX, v5s4ksuhxm=V5_S4KSUHXM)                                # + VF write-through, MMI locals
 # lever rlive: driver settings (ps2rc/pipeline/translate.py --rlive) - on: apply to the next emit_units call(s) whose
 #   unit name is in `units` (the driver sets the pack's main unit); full / indirect: guest addresses (see
 #   analysis.retdemand.solve); stats: filled in
@@ -815,7 +822,7 @@ def _mloc_op(op, ext=False):
     return (op.cls == "mmi" and (m in _MLOC_MMI or (ext and m in _MLOCX_MMI))) or         (op.cls == "cop2" and m in ("qmtc2", "qmfc2"))
 
 
-def _q128_ops(f, drop=frozenset(), mloc=False, mlocx=False):
+def _q128_ops(f, drop=frozenset(), mloc=False, mlocx=False, mmil=False):
     """Lever "q128": {address: Op} of the 128-bit instructions that run on C locals (LQ, SQ and the 128-bit move
     idiom paddub/por d,s,zero; lever mloc: also the MMI word shuffles / bitwise ops and QMTC2 / QMFC2 of _mloc_op) and
     the registers whose upper halves then live in h<n> locals."""
@@ -824,7 +831,8 @@ def _q128_ops(f, drop=frozenset(), mloc=False, mlocx=False):
         op = f.op[a]
         if a in drop or op is None:
             continue
-        if op.cls not in ("lq", "sq", "move128") and not (mloc and _mloc_op(op, mlocx)):
+        if op.cls not in ("lq", "sq", "move128") and not (mloc and _mloc_op(op, mlocx)) and \
+                not (mmil and _mmil_op(op)):
             continue
         conv[a] = op
         if op.dst is not None:
@@ -873,6 +881,8 @@ def _q128_stmt(i, op):
         if n == 0:
             return "{ R5900Reg128 q_; q_.d[0] = 0; q_.d[1] = 0; rm_sq(m_, %s, &q_); }" % _mem_addr(o[1])
         return "{ R5900Reg128 q_; q_.d[0] = %s; q_.d[1] = h%d; rm_sq(m_, %s, &q_); }" % (R(n), n, _mem_addr(o[1]))
+    if _v5("mmil") and _mmil_op(op):                     # lever mmil
+        return _mmil_stmt(i, op)
     if op.cls in ("mmi", "cop2"):                        # lever mloc
         return _mloc_stmt(i, op)
     d, s = o[0][1], o[1][1] or o[2][1]                   # move128: paddub/por d, s, zero
@@ -935,6 +945,76 @@ def _mloc_stmt(i, op):
         neg = "~" if m == "pnor" else ""
         nl, nu = "%s(sl_ %s tl_)" % (neg, opx), "%s(su_ %s tu_)" % (neg, opx)
     return "{ %s uint64_t nl_ = %s, nu_ = %s; %s h%d = nu_; }" % (head, nl, nu, W(d, "nl_"), d)
+
+
+# lever mmil: MMI instructions with a scalar local form mq_<op> (runtime/r5900_rt.h); the others of stmt()'s lists run
+# on a union temporary (_MMIL_GEN), the context is never touched
+_MMIL_MQ = frozenset({"pand", "por", "pxor", "pnor", "pcpyld", "pcpyud", "pextlw", "pextuw", "ppacw", "prot3w", "pexew",
+                      "pexcw", "pextlh", "pinteh", "ppach", "pcpyh", "prevh", "pextlb", "pextub", "ppacb", "paddw",
+                      "psubw", "paddh", "psubh", "psubb", "paddsw", "psubsw", "padduw", "pminw", "pmaxw", "pcgtw",
+                      "pceqw", "pminh", "pmaxh", "pcgth", "pabsw", "ppac5", "psllw", "psrlw", "psraw", "psllh",
+                      "psrlh", "psrah", "psllvw", "plzcw", "qfsrv", "pmulth", "pmaddh", "phmadh", "pmultw",
+                      "pmfhl.lh", "pmfhl.sh", "pmthi", "pmtlo", "pmfhi", "pmflo"})
+_MMIL_GEN = frozenset((_MMI3 | _MMI1 | _MMI_SHIFT) - _MMIL_MQ)
+
+
+def _mmil_op(op):
+    """Lever mmil: an MMI instruction that has a local form (a 128-bit register write or read through r<n> / h<n>)."""
+    return op.cls == "mmi" and (op.mnem in _MMIL_MQ or op.mnem in _MMIL_GEN)
+
+
+def _mmil_stmt(i, op):
+    """Lever mmil: the local form of an MMI instruction. Sources are read into temporaries first (the destination may
+    be a source); the result goes to r<d> (W: narrowed or not) and h<d>. HI / LO are the hilo locals (the q128
+    functions are v5 S2+, which always has lever hilo)."""
+    m, o = i.mnem, i.ops
+
+    def lo(n):
+        return R(n)
+
+    def hi(n):
+        return "h%d" % n if n else "0ull"
+
+    d = o[0][1]
+    hl = "&hi_0, &hi_1, &lo_0, &lo_1"
+    put = "%s h%d = nu_;" % (W(d, "nl_"), d) if d else ""
+    if m in ("pmthi", "pmtlo"):
+        x = "hi" if m == "pmthi" else "lo"
+        return "{ uint64_t al_ = %s, au_ = %s; %s_0 = al_; %s_1 = au_; }" % (lo(d), hi(d), x, x)
+    if m in ("pmfhi", "pmflo"):
+        if not d:
+            return ";"
+        x = "hi" if m == "pmfhi" else "lo"
+        return "{ uint64_t nl_ = %s_0, nu_ = %s_1; %s }" % (x, x, put)
+    if m in ("pmfhl.lh", "pmfhl.sh"):
+        if not d:
+            return ";"
+        return "{ uint64_t nl_, nu_; mq_%s(&nl_, &nu_, hi_0, hi_1, lo_0, lo_1); %s }" % (m.replace(".", "_"), put)
+    if m in ("pmulth", "pmaddh", "phmadh", "pmultw"):     # rd, rs, rt: rd and all of HI / LO
+        s, t = o[1][1], o[2][1]
+        return "{ uint64_t nl_, nu_; mq_%s(&nl_, &nu_, %s, %s, %s, %s, %s); %s }" % (
+            m, lo(s), hi(s), lo(t), hi(t), hl, put)
+    if not d:
+        return ";"
+    if m == "plzcw":                                     # mmi_plzcw(old rd, rs)
+        a, b = d, o[1][1]
+    elif m in _MMI1:
+        a, b = o[1][1], None
+    elif m in _MMI_SHIFT:
+        a, b = o[1][1], None
+    else:                                                # _MMI3, qfsrv, psllvw: (o1, o2) in mmi_<op>'s order
+        a, b = o[1][1], o[2][1]
+    args = "uint64_t al_ = %s, au_ = %s" % (lo(a), hi(a)) + (", bl_ = %s, bu_ = %s" % (lo(b), hi(b)) if b is not None
+                                                            else "")
+    extra = ", %d" % o[2][1] if m in _MMI_SHIFT else (", c->sa" if m == "qfsrv" else "")
+    if m in _MMIL_MQ:
+        call = "mq_%s(&nl_, &nu_, al_, au_%s%s);" % (m, ", bl_, bu_" if b is not None else "", extra)
+        return "{ %s, nl_, nu_; %s %s }" % (args, call, put)
+    # union temporary (_MMIL_GEN: paddub, psubub, padduh)
+    mk = "R5900Reg128 a_, b_, x_; a_.d[0] = al_; a_.d[1] = au_;" + (" b_.d[0] = bl_; b_.d[1] = bu_;" if b is not None
+                                                                    else "")
+    call = "x_ = mmi_%s(a_%s%s);" % (m, ", b_" if b is not None else "", extra)
+    return "{ %s; %s %s uint64_t nl_ = x_.d[0], nu_ = x_.d[1]; %s }" % (args, mk, call, put)
 
 
 _FPU_CLAMPED_OPS = {"add.s": (1, 2), "sub.s": (1, 2), "mul.s": (1, 2), "div.s": (1, 2), "adda.s": (0, 1),
@@ -1073,7 +1153,8 @@ def _plan(img, start, addrs, jump_tables, func_starts, narrow, levers, cache):
     if drop and os.environ.get("PS2RC_NOCS_LOG"):
         with open(os.environ["PS2RC_NOCS_LOG"], "a") as lf:      # one short line per write: safe across workers
             lf.write("%08x %d\n" % (start, len(drop)))
-    conv, qloc = _q128_ops(f, drop, "mloc" in levers, "mlocx" in levers) if "q128" in levers else ({}, frozenset())
+    conv, qloc = _q128_ops(f, drop, "mloc" in levers, "mlocx" in levers, "mmil" in levers) \
+        if "q128" in levers else ({}, frozenset())
     if conv and narrow:
         narrow = narrow - _q128_unnarrow(f, conv, narrow)
     return f, narrow, drop, conv, qloc

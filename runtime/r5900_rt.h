@@ -749,6 +749,215 @@ RT_V128 void mmi_phmadh(R5900Reg128 s, R5900Reg128 t, R5900Reg128 *d, R5900Reg12
     d->w[0] = lo->w[0]; d->w[1] = hi->w[0]; d->w[2] = lo->w[2]; d->w[3] = hi->w[2];
 }
 
+/* ------------------------------------------------------------------ MMI on C locals (lever mmil, lane XMMI)
+ * The same instructions as the mmi_* helpers above, on a register's two 64-bit halves held in C locals (back-end:
+ * low half r<n>, upper half h<n>; HI / LO in hi_0 hi_1 lo_0 lo_1): mq_<op>(&new_low, &new_upper, A low, A upper[,
+ * B low, B upper][, sa]) with A / B in the mmi_<op> parameter order. Scalar 32-bit code on the words, no 128-bit union
+ * and no context: GCC keeps everything in core registers (the union helpers went through a stack temporary with NEON
+ * loads / stores and the context with ldm / stm per instruction). Bit-identical to mmi_<op> (tests/test_mmil.py
+ * compares every helper on random and edge operands, every shift amount). */
+#define MQ_INLINE static inline __attribute__((always_inline))
+#define MQ_W0(x) ((uint32_t)(x))
+#define MQ_W1(x) ((uint32_t)((uint64_t)(x) >> 32))
+#define MQ_J(a, b) ((uint64_t)(uint32_t)(a) | (uint64_t)(uint32_t)(b) << 32)
+MQ_INLINE void mq_set(uint64_t *nl, uint64_t *nu, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3)
+{ *nl = MQ_J(w0, w1); *nu = MQ_J(w2, w3); }
+/* bitwise, doubleword / word shuffles */
+MQ_INLINE void mq_pand(uint64_t *nl, uint64_t *nu, uint64_t al, uint64_t au, uint64_t bl, uint64_t bu) { *nl = al & bl; *nu = au & bu; }
+MQ_INLINE void mq_por(uint64_t *nl, uint64_t *nu, uint64_t al, uint64_t au, uint64_t bl, uint64_t bu) { *nl = al | bl; *nu = au | bu; }
+MQ_INLINE void mq_pxor(uint64_t *nl, uint64_t *nu, uint64_t al, uint64_t au, uint64_t bl, uint64_t bu) { *nl = al ^ bl; *nu = au ^ bu; }
+MQ_INLINE void mq_pnor(uint64_t *nl, uint64_t *nu, uint64_t al, uint64_t au, uint64_t bl, uint64_t bu) { *nl = ~(al | bl); *nu = ~(au | bu); }
+MQ_INLINE void mq_pcpyld(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu) { (void)su; (void)tu; *nl = tl; *nu = sl; }
+MQ_INLINE void mq_pcpyud(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu) { (void)sl; (void)tl; *nl = su; *nu = tu; }
+MQ_INLINE void mq_pextlw(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu)
+{ (void)su; (void)tu; mq_set(nl, nu, MQ_W0(tl), MQ_W0(sl), MQ_W1(tl), MQ_W1(sl)); }
+MQ_INLINE void mq_pextuw(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu)
+{ (void)sl; (void)tl; mq_set(nl, nu, MQ_W0(tu), MQ_W0(su), MQ_W1(tu), MQ_W1(su)); }
+MQ_INLINE void mq_ppacw(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu)
+{ mq_set(nl, nu, MQ_W0(tl), MQ_W0(tu), MQ_W0(sl), MQ_W0(su)); }
+MQ_INLINE void mq_prot3w(uint64_t *nl, uint64_t *nu, uint64_t tl, uint64_t tu) { mq_set(nl, nu, MQ_W1(tl), MQ_W0(tu), MQ_W0(tl), MQ_W1(tu)); }
+MQ_INLINE void mq_pexew(uint64_t *nl, uint64_t *nu, uint64_t tl, uint64_t tu) { mq_set(nl, nu, MQ_W0(tu), MQ_W1(tl), MQ_W0(tl), MQ_W1(tu)); }
+MQ_INLINE void mq_pexcw(uint64_t *nl, uint64_t *nu, uint64_t tl, uint64_t tu) { mq_set(nl, nu, MQ_W0(tl), MQ_W0(tu), MQ_W1(tl), MQ_W1(tu)); }
+/* halfword / byte shuffles */
+MQ_INLINE uint32_t mq_lh(uint32_t lo, uint32_t hi) { return (lo & 0xFFFFu) | hi << 16; }          /* (lo.h0, hi.h0) */
+MQ_INLINE uint32_t mq_uh(uint32_t lo, uint32_t hi) { return lo >> 16 | (hi & 0xFFFF0000u); }       /* (lo.h1, hi.h1) */
+MQ_INLINE void mq_pextlh(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu)
+{
+    (void)su; (void)tu;
+    uint32_t t0 = MQ_W0(tl), t1 = MQ_W1(tl), s0 = MQ_W0(sl), s1 = MQ_W1(sl);
+    mq_set(nl, nu, mq_lh(t0, s0), mq_uh(t0, s0), mq_lh(t1, s1), mq_uh(t1, s1));
+}
+MQ_INLINE void mq_pinteh(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu)
+{
+    mq_set(nl, nu, mq_lh(MQ_W0(tl), MQ_W0(sl)), mq_lh(MQ_W1(tl), MQ_W1(sl)), mq_lh(MQ_W0(tu), MQ_W0(su)),
+           mq_lh(MQ_W1(tu), MQ_W1(su)));
+}
+MQ_INLINE void mq_ppach(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu)
+{
+    mq_set(nl, nu, mq_lh(MQ_W0(tl), MQ_W1(tl)), mq_lh(MQ_W0(tu), MQ_W1(tu)), mq_lh(MQ_W0(sl), MQ_W1(sl)),
+           mq_lh(MQ_W0(su), MQ_W1(su)));
+}
+MQ_INLINE void mq_pcpyh(uint64_t *nl, uint64_t *nu, uint64_t tl, uint64_t tu)
+{
+    uint32_t a = mq_lh(MQ_W0(tl), MQ_W0(tl)), b = mq_lh(MQ_W0(tu), MQ_W0(tu));
+    mq_set(nl, nu, a, a, b, b);
+}
+MQ_INLINE uint32_t mq_ror16(uint32_t x) { return x >> 16 | x << 16; }
+MQ_INLINE void mq_prevh(uint64_t *nl, uint64_t *nu, uint64_t tl, uint64_t tu)
+{ mq_set(nl, nu, mq_ror16(MQ_W1(tl)), mq_ror16(MQ_W0(tl)), mq_ror16(MQ_W1(tu)), mq_ror16(MQ_W0(tu))); }
+MQ_INLINE uint32_t mq_sp8(uint32_t h) { h &= 0xFFFFu; return (h | h << 8) & 0x00FF00FFu; }      /* bytes to halfwords */
+MQ_INLINE uint32_t mq_ilb(uint32_t t, uint32_t s) { return mq_sp8(t) | mq_sp8(s) << 8; }          /* (t.b0 s.b0 t.b1 s.b1) */
+MQ_INLINE void mq_pextlb(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu)
+{
+    (void)su; (void)tu;
+    uint32_t t0 = MQ_W0(tl), t1 = MQ_W1(tl), s0 = MQ_W0(sl), s1 = MQ_W1(sl);
+    mq_set(nl, nu, mq_ilb(t0, s0), mq_ilb(t0 >> 16, s0 >> 16), mq_ilb(t1, s1), mq_ilb(t1 >> 16, s1 >> 16));
+}
+MQ_INLINE void mq_pextub(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu)
+{
+    (void)sl; (void)tl;
+    uint32_t t0 = MQ_W0(tu), t1 = MQ_W1(tu), s0 = MQ_W0(su), s1 = MQ_W1(su);
+    mq_set(nl, nu, mq_ilb(t0, s0), mq_ilb(t0 >> 16, s0 >> 16), mq_ilb(t1, s1), mq_ilb(t1 >> 16, s1 >> 16));
+}
+MQ_INLINE uint32_t mq_pk8(uint32_t x) { x &= 0x00FF00FFu; return (x | x >> 8) & 0xFFFFu; }       /* even bytes */
+MQ_INLINE void mq_ppacb(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu)
+{
+    mq_set(nl, nu, mq_pk8(MQ_W0(tl)) | mq_pk8(MQ_W1(tl)) << 16, mq_pk8(MQ_W0(tu)) | mq_pk8(MQ_W1(tu)) << 16,
+           mq_pk8(MQ_W0(sl)) | mq_pk8(MQ_W1(sl)) << 16, mq_pk8(MQ_W0(su)) | mq_pk8(MQ_W1(su)) << 16);
+}
+/* lane arithmetic: one function of a word (or a pair of words) applied to the four words */
+#define MQ_MAP1(name, f) MQ_INLINE void name(uint64_t *nl, uint64_t *nu, uint64_t tl, uint64_t tu) \
+    { mq_set(nl, nu, f(MQ_W0(tl)), f(MQ_W1(tl)), f(MQ_W0(tu)), f(MQ_W1(tu))); }
+#define MQ_MAP2(name, f) MQ_INLINE void name(uint64_t *nl, uint64_t *nu, uint64_t al, uint64_t au, uint64_t bl, uint64_t bu) \
+    { mq_set(nl, nu, f(MQ_W0(al), MQ_W0(bl)), f(MQ_W1(al), MQ_W1(bl)), f(MQ_W0(au), MQ_W0(bu)), f(MQ_W1(au), MQ_W1(bu))); }
+#define MQ_MAPS(name, f) MQ_INLINE void name(uint64_t *nl, uint64_t *nu, uint64_t tl, uint64_t tu, int sa) \
+    { mq_set(nl, nu, f(MQ_W0(tl), sa), f(MQ_W1(tl), sa), f(MQ_W0(tu), sa), f(MQ_W1(tu), sa)); }
+MQ_INLINE uint32_t mq_addw(uint32_t a, uint32_t b) { return a + b; }
+MQ_INLINE uint32_t mq_subw(uint32_t a, uint32_t b) { return a - b; }
+MQ_INLINE uint32_t mq_addh(uint32_t a, uint32_t b) { return ((a & 0x7FFF7FFFu) + (b & 0x7FFF7FFFu)) ^ ((a ^ b) & 0x80008000u); }
+MQ_INLINE uint32_t mq_subh(uint32_t a, uint32_t b) { return ((a | 0x80008000u) - (b & 0x7FFF7FFFu)) ^ ((a ^ ~b) & 0x80008000u); }
+MQ_INLINE uint32_t mq_subb(uint32_t a, uint32_t b) { return ((a | 0x80808080u) - (b & 0x7F7F7F7Fu)) ^ ((a ^ ~b) & 0x80808080u); }
+MQ_INLINE uint32_t mq_addsw(uint32_t a, uint32_t b)
+{ uint32_t r = a + b; return ((a ^ r) & (b ^ r)) >> 31 ? 0x7FFFFFFFu + (a >> 31) : r; }
+MQ_INLINE uint32_t mq_subsw(uint32_t a, uint32_t b)
+{ uint32_t r = a - b; return ((a ^ b) & (a ^ r)) >> 31 ? 0x7FFFFFFFu + (a >> 31) : r; }
+MQ_INLINE uint32_t mq_adduw(uint32_t a, uint32_t b) { uint32_t r = a + b; return r < a ? 0xFFFFFFFFu : r; }
+MQ_INLINE uint32_t mq_minw(uint32_t a, uint32_t b) { return (int32_t)b < (int32_t)a ? b : a; }
+MQ_INLINE uint32_t mq_maxw(uint32_t a, uint32_t b) { return (int32_t)b > (int32_t)a ? b : a; }
+MQ_INLINE uint32_t mq_cgtw(uint32_t a, uint32_t b) { return (int32_t)a > (int32_t)b ? 0xFFFFFFFFu : 0u; }
+MQ_INLINE uint32_t mq_ceqw(uint32_t a, uint32_t b) { return a == b ? 0xFFFFFFFFu : 0u; }
+MQ_INLINE uint32_t mq_h2(int32_t lo, int32_t hi) { return (uint32_t)lo & 0xFFFFu | (uint32_t)hi << 16; }
+MQ_INLINE uint32_t mq_minh(uint32_t a, uint32_t b)
+{
+    int32_t al = (int16_t)a, bl = (int16_t)b, ah = (int32_t)a >> 16, bh = (int32_t)b >> 16;
+    return mq_h2(bl < al ? bl : al, bh < ah ? bh : ah);
+}
+MQ_INLINE uint32_t mq_maxh(uint32_t a, uint32_t b)
+{
+    int32_t al = (int16_t)a, bl = (int16_t)b, ah = (int32_t)a >> 16, bh = (int32_t)b >> 16;
+    return mq_h2(bl > al ? bl : al, bh > ah ? bh : ah);
+}
+MQ_INLINE uint32_t mq_cgth(uint32_t a, uint32_t b)
+{
+    return ((int16_t)a > (int16_t)b ? 0xFFFFu : 0u) | ((int32_t)a >> 16 > (int32_t)b >> 16 ? 0xFFFF0000u : 0u);
+}
+MQ_INLINE uint32_t mq_absw(uint32_t t) { return t == 0x80000000u ? 0x7FFFFFFFu : (int32_t)t < 0 ? 0u - t : t; }
+MQ_INLINE uint32_t mq_pac5(uint32_t v)
+{ return ((v >> 3) & 0x1F) | (((v >> 11) & 0x1F) << 5) | (((v >> 19) & 0x1F) << 10) | ((v >> 16) & 0x8000); }
+MQ_INLINE uint32_t mq_sllw(uint32_t t, int sa) { return t << sa; }
+MQ_INLINE uint32_t mq_srlw(uint32_t t, int sa) { return t >> sa; }
+MQ_INLINE uint32_t mq_sraw(uint32_t t, int sa) { return (uint32_t)((int32_t)t >> (sa & 31)); }
+MQ_INLINE uint32_t mq_sllh(uint32_t t, int sa) { sa &= 15; return t << sa & (0xFFFFu << sa & 0xFFFFu) * 0x10001u; }
+MQ_INLINE uint32_t mq_srlh(uint32_t t, int sa) { sa &= 15; return t >> sa & (0xFFFFu >> sa) * 0x10001u; }
+MQ_INLINE uint32_t mq_srah(uint32_t t, int sa)
+{ sa &= 15; return ((uint32_t)((int32_t)t >> sa) & 0xFFFF0000u) | ((uint32_t)((int32_t)(t << 16) >> (sa + 16)) & 0xFFFFu); }
+MQ_MAP2(mq_paddw, mq_addw)
+MQ_MAP2(mq_psubw, mq_subw)
+MQ_MAP2(mq_paddh, mq_addh)
+MQ_MAP2(mq_psubh, mq_subh)
+MQ_MAP2(mq_psubb, mq_subb)
+MQ_MAP2(mq_paddsw, mq_addsw)
+MQ_MAP2(mq_psubsw, mq_subsw)
+MQ_MAP2(mq_padduw, mq_adduw)
+MQ_MAP2(mq_pminw, mq_minw)
+MQ_MAP2(mq_pmaxw, mq_maxw)
+MQ_MAP2(mq_pcgtw, mq_cgtw)
+MQ_MAP2(mq_pceqw, mq_ceqw)
+MQ_MAP2(mq_pminh, mq_minh)
+MQ_MAP2(mq_pmaxh, mq_maxh)
+MQ_MAP2(mq_pcgth, mq_cgth)
+MQ_MAP1(mq_pabsw, mq_absw)
+MQ_MAP1(mq_ppac5, mq_pac5)
+MQ_MAPS(mq_psllw, mq_sllw)
+MQ_MAPS(mq_psrlw, mq_srlw)
+MQ_MAPS(mq_psraw, mq_sraw)
+MQ_MAPS(mq_psllh, mq_sllh)
+MQ_MAPS(mq_psrlh, mq_srlh)
+MQ_MAPS(mq_psrah, mq_srah)
+/* PSLLVW (mmi_psllvw(t, s)) */
+MQ_INLINE void mq_psllvw(uint64_t *nl, uint64_t *nu, uint64_t tl, uint64_t tu, uint64_t sl, uint64_t su)
+{ *nl = SX32(MQ_W0(tl) << (MQ_W0(sl) & 31)); *nu = SX32(MQ_W0(tu) << (MQ_W0(su) & 31)); }
+/* PLZCW (mmi_plzcw(old, s)): the two low words; the upper half of rd stays */
+MQ_INLINE uint32_t mq_lzc1(uint32_t v) { uint32_t x = (int32_t)v < 0 ? ~v : v; return (x ? (uint32_t)__builtin_clz(x) : 32u) - 1u; }
+MQ_INLINE void mq_plzcw(uint64_t *nl, uint64_t *nu, uint64_t ol, uint64_t ou, uint64_t sl, uint64_t su)
+{ (void)ol; (void)su; *nl = MQ_J(mq_lzc1(MQ_W0(sl)), mq_lzc1(MQ_W1(sl))); *nu = ou; }
+/* QFSRV (mmi_qfsrv(s, t, sa)): the low 128 bits of {s:t} >> (sa & 127) */
+MQ_INLINE uint64_t mq_shr2(uint64_t lo, uint64_t hi, unsigned o) { return o ? lo >> o | hi << (64 - o) : lo; }
+MQ_INLINE void mq_qfsrv(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu, uint32_t shift_bits)
+{
+    unsigned n = shift_bits & 127, o = n & 63;
+    if (n < 64) { *nl = mq_shr2(tl, tu, o); *nu = mq_shr2(tu, sl, o); }
+    else { *nl = mq_shr2(tu, sl, o); *nu = mq_shr2(sl, su, o); }
+}
+/* HI / LO: the products of PMULTH / PMADDH / PHMADH / PMULTW and PMFHL.LH / .SH on the hi_<p> / lo_<p> locals */
+MQ_INLINE uint32_t mq_mh(uint32_t a, uint32_t b, int k) { return (uint32_t)((int32_t)(int16_t)(a >> 16 * k) * (int32_t)(int16_t)(b >> 16 * k)); }
+#define MQ_P8(s_l, s_u, t_l, t_u)                                                                                      \
+    uint32_t p0 = mq_mh(MQ_W0(s_l), MQ_W0(t_l), 0), p1 = mq_mh(MQ_W0(s_l), MQ_W0(t_l), 1),                             \
+             p2 = mq_mh(MQ_W1(s_l), MQ_W1(t_l), 0), p3 = mq_mh(MQ_W1(s_l), MQ_W1(t_l), 1),                             \
+             p4 = mq_mh(MQ_W0(s_u), MQ_W0(t_u), 0), p5 = mq_mh(MQ_W0(s_u), MQ_W0(t_u), 1),                             \
+             p6 = mq_mh(MQ_W1(s_u), MQ_W1(t_u), 0), p7 = mq_mh(MQ_W1(s_u), MQ_W1(t_u), 1)
+MQ_INLINE void mq_pmulth(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu,
+                         uint64_t *hi0, uint64_t *hi1, uint64_t *lo0, uint64_t *lo1)
+{
+    MQ_P8(sl, su, tl, tu);
+    *lo0 = MQ_J(p0, p1); *hi0 = MQ_J(p2, p3); *lo1 = MQ_J(p4, p5); *hi1 = MQ_J(p6, p7);
+    mq_set(nl, nu, p0, p2, p4, p6);
+}
+MQ_INLINE void mq_pmaddh(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu,
+                         uint64_t *hi0, uint64_t *hi1, uint64_t *lo0, uint64_t *lo1)
+{
+    MQ_P8(sl, su, tl, tu);
+    uint32_t l0 = MQ_W0(*lo0) + p0, l1 = MQ_W1(*lo0) + p1, h0 = MQ_W0(*hi0) + p2, h1 = MQ_W1(*hi0) + p3;
+    uint32_t l2 = MQ_W0(*lo1) + p4, l3 = MQ_W1(*lo1) + p5, h2 = MQ_W0(*hi1) + p6, h3 = MQ_W1(*hi1) + p7;
+    *lo0 = MQ_J(l0, l1); *hi0 = MQ_J(h0, h1); *lo1 = MQ_J(l2, l3); *hi1 = MQ_J(h2, h3);
+    mq_set(nl, nu, l0, h0, l2, h2);
+}
+MQ_INLINE void mq_phmadh(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu,
+                         uint64_t *hi0, uint64_t *hi1, uint64_t *lo0, uint64_t *lo1)
+{
+    MQ_P8(sl, su, tl, tu);
+    *lo0 = MQ_J(p1 + p0, p1); *hi0 = MQ_J(p3 + p2, p3); *lo1 = MQ_J(p5 + p4, p5); *hi1 = MQ_J(p7 + p6, p7);
+    mq_set(nl, nu, p1 + p0, p3 + p2, p5 + p4, p7 + p6);
+}
+MQ_INLINE void mq_pmultw(uint64_t *nl, uint64_t *nu, uint64_t sl, uint64_t su, uint64_t tl, uint64_t tu,
+                         uint64_t *hi0, uint64_t *hi1, uint64_t *lo0, uint64_t *lo1)
+{
+    int64_t a = (int64_t)(int32_t)MQ_W0(sl) * (int32_t)MQ_W0(tl), b = (int64_t)(int32_t)MQ_W0(su) * (int32_t)MQ_W0(tu);
+    *nl = (uint64_t)a; *nu = (uint64_t)b;
+    *lo0 = SX32((uint64_t)a); *hi0 = SX32((uint64_t)a >> 32); *lo1 = SX32((uint64_t)b); *hi1 = SX32((uint64_t)b >> 32);
+}
+MQ_INLINE void mq_pmfhl_lh(uint64_t *nl, uint64_t *nu, uint64_t hi0, uint64_t hi1, uint64_t lo0, uint64_t lo1)
+{
+    mq_set(nl, nu, mq_lh(MQ_W0(lo0), MQ_W1(lo0)), mq_lh(MQ_W0(hi0), MQ_W1(hi0)), mq_lh(MQ_W0(lo1), MQ_W1(lo1)),
+           mq_lh(MQ_W0(hi1), MQ_W1(hi1)));
+}
+MQ_INLINE uint32_t mq_s16(uint32_t v) { int32_t x = (int32_t)v; return (uint16_t)(x > 0x7FFF ? 0x7FFF : x < -0x8000 ? -0x8000 : x); }
+MQ_INLINE void mq_pmfhl_sh(uint64_t *nl, uint64_t *nu, uint64_t hi0, uint64_t hi1, uint64_t lo0, uint64_t lo1)
+{
+    mq_set(nl, nu, mq_s16(MQ_W0(lo0)) | mq_s16(MQ_W1(lo0)) << 16, mq_s16(MQ_W0(hi0)) | mq_s16(MQ_W1(hi0)) << 16,
+           mq_s16(MQ_W0(lo1)) | mq_s16(MQ_W1(lo1)) << 16, mq_s16(MQ_W0(hi1)) | mq_s16(MQ_W1(hi1)) << 16);
+}
+
 /* ------------------------------------------------------------------ VU0 macro mode (COP2)
  * Semantics: PCSX2 v2.6.3's EE-interpreter model of the VU0 macro instructions (VUops.cpp: vuDouble operands,
  * VUflags.cpp VU_MAC_UPDATE results, clamp mode "normal" = vu0Overflow), which is bit-identical to PCSX2's recompiler
