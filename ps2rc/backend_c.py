@@ -133,6 +133,9 @@ V5_S4KSH = V5_S4KS | {"vsh"}
 #              (MMIO: a VIF0 kick runs VU0 micro code on c->vu0) get no shadows at all. VSH_ROOTS / VSH_TRAP: set by
 #              the driver (ps2rc/pipeline/translate.py) from hooks.def, lists/*.txt, the HLE sources, trapset, textpatch
 V5_S4KSHX = V5_S4KSH | {"vshx"}
+#   v5s4ksv2   (gthread) v5s4ks + ufuse and the exact VU0-local levers vfloc, vcm, mloc, without vwt (the loaded lanes
+#              stay in locals to the boundary): the translation the pack's --ngrid bodies are generated from
+V5_S4KSV2 = V5_S4KS | {"ufuse", "vfloc", "vcm", "mloc"}
 VSH_ROOTS = frozenset()                                   # guest addresses whose code is not the translation's
 VSH_TRAP = frozenset()                                    # guest addresses of the trap-set functions
 #   v5s4ksuh / v5s4ksuhx (batch XM + XV): v5s4ks + ufuse + vsh (+ vshx) - the combined translator batch
@@ -150,7 +153,8 @@ V5_STEPS = dict(V5_LEVELS, v5s3a=V5_S3A, v5s4y1=V5_Y1, v5s4y2=V5_Y2, v5s4y3=V5_Y
                 v5s4y2r=V5_Y2R, v5s4y3r=V5_Y3R, v5s4y3x=V5_Y3X, v5s4y3rx=V5_Y3RX,        # + return / argument widths
                 v5s4y3rxw=V5_Y3RXW, v5s4y3rxm=V5_Y3RXM, v5s4urx=V5_URX, v5s4ks=V5_S4KS,
                 v5s4ksr=V5_S4KSR, v5s4ksx=V5_S4KSX, v5s4ksrx=V5_S4KSRX, v5s4ksu=V5_S4KSU, v5s4ksh=V5_S4KSH, v5s4kshx=V5_S4KSHX,
-                v5s4ksuh=V5_S4KSUH, v5s4ksuhx=V5_S4KSUHX, v5s4ksuhxm=V5_S4KSUHXM)                                # + VF write-through, MMI locals
+                v5s4ksuh=V5_S4KSUH, v5s4ksuhx=V5_S4KSUHX, v5s4ksuhxm=V5_S4KSUHXM,
+                v5s4ksv2=V5_S4KSV2)                                # + VF write-through, MMI locals
 # lever rlive: driver settings (ps2rc/pipeline/translate.py --rlive) - on: apply to the next emit_units call(s) whose
 #   unit name is in `units` (the driver sets the pack's main unit); full / indirect: guest addresses (see
 #   analysis.retdemand.solve); stats: filled in

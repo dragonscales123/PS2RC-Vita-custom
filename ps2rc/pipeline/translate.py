@@ -867,7 +867,8 @@ def main(argv):
     variant = opt("--variant", p.get("translate.variant", "v0"))
     out = os.path.abspath(opt("--out") or p.path("translate.out") or p.path("build.translation"))
     functions = opt("--functions") or p.path("translate.functions") or "discover"
-    use_exempt = "--exempt" in argv or bool(p.get("translate.exempt", False))
+    # a pack's exempt = true is for its ABI-mode variant: a --variant v0 run (exact everywhere) leaves it out
+    use_exempt = "--exempt" in argv or (bool(p.get("translate.exempt", False)) and variant != "v0")
     overlays = "--overlays" in argv or bool(p.get("translate.overlays", False))
     vfloc = opt("--vfloc-skip") or p.path("translate.vfloc_skip")
     rules = "--no-psp-rules" not in argv and bool(p.get("translate.psp_rules", True))
