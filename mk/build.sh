@@ -57,6 +57,31 @@ PKG_OUT=${PKG_OUT:-$PACK_PKG_OUT}
 [ -n "$TRANS" ] && [ -f "$TRANS/stats.json" ] || { echo "no translation at '$TRANS' (pack $PACK_NAME [build] translation)"; exit 1; }
 [ "$CLEAN" = 1 ] && rm -rf "$B"
 mkdir -p "$B/gen" "$B/gen_prep" "$B/hle/rt" "$B/obj"
+# The commits and the build id are taken NOW, and the pack is built from a snapshot of its working tree taken at the same
+# moment ($B/pack_snap/<pack name>: rsync, mtimes kept, so builds stay incremental): a merge, checkout or edit in the pack
+# while this build runs can neither mix sources nor mislabel the eboot (2026-12-14: a 07:15 build compiled one commit and
+# was labelled with the next, merged at 08:05). The core's commit is checked again after its sources are copied.
+# SNAPSHOT=0: build from the pack folder itself (the old behaviour).
+rev() { local h; h=$(git -C "$1" rev-parse --short=7 HEAD 2>/dev/null) || { echo 0000000; return; }
+        git -C "$1" diff --quiet HEAD 2>/dev/null && echo "$h" || echo "$h+"; }
+CORE_REV=$(rev "$SRC")
+PACK_REV=$(rev "$PACK_DIR")
+if [ "${SNAPSHOT:-1}" != 0 ]; then
+  SNAP="$B/pack_snap/$PACK_NAME"
+  for try in 1 2 3; do
+    mkdir -p "$SNAP"
+    rsync -a --delete --exclude=.git --exclude=__pycache__ --exclude='*.bundle' "$PACK_DIR/" "$SNAP/"
+    r2=$(rev "$PACK_DIR")
+    [ "$r2" = "$PACK_REV" ] && break                  # (the pack moved during the copy: copy again)
+    PACK_REV=$r2; [ "$try" = 3 ] && { echo "the pack keeps changing ($PACK_DIR): stop and build again"; exit 1; }
+  done
+  ORIG_PACK_DIR=$PACK_DIR
+  eval "$(python3 "$SRC/ps2rc/pack.py" shell "$SNAP" --posix)"
+  PACK=$SNAP; PACK_PATCH_DIR=${PATCH_DIR:-$PACK_PATCH_DIR}   # (later steps read the snapshot; PATCH_DIR still wins)
+  [ "$PACK_NAME" = "$(basename "$SNAP")" ] || { echo "snapshot: pack name changed ($PACK_NAME)"; exit 1; }
+  echo "pack snapshot: $ORIG_PACK_DIR at $PACK_REV -> $SNAP"
+fi
+BUILD_ID="${BUILD_ID:-$(date +%m%d-%H%M)_core-${CORE_REV}_pack-${PACK_REV}}"   # (vita: no spaces, a make variable)
 # PROFILE=<name>: the pack's build profile [profile.<name>] as the converter applies it (e.g. "public": nothing
 #   hand-translated from the game's code): hooks / zones without its exclude_hooks, its natives / defines, its source
 #   exclusions and extra sources; its generated modules come from GEN_DIR (a converter work dir's modules/)
@@ -123,6 +148,7 @@ else
   # a maskbase (v5s4) host build counts base+offset accesses that would leave the window (0 expected)
   if [ -n "$MASKBASE" ]; then cp -pu "$SRC/hle/host/rmb_check.c" "$B/hle/"; else rm -f "$B/hle/rmb_check.c"; fi
 fi
+[ "$(rev "$SRC")" = "$CORE_REV" ] || { echo "the core moved while its sources were copied ($CORE_REV -> $(rev "$SRC")): build again"; exit 1; }
 # AUDIO=1: the pack's sound-driver model (audio_sources) with the SPU2 model (audio/) in lockstep with virtual time
 AUDIO=${AUDIO:-0}
 if [ "$AUDIO" = 1 ] && [ -n "$PACK_AUDIO_SOURCES" ]; then
@@ -226,12 +252,9 @@ if [ "$TARGET" = vita ]; then
   make -f "$SRC/mk/Makefile.vita" -j"$J" gen_objs GEN_EXTRA="$Y_GEN" GEN_EE_FLAGS="$Y_GEN_EE" PGO_X="${PGO_X:-}" > make_gen.log 2>&1       || { grep -E "error|Error" make_gen.log | head -20; exit 1; }
   echo "generated units compiled: $(grep -c 'arm-vita-eabi-gcc -c' make_gen.log) in $(( $(date +%s) - start )) s"
   rm -f ps2rc.elf eboot.bin ps2rc.vpk                   # a failed step must not leave the previous VPK behind
-  # the build id: build time + the core's and the pack's commits (+ = uncommitted changes), on the screen, in run.log
-  # and in the app's name on the home screen
-  rev() { local h; h=$(git -C "$1" rev-parse --short=7 HEAD 2>/dev/null) || { echo 0000000; return; }
-          git -C "$1" diff --quiet HEAD 2>/dev/null && echo "$h" || echo "$h+"; }
-  # BUILD_ID from the environment (no spaces) replaces it: a reproducible build (no time in the eboot)
-  BUILD_ID="${BUILD_ID:-$(date +%m%d-%H%M)_core-$(rev "$SRC")_pack-$(rev "$PACK_DIR")}"   # no spaces: a make variable
+  # the build id (set at the start: start time + the core's and the pack's commits there, + = uncommitted changes), on
+  # the screen, in run.log and in the app's name on the home screen. BUILD_ID from the environment (no spaces) replaces
+  # it: a reproducible build (no time in the eboot)
   echo "build id: $BUILD_ID"
   rm -f obj/hle/hle_vita.o obj/hle/hle_bootpace.o obj/hle/hle_vita_pad.o   # the units that use the build id define (it changes every build)
   # IOP_OPT (env, default empty): extra compiler flags for the IOP units (the runtime and the translated modules), e.g.
