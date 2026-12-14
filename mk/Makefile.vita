@@ -18,11 +18,15 @@ ARCH     = -mcpu=cortex-a9 -mfpu=neon -mthumb
 ARCH    += -fdebug-prefix-map=$(HOME)=/build -fmacro-prefix-map=$(HOME)=/build
 FPFLAGS  = -fno-fast-math -fno-math-errno -frounding-math -ffp-contract=off -fno-strict-aliasing
 GEN_OPT ?= -O2
-CFLAGS_GEN = $(GEN_OPT) $(ARCH) -std=gnu11 -w $(FPFLAGS) -Ihle/rt -Igen $(GEN_EXTRA) $(GEN_EE)
+# reproducible objects: the build dir and the VitaSDK root are not recorded (debug info, __FILE__), so the same sources
+# give the same eboot.bin from any folder (with a fixed BUILD_ID, build.sh)
+REPRO    = -fdebug-prefix-map=$(CURDIR)=. -fmacro-prefix-map=$(CURDIR)=. \
+           $(if $(VITASDK),-fdebug-prefix-map=$(VITASDK)=/vitasdk -fmacro-prefix-map=$(VITASDK)=/vitasdk)
+CFLAGS_GEN = $(GEN_OPT) $(ARCH) -std=gnu11 -w $(FPFLAGS) $(REPRO) -Ihle/rt -Igen $(GEN_EXTRA) $(GEN_EE)
 # GEN_EE_FLAGS (build.sh Y_GEN_EE): the EE program's units only (not the VU1 units)
 obj/gen/main_%.o obj/gen/ov1_%.o obj/gen/ov2_%.o obj/gen/ov3_%.o: GEN_EE = $(GEN_EE_FLAGS)
 CFLAGS_HLE = -O2 -g $(ARCH) -std=gnu11 -DHLE_VITA -Wall -Wno-unused-function -Wno-unused-variable -Wno-format \
-             -Wno-format-truncation $(FPFLAGS) -Ihle/rt -Ihle -Igen $(HLE_DEFS)
+             -Wno-format-truncation $(FPFLAGS) $(REPRO) -Ihle/rt -Ihle -Igen $(HLE_DEFS)
 # PGO_X (build.sh env PGO_X): extra flags for every HLE object and the generated units other than the EE program's and
 # the VU1 translations (pack natives, VU0 / native generated units, core runtime) - the PGO lane's profile flags
 PGO_X   ?=

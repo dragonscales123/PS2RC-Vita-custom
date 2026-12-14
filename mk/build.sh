@@ -210,6 +210,19 @@ if [ "$TARGET" = vita ]; then
     for f in gen/*.c; do case "$f" in gen/main_*|gen/ov[0-9]_*|*vu1*) ;; *) b=$(basename "$f" .c); rm -f obj/gen/$b.o ;; esac; done
   fi
   mv pgoxflags.new pgoxflags.txt
+  # PGO_PROF (env, a directory with gen/*.gcda + hle/*.gcda, e.g. a pack's pgo/): the profile the use flags read, put
+  # beside the objects; when it changes, the profiled objects are rebuilt (make has no .gcda dependency)
+  if [ -n "${PGO_PROF:-}" ]; then
+    pstamp=$(cat "$PGO_PROF"/gen/*.gcda "$PGO_PROF"/hle/*.gcda | md5sum | cut -c1-32)
+    if [ "$(cat pgo_prof.txt 2>/dev/null)" != "$pstamp" ]; then
+      mkdir -p obj/gen obj/hle
+      rm -f obj/gen/main_*.o obj/gen/ov[0-9]*_*.o obj/hle/*.o obj/gen/*.gcda obj/hle/*.gcda
+      for f in gen/*.c; do case "$f" in gen/main_*|gen/ov[0-9]_*|*vu1*) ;; *) rm -f "obj/gen/$(basename "$f" .c).o" ;; esac; done
+      cp "$PGO_PROF"/gen/*.gcda obj/gen/ && cp "$PGO_PROF"/hle/*.gcda obj/hle/ || exit 1
+      echo "$pstamp" > pgo_prof.txt
+      echo "PGO: profile $PGO_PROF ($pstamp) installed"
+    fi
+  fi
   make -f "$SRC/mk/Makefile.vita" -j"$J" gen_objs GEN_EXTRA="$Y_GEN" GEN_EE_FLAGS="$Y_GEN_EE" PGO_X="${PGO_X:-}" > make_gen.log 2>&1       || { grep -E "error|Error" make_gen.log | head -20; exit 1; }
   echo "generated units compiled: $(grep -c 'arm-vita-eabi-gcc -c' make_gen.log) in $(( $(date +%s) - start )) s"
   rm -f ps2rc.elf eboot.bin ps2rc.vpk                   # a failed step must not leave the previous VPK behind
@@ -217,7 +230,8 @@ if [ "$TARGET" = vita ]; then
   # and in the app's name on the home screen
   rev() { local h; h=$(git -C "$1" rev-parse --short=7 HEAD 2>/dev/null) || { echo 0000000; return; }
           git -C "$1" diff --quiet HEAD 2>/dev/null && echo "$h" || echo "$h+"; }
-  BUILD_ID="$(date +%m%d-%H%M)_core-$(rev "$SRC")_pack-$(rev "$PACK_DIR")"   # no spaces: a make variable
+  # BUILD_ID from the environment (no spaces) replaces it: a reproducible build (no time in the eboot)
+  BUILD_ID="${BUILD_ID:-$(date +%m%d-%H%M)_core-$(rev "$SRC")_pack-$(rev "$PACK_DIR")}"   # no spaces: a make variable
   echo "build id: $BUILD_ID"
   rm -f obj/hle/hle_vita.o                               # its build id define changes every build
   # IOP_OPT (env, default empty): extra compiler flags for the IOP units (the runtime and the translated modules), e.g.
