@@ -324,6 +324,12 @@ static uint16_t live_read(uint8_t sticks[4])
             }
             if (hle_rtlog_mode != 2) hle_ffwd_held = ff;   /* (--rtplay: the recording's state, hle_ffwd_pad) */
         }
+        {   /* --powertick 1 (hle_vita_life.c): the controls in use (a button, a touch zone, a stick off its centre) */
+            extern volatile uint64_t hle_vita_input_us;
+            int sx = 0;
+            for (int k = 0; k < 4; k++) sx |= st[k] < 0x60 || st[k] > 0xA0;
+            if ((held_all & ~(unsigned)SCE_CTRL_INTERCEPTED) || z || sx) hle_vita_input_us = sceKernelGetProcessTimeWide();
+        }
         static uint16_t last;
         static unsigned logged;
         if (m != last && m && logged < 400) {

@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hle.h"
+#include "hle_cheats.h"
 #include "hle_iop_rt.h"
 #include "hle_prof.h"                          /* build 22: zones (thread switches, interrupts, pacing) */
 #include "hle_bootpace.h"                      /* x_bootpace (loading screens at real time) */
@@ -487,6 +488,7 @@ static void process_due_events(void)
         if (next_vblank_start <= next_vblank_end) {
             hle_frame++;
             if (hle_pack_vblank) hle_pack_vblank();
+            if (hle_cheats_active) hle_cheats_vblank();    /* the player's .pnach (hle_cheats.c) */
             hle_gs_csr |= 0x8;                              /* CSR.VSINT */
             hle_gs_csr ^= 0x2000;                           /* CSR.FIELD toggles every field */
             hle_intc_raise(2);

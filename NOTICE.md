@@ -36,6 +36,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## SandstoneDev/PS2RC-Vita
+
+The Vita lifecycle (`hle/core/hle_life.[ch]`, `hle/vita/hle_vita_life.c`: pause while the
+system has the controls, re-timing and clocks after a system resume, memory cards in a
+saves folder outside the data folder) follows the design of SandstoneDev's PS2RC-Vita
+(`tree/vita/hle/life_core.c`, `svc_life.c`, its "Saved games" folder), PS2RC License 1.2.
+The code here is written anew for this core.
+
 ## Toolchain and system libraries
 
 The repository does not include them. The converter app (a release download) ships the

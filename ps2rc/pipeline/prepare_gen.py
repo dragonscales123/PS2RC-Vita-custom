@@ -64,6 +64,9 @@ import sys
 
 ENTRY = re.compile(r"^\s*(HOOK|TRACE)(_OV)?\(\s*(?:(\d+)\s*,\s*)?([0-9a-f]{8})\s*,", re.M)
 DEF = re.compile(r"^void ((?:ov\d+_)?fn_[0-9a-f]{8})\(R5900Ctx \*c\)$")
+# a program-patch cheat's version of a function (ps2rc/pipeline/cheats.py, <unit>_cheats.c): prepared like the
+# function itself (back-edges, trap set, MFC0 reloads, call flushes), never renamed, hooked, zoned or text-patched
+CKDEF = re.compile(r"^void ((?:ov\d+_)?fn_[0-9a-f]{8})__ck[0-9a-f]+\(R5900Ctx \*c\)$")
 LABEL = re.compile(r"^L_([0-9a-f]{8}):;")
 GOTO = re.compile(r"goto L_([0-9a-f]{8});")
 DECL = re.compile(r"^    (int32_t|uint64_t) r\d+ = ")
@@ -232,9 +235,16 @@ def process_c(text, is_patch, ctx):
     cur = None
     seen = set()
     local_type = {}
+    ck = False
     for line in text.split("\n"):
+        m = CKDEF.match(line)
+        if m:
+            cur, seen, local_type, ck = m.group(1), set(), {}, True
+            out.append(line)
+            continue
         m = DEF.match(line)
         if m:
+            ck = False
             n = m.group(1)
             if n in ctx.patched and not is_patch:
                 line = "void %s__stub(R5900Ctx *c)" % n
@@ -307,13 +317,13 @@ def process_c(text, is_patch, ctx):
             if call in line and name in local_type and ("c->r[%d].d[0] = " % reg) not in line.split(call)[0]:
                 line = line.replace(call, "c->r[%d].d[0] = (uint64_t)(int64_t)%s; %s" % (reg, name, call))
                 ctx.stats["callflush"] += 1
-        if not is_patch:
+        if not is_patch and not ck:
             for ret, handler in ctx.sites.get(cur, {}).items():
                 new = apply_site(line, ret, handler)
                 if new is not None:
                     ctx.site_hits[(cur, ret)] = ctx.site_hits.get((cur, ret), 0) + 1
                     line = new
-        for old, new in ctx.patches.get(cur, ()):
+        for old, new in ctx.patches.get(cur, ()) if not ck else ():
             if old in line:
                 ctx.patch_hits[(cur, old)] = ctx.patch_hits.get((cur, old), 0) + line.count(old)
                 line = line.replace(old, new)

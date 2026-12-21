@@ -2,6 +2,7 @@
 
     python ps2rc/pipeline/translate.py [--pack NAME] [--variant V] [--out DIR] [--functions FILE|discover]
                                        [--exempt] [--overlays] [--vfloc-skip FILE] [--no-psp-rules] [--rlive]
+                                       [--cheats FILE|none]
 
 Defaults come from the pack's [translate] table (games/_template/pack.toml documents it):
   variant       back-end variant: v0 (exact everywhere), v4, v5s1..v5s4, v5s4y1, v5s4y2 (ps2rc.backend_c.V5_STEPS)
@@ -22,6 +23,9 @@ Defaults come from the pack's [translate] table (games/_template/pack.toml docum
   rlive_lists   glob(s) of address lists (first word of a line = a hex address) whose functions keep complete returns
                 (native fast paths that compare the whole context, functions the HLE observes), e.g. "lists/*.txt"
   psp_rules     the argument-liveness rules the HLE needs (default true for the ABI variants, see below)
+  cheats        a .pnach of program-patch cheats to build in (or --cheats FILE): each patched function also gets the
+                translation of its patched code, run while the cheat's flag is on (ps2rc/pipeline/cheats.py; the
+                run-time engine hle/core/hle_cheats.c sets the flags from the player's .pnach); <unit>_cheats.c
   stats_header  a C header with the translation's coverage numbers, e.g. "main_stats.h" (prefix stats_prefix)
   out           the output dir (default: the pack's [build] translation)
 The ELF is the pack's [id] boot_elf in its disc folder (local.toml [games."<pack>"] disc, or [run] disc).
@@ -628,6 +632,37 @@ def rlive_sets(p, img, funcs, overlay_images=()):
     return frozenset(full), frozenset(taken)
 
 
+def cheat_refusals(p):
+    """{reason: guest addresses} of the functions a built-in program-patch cheat may not patch: their translated body
+    does not run (the HLE, a pack native or a re-translated unit replaces it) or is edited by name (text patches, call
+    sites). Functions the HLE / pack sources merely name are only reported."""
+    def names(path, pat):
+        if not path or not os.path.exists(path):
+            return set()
+        return {int(m, 16) for m in re.findall(pat, open(path, encoding="utf-8", errors="replace").read())}
+    out = {}
+    hooks = p.path("build.hooks")
+    if hooks and os.path.exists(hooks):
+        text = re.sub(r"/\*.*?\*/", "", open(hooks, encoding="utf-8").read(), flags=re.S)
+        out["hooked / traced (hooks.def)"] = {int(a, 16) for a in re.findall(
+            r"^\s*(?:HOOK|TRACE)(?:_OV\(\s*\d+\s*,|\()\s*([0-9a-f]{8})\s*,", text, re.M)}
+    if p.get("build.natives"):
+        out["a pack native (natives)"] = names(p.path("build.natives"), r"(?m)^\s*(?:fn_)?([0-9a-fA-F]{8})\b")
+    if p.get("build.patch_dir"):
+        out["re-translated (patch_dir patched.txt)"] = names(os.path.join(p.path("build.patch_dir"), "patched.txt"),
+                                                             r"fn_([0-9a-f]{8})")
+    if p.get("build.textpatch"):
+        out["text-patched (textpatch)"] = names(p.path("build.textpatch"), r"(?m)^fn_([0-9a-f]{8})\t")
+    if p.get("build.sites"):
+        out["call sites routed (sites)"] = names(p.path("build.sites"), r"SITE\(\s*([0-9a-fA-F]{8})")
+    try:
+        named = hle_named_addresses(p)
+    except Exception:
+        named = set()
+    out["_named"] = named
+    return out
+
+
 def hooked_addresses(hooks_def):
     text = re.sub(r"/\*.*?\*/", "", open(hooks_def, encoding="utf-8").read(), flags=re.S)
     return {int(a, 16) for a in re.findall(r"^\s*HOOK(?:_OV\(\s*\d+\s*,|\()\s*([0-9a-f]{8})\s*,", text, re.M)}
@@ -670,7 +705,7 @@ class _PspRules:
 
 # ------------------------------------------------------------------ the translation
 def translate(p, variant, out, functions=None, use_exempt=False, overlays=False, vfloc_skip=None, psp_rules=True,
-              rlive=False):
+              rlive=False, cheats_list=None):
     if variant not in ("v0", "v4") and variant not in V5_STEPS:
         raise SystemExit("unknown variant %s" % variant)
     if use_exempt and variant == "v0":
@@ -750,6 +785,7 @@ def translate(p, variant, out, functions=None, use_exempt=False, overlays=False,
                     raise SystemExit("non-ABI exact starts missing from %s: %s" % (name, missing))
             ovs.append((name, ov, oimg, ofs, ctors))
     plan, livein, oanal, osets = {}, None, {}, {}
+    wide_args, wide_rets = {}, frozenset()
     if variant != "v0":
         res, livein = analyse(img, funcs, progress=progress("width"), roots={img.entry})
         for name, _ov, oimg, ofs, _c in ovs:
@@ -798,6 +834,13 @@ def translate(p, variant, out, functions=None, use_exempt=False, overlays=False,
     files, unsupported, todo = emit_units(img, FunctionSet(funcs, []), unit, roots=None, per_unit=150,
                                           progress=progress("emit"),
                                           **variant_opts(variant, plan, livein, frozenset(ex_main)))
+    if cheats_list:                                  # program-patch cheats built in (ps2rc/pipeline/cheats.py)
+        from ps2rc.pipeline import cheats as _cheats
+        say("cheats: %s" % cheats_list)
+        stats["cheats"] = _cheats.build(p, img, funcs, code, cheats_list,
+                                        variant_opts(variant, plan, livein, frozenset(ex_main)),
+                                        (livein, wide_args, wide_rets, set(ex.get("main", ()))),
+                                        cheat_refusals(p), files, unit, say)
     write(out, files)
     bad = {a for a, _m in unsupported}
     stats["main"] = {"units": len(files) - 2, "translated": len(todo) - len(bad), "stubbed": len(bad),
@@ -873,8 +916,12 @@ def main(argv):
     vfloc = opt("--vfloc-skip") or p.path("translate.vfloc_skip")
     rules = "--no-psp-rules" not in argv and bool(p.get("translate.psp_rules", True))
     rlive = "--rlive" in argv or bool(p.get("translate.rlive", False))
-    say("translate: pack %s, variant %s, functions %s -> %s" % (p.name, variant, functions, out))
-    translate(p, variant, out, functions, use_exempt, overlays, vfloc, rules, rlive)
+    cheats_list = opt("--cheats") or (p.path("translate.cheats") if p.get("translate.cheats") else None)
+    if cheats_list in ("", "none", "0"):
+        cheats_list = None
+    say("translate: pack %s, variant %s, functions %s -> %s%s" % (p.name, variant, functions, out,
+                                                               ", cheats %s" % cheats_list if cheats_list else ""))
+    translate(p, variant, out, functions, use_exempt, overlays, vfloc, rules, rlive, cheats_list)
 
 
 if __name__ == "__main__":

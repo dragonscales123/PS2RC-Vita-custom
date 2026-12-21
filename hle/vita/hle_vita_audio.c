@@ -53,6 +53,7 @@ static struct {
     uint64_t pushed, lost, mix_us, mix_calls, mix_frames, out_blocks, out_wait_us, out_busy_us, t_start;
     uint64_t boosts, boost_hops, out_hop_cpu;            /* out_hop_cpu: --sndprof, as_hop's CPU time (us) */
     int boosted;
+    volatile int paused, resync;                           /* hle_vita_audio_pause / _resync (the lifecycle) */
     uint32_t last_drops, last_under, nev, ev[96][4];       /* frame, 1 drop / 0 underrun, backlog, fill */
 } A = {.port = -1, .th_mix = -1, .th_out = -1, .sema = -1};
 
@@ -84,7 +85,7 @@ static int mix_main(SceSize args, void *argp)
 {
     (void)args; (void)argp;
     while (!A.stop) {
-        SceUInt to = MIX_POLL_US;
+        SceUInt to = A.paused ? 100000u : MIX_POLL_US;       /* (paused: the game makes nothing; a slow poll) */
         sceKernelWaitSema(A.sema, 1, &to);
         uint64_t t0 = sceKernelGetProcessTimeWide();
         unsigned f = hle_snd_pump();
@@ -103,6 +104,12 @@ static int out_main(SceSize args, void *argp)
     uint64_t last = sceKernelGetProcessTimeWide(), carry = 0;
     int cur = 0;
     while (!A.stop) {
+        if (A.paused) {                                        /* the lifecycle's pause: no output, the port idle */
+            sceKernelDelayThread(20000);
+            continue;
+        }
+        if (A.resync) { A.resync = 0; last = sceKernelGetProcessTimeWide(); carry = 0; }   /* (a pause / sleep is not
+                                                                                             elapsed playing time) */
         uint64_t t = sceKernelGetProcessTimeWide();
         uint64_t f = (t - last) * RATE + carry;                /* real time since the last hop, in output frames */
         last = t;
@@ -252,6 +259,15 @@ void hle_vita_audio_init(void)
         hle_vita_snd_opt == 2 ? "gap" : "time-stretch", A.port, RATE, AS_HOP, hle_vita_snd_lat_ms, hle_vita_snd_vol,
         hle_vita_snd_core, mask);
 }
+
+/* the lifecycle (hle_vita_life.c): on = the output stops after its block in flight (what is in the ring plays after the
+   pause), the mixer polls slowly; off = it goes on, re-timed. resync: a system sleep is over (no elapsed time from it) */
+void hle_vita_audio_pause(int on)
+{
+    if (on) A.paused = 1;
+    else { A.resync = 1; A.paused = 0; }
+}
+void hle_vita_audio_resync(void) { A.resync = 1; }
 
 /* --sndmask -1: the pack's rule asks for a mask (0x30000 / 0x70000); applied on a change, at most once a second (timing only:
    the mixer's work is the same wherever it runs). Returns the mask in force (0: not adaptive) */

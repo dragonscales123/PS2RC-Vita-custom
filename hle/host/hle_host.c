@@ -68,6 +68,7 @@
 #include "hle_prof.h"
 #include "hle_memcard.h"                                     /* --memcard */
 #include "hle_bootpace.h"                                    /* --rtclock */
+#include "hle_cheats.h"                                      /* --pnach, --cheats */
 #include "hle_fast.h"                                        /* --discslim (hle_x_set) */
 
 static FILE *logf_;
@@ -732,6 +733,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--rtclock") && i + 1 < argc) hle_rtclock_on = atoi(argv[++i]);   /* hle_bootpace.h */
         else if (!strcmp(argv[i], "--rtclockmax") && i + 1 < argc) hle_rtclock_max_ms = atoi(argv[++i]);
         else if (hle_ffwd_arg(argc, argv, &i)) ;              /* --ffwd N, --ffwd-at F0-F1,... (hle_bootpace.h) */
+        else if (hle_cheats_arg(argc, argv, &i)) ;            /* --pnach FILE, --cheats 0 (hle_cheats.h) */
         else if (hle_rtlog_arg(argc, argv, &i)) ;             /* --rtrec FILE, --rtplay FILE (hle_bootpace.h) */
         else if (!strcmp(argv[i], "--no-idle-skip")) hle_opt_idle_skip = 0;
         else if (!strcmp(argv[i], "--pad") && i + 1 < argc) pad_script(argv[++i]);
@@ -796,6 +798,7 @@ int main(int argc, char **argv)
     }
     if (!hle_disc_init(disc, discmap, meta)) { LOG("cannot initialise the disc map\n"); return 4; }
     LOG("disc map ready (host %.1f s)\n", hle_host_seconds());
+    hle_cheats_init(NULL);                                   /* --pnach FILE (the host has no data folder) */
     hle_set_vcallms_mode(hle_opt_vcallms);
     hle_pz_init();                                           /* --prof: zone timing from here */
     hle_boot_init(entry);

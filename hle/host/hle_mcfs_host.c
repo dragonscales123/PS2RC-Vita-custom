@@ -161,6 +161,13 @@ int64_t hle_plat_mc_read(const char *path, uint32_t off, void *dst, uint32_t n)
     if (fd < 0) return -1;
     HACT_ENTER(HA_MC);
     ssize_t r = pread(fd, dst, n, (off_t)off);
+#ifdef HLE_VITA
+    if (r < 0) {                                          /* (a handle the system dropped over a sleep: once more, new) */
+        hle_plat_mc_release();
+        if ((fd = cached(path, 0, 0)) >= 0) r = pread(fd, dst, n, (off_t)off);
+        LOG("memcard: read of %s failed: reopened, read again: %d\n", path, (int)r);
+    }
+#endif
     HACT_LEAVE(HA_MC);
     return r < 0 ? -1 : (int64_t)r;
 }
@@ -172,6 +179,13 @@ int64_t hle_plat_mc_write(const char *path, uint32_t off, const void *src, uint3
     if (!n) return 0;
     HACT_ENTER(HA_MC);
     ssize_t w = pwrite(fd, src, n, (off_t)off);
+#ifdef HLE_VITA
+    if (w < 0) {                                          /* (as the read) */
+        hle_plat_mc_release();
+        if ((fd = cached(path, 1, create)) >= 0) w = pwrite(fd, src, n, (off_t)off);
+        LOG("memcard: write of %s failed: reopened, written again: %d\n", path, (int)w);
+    }
+#endif
     HACT_LEAVE(HA_MC);
     return w < 0 ? -1 : (int64_t)w;
 }

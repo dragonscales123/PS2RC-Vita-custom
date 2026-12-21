@@ -96,6 +96,25 @@ programs, and fixes or speed-ups for single functions. Keep them neutral in name
 comments, and remember that a hand translation of the game's own code is derived
 from the game: it may stay in your local pack, but it must not be published.
 
+## Cheats
+
+Players control cheats with one PCSX2 `.pnach` file (raw / decrypted codes, e.g. a GameHacking.org export): every
+uncommented `patch=` line is on. Where the runtime looks for it: on the Vita `cheats.pnach` in the data folder
+(`ux0:data/ps2rc/<pack>/`, `--pnach NAME` for another file there); on the host only `--pnach FILE`. No file changes
+nothing; `--cheats 0` switches all cheats off for bug triage. The engine (`hle/core/hle_cheats.c`) applies the data
+codes (CodeBreaker / raw types 0-7, D, E, and PCSX2's byte / short / word / double patches) at the start of every vblank
+with PCSX2's semantics, and logs a summary at start and the first change each [group] makes.
+
+Writes into the translated code (`[memory] code`) are refused - the code is C, and the PSP / Vita keep runtime buffers
+in that range - unless the translation built the code in: `[translate] cheats = "<list>.pnach"` names a fixed list of
+program-patch codes, and `ps2rc/pipeline/cheats.py` translates every function they patch a second time with the patch
+applied (one version per combination of the cheats in that function), checks the version against the whole-program
+analyses its callers were translated with, and adds one flag test at the function's entry. A player's code that writes
+exactly those words turns the cheat on; any other program patch is logged "not supported". The translation log and
+`stats.json` "cheats" list what was built in and why anything was not (a function the HLE or a pack native replaces,
+a text-patched function, an interface the callers do not provide). Third-party codes are not yours to publish: keep
+such a list local.
+
 ## Local configuration
 
 `local.toml` at the repository root (never committed) tells PS2RC where things are

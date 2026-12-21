@@ -160,6 +160,9 @@ V5_STEPS = dict(V5_LEVELS, v5s3a=V5_S3A, v5s4y1=V5_Y1, v5s4y2=V5_Y2, v5s4y3=V5_Y
 #   analysis.retdemand.solve); stats: filled in
 RLIVE = {"on": False, "units": (), "full": frozenset(), "indirect": frozenset(), "stats": {}}
 VFLOC_SKIP = frozenset()                                 # set by the driver (ps2rc/pipeline/translate.py --vfloc-skip)
+LAST_EMIT = {}                                           # the last _emit_parts call's unit-wide state (unit, _LOCAL copy
+                                                         # with lowonly / vsh_safe / exempt ...): program-patch cheat
+                                                         # variants (ps2rc/pipeline/cheats.py) are translated in it
 V5_EXACT = frozenset({"clampmin2", "ctxal", "ctx32"})   # levers also for exact functions (ctx32: only its sp/gp part)
 _SPGP = (28, 29)
 _ARG_MASK = 0xFF0                                       # a0-a3, t0-t3
@@ -2000,6 +2003,8 @@ def _emit_parts(img, fs, roots, cache, prefix, narrow, fpu_fast, abi, livein, ex
             RLIVE["stats"][unit] = {"functions": len(dem), "indirect_demand": ind,
                                     "demand_histogram": {"%02x" % k: v for k, v in
                                                          sorted(Counter(dem[a] for a in todo if a in dem).items())}}
+        LAST_EMIT.clear()
+        LAST_EMIT.update(unit=unit, local=dict(_LOCAL))
         decls = ["void %s(R5900Ctx *c);" % fname(a) for a in todo]
         bodies = []
         from ps2rc.pipeline import parallel as _par       # PS2RC_TRANSLATE_JOBS > 1: the same text from a pool

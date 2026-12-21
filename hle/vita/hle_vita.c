@@ -6,7 +6,8 @@
  * (ux0:data/ps2rc/<pack>/, made from the user's own disc on their PC):
  *     disc/            the extracted boot files + DISC.ISO (the user's disc image)   discmap.txt, iso_meta.bin
  *     memcard/         slot 1 (optional)        args.txt   host-harness options (optional, one line)
- *                      (--memcard <folder>: another folder in the data folder as slot 1)
+ *                      (--memcard <folder>: another folder in the data folder as slot 1; --cards saves: the card folder
+ *                      in ux0:data/ps2rc-saves/<pack>/ instead, outside the data folder: hle_vita_life.c)
  * Outputs there: run.log (the core's log) and results.txt (the timing summary). The screen shows a status block:
  * real time, game (virtual) time, their ratio over the last 10 s and the whole run, vblanks per second.
  * Options in args.txt: --max-seconds N, --max-frames N, --verbose N, --pad T0-T1:MASK[@XX,YY],..., --paced [1|0], --pacelag MS, --rtclock 0|1, --rtclockmax MS,
@@ -37,6 +38,7 @@
 #include "hle_prof.h"
 #include "hle_memcard.h"
 #include "hle_bootpace.h"                      /* --rtclock */
+#include "hle_cheats.h"                        /* cheats.pnach, --cheats, --pnach */
 #include "hle_vita_gxm.h"
 #include "hle_vita_pad.h"
 #include "hle_vita_netlog.h"
@@ -65,6 +67,30 @@ unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 static FILE *logf_;
 static uint64_t t0_us;
 static int paced, max_seconds_set, psp_layout = 1, clock_mhz = 444, gpu_mhz = 222, xbar_mhz = 166;
+/* the lifecycle (hle_vita_life.c): --life, --powertick, --cards; the card folder's name (--memcard, default "memcard") */
+int hle_vita_life_arg(int argc, char **argv, int *i);
+void hle_vita_cards_setup(const char *name, int live_input);
+void hle_vita_life_start(int live_input);
+void hle_vita_life_frame(void);
+void hle_vita_life_tick(void);
+static const char *card_name = "memcard";
+/* the clocks this run asked for (--clock, --gpuclock, --xbarclock; bus 222), set at the start and again after a system
+   resume / pause (hle_vita_life.c): only_if_low - only when the system lowered one (the 30 s check); a change is logged */
+void hle_vita_clocks_apply(const char *why, int only_if_low)
+{
+    int a0 = scePowerGetArmClockFrequency(), b0 = scePowerGetBusClockFrequency(), g0 = scePowerGetGpuClockFrequency(),
+        x0 = scePowerGetGpuXbarClockFrequency();
+    int low = a0 < clock_mhz || b0 < 222 || (gpu_mhz > 0 && g0 < gpu_mhz) || (xbar_mhz > 0 && x0 < xbar_mhz);
+    if (only_if_low && !low) return;
+    scePowerSetArmClockFrequency(clock_mhz);
+    scePowerSetBusClockFrequency(222);
+    if (gpu_mhz > 0) scePowerSetGpuClockFrequency(gpu_mhz);
+    if (xbar_mhz > 0) scePowerSetGpuXbarClockFrequency(xbar_mhz);
+    if (low || !only_if_low)
+        LOG("VITA clocks (%s): ARM %d -> %d, bus %d -> %d, GPU %d -> %d, crossbar %d -> %d MHz%s\n", why, a0,
+            scePowerGetArmClockFrequency(), b0, scePowerGetBusClockFrequency(), g0, scePowerGetGpuClockFrequency(), x0,
+            scePowerGetGpuXbarClockFrequency(), low ? " (one was LOW)" : "");
+}
 
 /* ------------------------------------------------------------------ time */
 static uint64_t now_us(void) { return sceKernelGetProcessTimeWide() - t0_us; }
@@ -528,7 +554,7 @@ static void status_update(int final)
     if (lite < 2 || final || upd_n % 5 == 0) hle_plat_log_flush();   /* a crash loses at most a second of log (x_statlite 2: 5 s) */
     uint64_t q5 = sceKernelGetProcessTimeWide();
     { extern void hle_vita_input_flush(int final); hle_vita_input_flush(final); }   /* --record-input: asks the game thread (final: now) */
-    sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);   /* no dimming or auto-sleep during a run */
+    hle_vita_life_tick();                                     /* --powertick: no dimming / auto-standby while it says so */
     uint64_t q6 = sceKernelGetProcessTimeWide();
     su_t[0] += q1 - q0; su_t[1] += q2 - q1; su_t[2] += q3 - q2; su_t[3] += q4 - q3; su_t[4] += q5 - q4; su_t[5] += q6 - q5;
     if (++su_n % 30 == 0 || final) {
@@ -714,8 +740,9 @@ void hle_vita_mem_log(const char *why)
         "inside, of %u KB (%u KB never used)\n", why, m, c, p, min_main_kb, (unsigned)(mi.uordblks >> 10),
         (unsigned)(mi.fordblks >> 10), (unsigned)(_newlib_heap_size_user >> 10),
         (unsigned)(((size_t)_newlib_heap_size_user > mi.arena ? (size_t)_newlib_heap_size_user - mi.arena : 0) >> 10));
-    LOG("VITA power: %s: battery %d %%, %s, charging %d, %d mV, battery temp %d (0.01 C), ARM %d MHz, GPU %d MHz\n", why,
-        scePowerGetBatteryLifePercent(), scePowerIsPowerOnline() ? "on AC" : "on battery", scePowerIsBatteryCharging(),
+    LOG("VITA power: %s: battery %d %% (%d of %d mAh), %s, charging %d, %d mV, battery temp %d (0.01 C), ARM %d MHz, "
+        "GPU %d MHz\n", why, scePowerGetBatteryLifePercent(), scePowerGetBatteryRemainCapacity(),
+        scePowerGetBatteryFullCapacity(), scePowerIsPowerOnline() ? "on AC" : "on battery", scePowerIsBatteryCharging(),
         scePowerGetBatteryVolt(), scePowerGetBatteryTemp(), scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency());
     hle_heap_acct_report(why);                                /* --heapacct: the callers holding it */
     stacks_log(why);
@@ -855,12 +882,14 @@ void *hle_plat_big_alloc(size_t size)
 /* ------------------------------------------------------------------ files: sceIo, positioned reads */
 #define MAX_FILES 256
 static SceUID fds[MAX_FILES];
+static char *fd_path[MAX_FILES];                              /* (a read that fails is tried once more on a new handle) */
 static int nfds;
 int hle_plat_open(const char *path)
 {
     SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
     if (fd < 0 || nfds >= MAX_FILES) return -1;
     fds[nfds] = fd;
+    fd_path[nfds] = strdup(path);
     return nfds++;
 }
 int64_t hle_plat_pread(int h, uint64_t off, void *dst, uint32_t n)
@@ -868,6 +897,18 @@ int64_t hle_plat_pread(int h, uint64_t off, void *dst, uint32_t n)
     if (h < 0 || h >= nfds) return -1;
     HACT_ENTER(HA_DISC);
     int64_t r = sceIoPread(fds[h], dst, n, (SceOff)off);
+    if (__builtin_expect(r < 0, 0) && fd_path[h]) {         /* (e.g. a handle the system dropped over a sleep) */
+        static unsigned said;
+        SceUID fd = sceIoOpen(fd_path[h], SCE_O_RDONLY, 0);
+        int64_t r2 = fd >= 0 ? sceIoPread(fd, dst, n, (SceOff)off) : -1;
+        if (said++ < 20)
+            LOG("VITA: disc read of %s failed (%08x): reopened (%08x), read again: %lld\n", fd_path[h], (unsigned)r,
+                (unsigned)fd, (long long)r2);
+        if (fd >= 0) {
+            if (r2 >= 0) { sceIoClose(fds[h]); fds[h] = fd; r = r2; }
+            else sceIoClose(fd);
+        }
+    }
     HACT_LEAVE(HA_DISC);
     return r;
 }
@@ -906,6 +947,7 @@ void hle_plat_frame(void)
     static int hitch_up;
     if (__builtin_expect(!hitch_up, 0)) hitch_up = 1, hle_vita_hitch_start();   /* the freeze detector (hle_vita_hitch.c) */
     hle_vita_hitch_frame();
+    hle_vita_life_frame();                                    /* the PS button's pause, a system resume (hle_vita_life.c) */
     hle_vita_overlay_poll();
     t1 = sceKernelGetProcessTimeWide();
     if (!st_thread()) status_update(0);
@@ -1082,6 +1124,7 @@ static void read_args(void)
         else if (!strcmp(a, "--fz255test") && v) hle_x_set("fz255test", atoi(argv[++i]));   /* hle_fz255.c self-test */
         else if (!strcmp(a, "--rtclockmax") && v) hle_rtclock_max_ms = atoi(argv[++i]);
         else if (hle_ffwd_arg(argc, argv, &i)) ;                   /* --ffwd N, --ffwd-at (hle_bootpace.h) */
+        else if (hle_cheats_arg(argc, argv, &i)) ;                 /* --cheats 0, --pnach NAME (hle_cheats.h) */
         else if (hle_rtlog_arg(argc, argv, &i)) ;                  /* --rtrec FILE, --rtplay FILE (hle_bootpace.h) */
         else if (!strcmp(a, "--gpuprobe") && v) hle_x_set("gpuprobe", atoi(argv[++i]));   /* hle_vita_gxm.c: GPUPROBE lines */
         else if (!strcmp(a, "--presentstate") && v) hle_x_set("presentstate", atoi(argv[++i]));   /* x_presentstate: hle_vita_gxm.c */
@@ -1091,13 +1134,10 @@ static void read_args(void)
         else if (!strcmp(a, "--iopc1mask") && v) iopc1_mask = (int)strtol(argv[++i], NULL, 0);   /* its CPU affinity */
         else if (!strcmp(a, "--aspect") && v) aspect_wide = !strcmp(argv[++i], "16:9");   /* a game's widescreen mode */
         else if (!strcmp(a, "--osdshift") && v) osd_shift = atoi(argv[++i]);              /* OLED: text moved, dimmed */
-        else if (!strcmp(a, "--memcard") && v) {             /* another card folder in the data folder (benchmark runs
-                                                                 on an empty card, the player's saves untouched) */
-            static char mc[256];
-            snprintf(mc, sizeof mc, VITA_DATA_DIR "/%s", argv[++i]);
-            sceIoMkdir(mc, 0777);
-            hle_mc_host_dir = mc;
-        }
+        else if (!strcmp(a, "--memcard") && v) card_name = argv[++i];   /* another card folder (benchmark runs on an
+                                                                 empty card, the player's saves untouched): in the data
+                                                                 folder, or with --cards saves in the saves folder */
+        else if (hle_vita_life_arg(argc, argv, &i)) ;             /* --life, --powertick, --powergrace, --cards */
         else if (!strcmp(a, "--no-idle-skip")) hle_opt_idle_skip = 0;
         else if (!strcmp(a, "--full-layout")) psp_layout = 0;
         else if (!strcmp(a, "--clock") && v) clock_mhz = atoi(argv[++i]);
@@ -1119,6 +1159,7 @@ static void read_args(void)
         else LOG("args.txt: unknown option %s\n", a);
     }
     args_done = 1;
+    hle_cheats_init(VITA_DATA_DIR);                           /* the data folder's cheats.pnach, if any */
     memset(fbl_ok, 0, sizeof fbl_ok);                         /* (x_statlite: every line drawn again once) */
     /* --rtclock: the idle points forgive no lag the catch-up still takes (--pacelag at least --rtclockmax) */
     if (hle_rtclock_on && !pacelag_set && pace_lag_ms < hle_rtclock_max_ms) pace_lag_ms = hle_rtclock_max_ms;
@@ -1213,7 +1254,6 @@ static int app_main(void)
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
     sceIoMkdir("ux0:data/ps2rc", 0777);                       /* the data folder and its card, if missing */
     sceIoMkdir(VITA_DATA_DIR, 0777);
-    sceIoMkdir(VITA_DATA_DIR "/memcard", 0777);
     {   /* the log: first a plain sceIo write (its error code on screen), then the newlib stream. The last run's log is
            kept as run_prev.log (a tester who restarts after a problem has not lost its log yet) */
         sceIoRemove(VITA_DATA_DIR "/run_prev.log");
@@ -1236,11 +1276,15 @@ static int app_main(void)
     setvbuf(logf_, NULL, _IOFBF, 1 << 20);
     remove(VITA_DATA_DIR "/results.txt");
     hle_max_seconds = 600;
-    hle_mc_host_dir = VITA_DATA_DIR "/memcard";
     read_args();
     if (fb) osd_setup();
     /* live input (the default without --pad): a game to play, so no run time limit unless --max-seconds asks one */
-    if (hle_vita_pad_setup() && !max_seconds_set) hle_max_seconds = 1 << 30;
+    {
+        int live = hle_vita_pad_setup();
+        hle_vita_cards_setup(card_name, live);                /* slot 1's folder: hle_mc_host_dir (--cards; default by the input) */
+        if (live && !max_seconds_set) hle_max_seconds = 1 << 30;
+        hle_vita_life_start(live);                            /* --life, --powertick (defaults by the input) */
+    }
     scePowerSetArmClockFrequency(clock_mhz);
     scePowerSetBusClockFrequency(222);
     if (gpu_mhz > 0) scePowerSetGpuClockFrequency(gpu_mhz);          /* the GPU and its crossbar (as the system left */
