@@ -23,6 +23,9 @@
  * rx ry lx ly" (read = the pad read's number, vtime in EE cycles) into FILE in the data folder; the host replays it with
  * --replay-input FILE, read for read (a host repro of a device session).
  * --invert-rs N (default 0): the right stick inverted (the camera in most games): 1 vertical, 2 horizontal, 3 both.
+ * --camx N, --camy N (default 100): the right stick's horizontal / vertical speed in per cent, 20-200.
+ * --camkeys 1 (default 0): the three above changed while playing, SELECT held + D-pad / face buttons (hle_vita_cam.h),
+ * shown on the screen for a moment and kept in camera.cfg in the data folder; editing them in args.txt takes over again.
  * --rear-lr 1 (default 0): the four front-touch bar buttons move to the rear panel's corners (RTL RTR RBL RBR, each
  * the outer 30 % of the width by 40 % of the height, so hands resting on the middle of the panel press nothing); the
  * front bars then do nothing. --pad-map after it still changes any zone.
@@ -50,6 +53,7 @@
 #include "hle.h"
 #include "hle_memcard.h"                                     /* hle_mc_host_dir */
 #include "hle_vita_pad.h"
+#include "hle_vita_cam.h"
 #include "hle_bootpace.h"                                     /* --ffwd: hle_ffwd_rate, hle_ffwd_held */
 
 #define PS2_SELECT   0x0001u
@@ -70,7 +74,9 @@
 #define PS2_SQUARE   0x8000u
 
 enum { IN_DEFAULT, IN_SCRIPT, IN_LIVE, IN_MIX };
-static int in_mode = IN_DEFAULT, dead = 24, wide = 1, live_on, invert_rs, rear_lr;
+static int in_mode = IN_DEFAULT, dead = 24, wide = 1, live_on, rear_lr;
+static CamOpt cam = {0, 100, 100}, cam_args;                  /* the camera options now; as args.txt gave them */
+static int cam_keys_on;                                       /* --camkeys */
 static int ffwd_key = -1;                                     /* --ffwdkey: the source (S_*), -1 = none */
 static char ffwd_key_name[16] = "L";               /* the L shoulder (PS2 L1), as the International version (user 2026-11-20) */
 static int ffwd_toggle = 1;                                   /* --ffwdtoggle N: 1 (default) a press switches it on/off, 0 hold */
@@ -270,6 +276,64 @@ void hle_vita_overlay_poll(void)
     was = on;
 }
 
+/* ------------------------------------------------------------------ the camera options (hle_vita_cam.h) */
+#ifndef VITA_DATA_DIR
+#define VITA_DATA_DIR "ux0:data/ps2rc/" HLE_PACK_NAME
+#endif
+#define CAM_FILE VITA_DATA_DIR "/camera.cfg"
+void hle_vita_toast(const char *const *line, int n);          /* hle_vita.c */
+/* camera.cfg: the options, then the args.txt values they were changed from; other values in args.txt now = the player
+   edited it since: args.txt counts */
+static void cam_load(void)
+{
+    cam_args = cam;
+    FILE *f = fopen(CAM_FILE, "r");
+    if (!f) return;
+    CamOpt o, a;
+    int n = fscanf(f, "invert %d x %d y %d args %d %d %d", &o.invert, &o.sx, &o.sy, &a.invert, &a.sx, &a.sy);
+    fclose(f);
+    if (n != 6) { LOG("pad: camera.cfg not readable: args.txt's camera options\n"); return; }
+    if (a.invert != cam.invert || a.sx != cam.sx || a.sy != cam.sy) {
+        LOG("pad: camera.cfg is older than args.txt's camera options: args.txt counts\n");
+        return;
+    }
+    cam.invert = o.invert & 3;
+    cam.sx = cam_speed(o.sx);
+    cam.sy = cam_speed(o.sy);
+}
+static void cam_save(void)
+{
+    FILE *f = fopen(CAM_FILE, "w");
+    int ok = f && fprintf(f, "invert %d x %d y %d args %d %d %d\n", cam.invert, cam.sx, cam.sy, cam_args.invert,
+                          cam_args.sx, cam_args.sy) > 0;
+    if (f && fclose(f)) ok = 0;
+    LOG("pad: camera: invert %d, speed x %d%% y %d%%%s\n", cam.invert, cam.sx, cam.sy, ok ? "" : " (camera.cfg NOT saved)");
+}
+static void cam_show(void)
+{
+    char v[48], h[48];
+    snprintf(v, sizeof v, "UP/DOWN     %s  SPEED %3d%%", cam.invert & 1 ? "INVERTED" : "NORMAL  ", cam.sy);
+    snprintf(h, sizeof h, "LEFT/RIGHT  %s  SPEED %3d%%", cam.invert & 2 ? "INVERTED" : "NORMAL  ", cam.sx);
+    const char *l[3] = {"CAMERA", v, h};
+    hle_vita_toast(l, 3);
+}
+/* the held buttons without the camera keys */
+static unsigned cam_poll(unsigned held)
+{
+    static const struct { uint32_t vita; unsigned ck; } b[] = {
+        {SCE_CTRL_SELECT, CK_SELECT}, {SCE_CTRL_UP, CK_UP}, {SCE_CTRL_DOWN, CK_DOWN}, {SCE_CTRL_LEFT, CK_LEFT},
+        {SCE_CTRL_RIGHT, CK_RIGHT}, {SCE_CTRL_TRIANGLE, CK_TRIANGLE}, {SCE_CTRL_CROSS, CK_CROSS},
+        {SCE_CTRL_CIRCLE, CK_CIRCLE}, {SCE_CTRL_SQUARE, CK_SQUARE}};
+    static CamKeys keys;
+    unsigned down = held & (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_START) ? CK_OTHER : 0, pass, all = 0, out = 0;
+    for (unsigned k = 0; k < sizeof b / sizeof b[0]; k++) if (held & b[k].vita) down |= b[k].ck;
+    int r = cam_keys(&keys, &cam, down, &pass);
+    for (unsigned k = 0; k < sizeof b / sizeof b[0]; k++) { all |= b[k].vita; if (pass & b[k].ck) out |= b[k].vita; }
+    if (r & CAM_CHANGED) cam_show();
+    if (r & CAM_SAVE) cam_save();
+    return (held & ~all) | out;
+}
+
 /* ------------------------------------------------------------------ the read */
 unsigned hle_vita_pad_reads;                                  /* the game's pad reads (the 10 s log line) */
 static uint16_t live_read(uint8_t sticks[4])
@@ -299,11 +363,11 @@ static uint16_t live_read(uint8_t sticks[4])
             held |= d.buttons;                                /* (the newest sample at least) */
             held_all = held;
             last_ts = newest;
+            if (cam_keys_on) held = cam_poll(held);
             for (int k = 0; k < S_FTL; k++)
                 if (held & src_vita[k]) m |= src_map[k];
             stick(d.rx, d.ry, &st[0], &st[1]);
-            if (invert_rs & 1) st[1] = (uint8_t)(256 - st[1] > 255 ? 255 : 256 - st[1]);   /* (0x80 stays 0x80) */
-            if (invert_rs & 2) st[0] = (uint8_t)(256 - st[0] > 255 ? 255 : 256 - st[0]);
+            cam_apply(&cam, &st[0], &st[1]);
             stick(d.lx, d.ly, &st[2], &st[3]);
         }
         unsigned z = touch_zones();
@@ -343,9 +407,6 @@ static uint16_t live_read(uint8_t sticks[4])
     return m;
 }
 
-#ifndef VITA_DATA_DIR
-#define VITA_DATA_DIR "ux0:data/ps2rc/" HLE_PACK_NAME
-#endif
 static FILE *rec_f;                                           /* --record-input */
 static char rec_name[200];
 static int rec_session = -1;                                  /* --record-session: -1 default (on with --record-input) */
@@ -649,7 +710,10 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
     if (!strcmp(a, "--mark")) { mark_opt = atoi(v); (*i)++; return 1; }
     if (!strcmp(a, "--ffwdtoggle")) { ffwd_toggle = atoi(v) != 0; (*i)++; return 1; }
     if (!strcmp(a, "--ffwdkey")) { snprintf(ffwd_key_name, sizeof ffwd_key_name, "%s", v); (*i)++; return 1; }
-    if (!strcmp(a, "--invert-rs")) { invert_rs = atoi(v) & 3; (*i)++; return 1; }
+    if (!strcmp(a, "--invert-rs")) { cam.invert = atoi(v) & 3; (*i)++; return 1; }
+    if (!strcmp(a, "--camx")) { cam.sx = cam_speed(atoi(v)); (*i)++; return 1; }
+    if (!strcmp(a, "--camy")) { cam.sy = cam_speed(atoi(v)); (*i)++; return 1; }
+    if (!strcmp(a, "--camkeys")) { cam_keys_on = atoi(v) != 0; (*i)++; return 1; }
     if (!strcmp(a, "--pad")) pad_script(v);
     else if (!strcmp(a, "--input")) {
         if (!strcmp(v, "script")) in_mode = IN_SCRIPT;
@@ -694,7 +758,15 @@ int hle_vita_pad_setup(void)
     if (in_mode == IN_LIVE && n_pad_ev) LOG("pad: --input live: the --pad script (%d presses) is ignored\n", n_pad_ev);
     live_on = in_mode != IN_SCRIPT;
     static const char *const mn[] = {"?", "script", "live", "mix"};
-    if (invert_rs || rear_lr) LOG("pad: --invert-rs %d, --rear-lr %d\n", invert_rs, rear_lr);
+    if (cam_keys_on && live_on && hle_ffwd_rate > 0 && word_eq(ffwd_key_name, strlen(ffwd_key_name), "SELECT")) {
+        LOG("pad: --camkeys: SELECT is the fast-forward key: camera keys off\n");
+        cam_keys_on = 0;
+    }
+    if (cam_keys_on && live_on) cam_load();
+    if (cam.invert || rear_lr) LOG("pad: --invert-rs %d, --rear-lr %d\n", cam.invert, rear_lr);
+    if (cam_keys_on || cam.sx != 100 || cam.sy != 100)
+        LOG("pad: camera: invert %d, speed x %d%% y %d%%, camera keys %s\n", cam.invert, cam.sx, cam.sy,
+            cam_keys_on ? "on (SELECT + D-pad / face buttons)" : "off");
     LOG("pad: input %s (%d scripted presses%s)\n", mn[in_mode], n_pad_ev,
         in_mode == IN_MIX ? ", then the Vita's controls" : "");
     if (in_mode == IN_MIX) LOG("pad: mix: the script until %.3f s of game time, then the Vita's controls\n", script_end);

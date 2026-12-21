@@ -284,6 +284,55 @@ int hle_vita_osd_save(const char *name)
         aspect_wide ? "16:9" : "4:3");
     return r;
 }
+/* a panel of a few lines over the picture for 2.5 s (the camera options), also with the status text hidden: two small
+   textures of its own, the one the screen does not use drawn, then switched to. Made at the first call. One caller at a
+   time (the pad read) */
+#define TOAST_W 480
+#define TOAST_LINES 4
+#define TOAST_H (TOAST_LINES * LH + 8)
+static uint32_t *toast_mem[2];
+static SceGxmTexture tex_toast[2];
+static volatile int toast_cur;
+static volatile uint32_t toast_end;                           /* process time (us, low word); 0 = none */
+void hle_vita_toast(const char *const *line, int n)
+{
+    static int failed;
+    if (!gpu_ok || failed) return;
+    if (!toast_mem[1]) {
+        SceUID uid;
+        for (int k = 0; k < 2; k++) {
+            toast_mem[k] = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, TOAST_W * TOAST_H * 4, &uid);
+            if (!toast_mem[k]) { failed = 1; LOG("VITA: no memory for the panel\n"); return; }
+            sceGxmTextureInitLinear(&tex_toast[k], toast_mem[k], SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, TOAST_W, TOAST_H, 0);
+        }
+    }
+    int c = toast_cur ^ 1;
+    uint32_t *d = toast_mem[c];
+    if (n > TOAST_LINES) n = TOAST_LINES;
+    for (int i = 0; i < TOAST_W * TOAST_H; i++) d[i] = i < TOAST_W * (n * LH + 8) ? 0xC0000000u : 0;
+    for (int l = 0; l < n; l++)
+        for (int col = 0; line[l][col] && col < (TOAST_W - 16) / CW; col++) {
+            const char *p = strchr(font_chars, line[l][col]);
+            if (!p) continue;
+            const uint8_t *g = font_rows[p - font_chars];
+            for (int y = 0; y < 5 * SC; y++)
+                for (int x = 0; x < 3 * SC; x++)
+                    if (g[y / SC] & (4 >> (x / SC))) d[(6 + l * LH + y) * TOAST_W + 8 + col * CW + x] = l ? 0xFFFFFFFFu : 0xFF40FFFFu;
+        }
+    __sync_synchronize();
+    toast_cur = c;
+    toast_end = (sceKernelGetProcessTimeLow() + 2500000u) | 1u;
+}
+/* what the present lays over the picture: the panel while it lasts, else the status text */
+static const SceGxmTexture *overlay_tex(void)
+{
+    uint32_t e = toast_end;
+    if (e) {
+        if ((int32_t)(e - sceKernelGetProcessTimeLow()) > 0) return &tex_toast[toast_cur];
+        toast_end = 0;
+    }
+    return &tex_text[text_cur];
+}
 static uint32_t *game_px;                                     /* 640 x 512 RGBA: the software picture */
 #define GAME_W 640
 #define GAME_H 512
@@ -370,11 +419,11 @@ static void present(int game)
     }
     float w = aspect_wide ? FB_W : FB_H * 4.0f / 3.0f, x0 = (FB_W - w) / 2;   /* 4:3 at the screen height, or
                                                                                  the whole screen (--aspect 16:9) */
-    if (gw < 0) hle_gxm_present((const SceGxmTexture *)gpu_tex, x0, 0, x0 + w, FB_H, gpu_uv, &tex_text[text_cur]);
+    if (gw < 0) hle_gxm_present((const SceGxmTexture *)gpu_tex, x0, 0, x0 + w, FB_H, gpu_uv, overlay_tex());
     else if (gw > 0) {
         float uv[4] = {0, 0, (float)gw / GAME_W, (float)gh / GAME_H};
-        hle_gxm_present(&tex_game, x0, 0, x0 + w, FB_H, uv, &tex_text[text_cur]);
-    } else hle_gxm_present(NULL, 0, 0, 0, 0, NULL, &tex_text[text_cur]);
+        hle_gxm_present(&tex_game, x0, 0, x0 + w, FB_H, uv, overlay_tex());
+    } else hle_gxm_present(NULL, 0, 0, 0, 0, NULL, overlay_tex());
 }
 
 /* (recipe: a pack's first-start shader warm-up, before the game runs) two lines of the status text, presented now */
