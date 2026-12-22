@@ -337,6 +337,8 @@ int hle_pack_vblank_pal50(void) __attribute__((weak));
    buttons / sticks (hle_plat_pad_read), then hle_pack_pad_filter if the pack has one (it may replace them: an in-run
    autopilot drives the game through it; buttons active high, sticks rx ry lx ly) */
 void hle_pack_pad_filter(uint16_t *buttons, uint8_t sticks[4]) __attribute__((weak));
+/* 1 while the game shows its PAUSE screen (Vita: the camera menu is there, hle_vita_pad.c); any thread */
+int hle_pack_paused(void) __attribute__((weak));
 uint16_t hle_pad_read(uint8_t sticks[4]);
 extern uint64_t hle_stat_vcallms_hle;    /* VCALLMS run by the pack's VU0 micro HLE (counted by the pack) */
 

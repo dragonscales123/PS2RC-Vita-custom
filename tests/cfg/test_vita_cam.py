@@ -7,8 +7,8 @@ import pytest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
-SEL, UP, DOWN, LEFT, RIGHT, TRI, CROSS, CIRCLE, SQUARE, OTHER = (1 << i for i in range(10))
-CHANGED, SAVE = 1, 2
+UP, DOWN, LEFT, RIGHT = 1, 2, 4, 8
+DRAW, SAVE, CLOSE = 1, 2, 4
 
 
 @pytest.fixture(scope="module")
@@ -23,45 +23,42 @@ def exe(tmp_path_factory):
 
 
 def seq(exe, frames):
-    r = subprocess.run([exe, "seq"], input="\n".join("%x" % f for f in frames), capture_output=True, text=True, check=True)
-    rows = [ln.split() for ln in r.stdout.splitlines()]
-    return [(int(a, 16), int(b), (int(c), int(d), int(e))) for a, b, c, d, e in rows]
+    """frames: (paused, D-pad) -> per frame (to the game, result, row, (invert, sx, sy))"""
+    r = subprocess.run([exe, "seq"], input="\n".join("%d %x" % f for f in frames), capture_output=True, text=True, check=True)
+    return [(int(a, 16), int(b), int(w), (int(c), int(d), int(e))) for a, b, w, c, d, e in map(str.split, r.stdout.splitlines())]
+
+
+def taps(*keys):
+    return [f for k in keys for f in ((1, k), (1, 0))]
 
 
 def test_axis(exe):
     assert subprocess.run([exe, "axis"], capture_output=True, text=True).stdout == "axis ok\n"
 
 
-def test_toggles_hidden_from_game_and_saved_once(exe):
-    r = seq(exe, [SEL, SEL | UP, SEL | UP, SEL, SEL | LEFT, SEL, 0, 0])
-    assert all(p == 0 for p, _, _ in r)                       # neither SELECT nor the keys reach the game
-    assert [x for _, x, _ in r] == [0, CHANGED, 0, 0, CHANGED, 0, SAVE, 0]
-    assert r[1][2] == (1, 100, 100) and r[-1][2] == (3, 100, 100)
+def test_not_paused_is_untouched(exe):
+    keys = [UP, UP | LEFT, 0, DOWN, RIGHT, 0]
+    r = seq(exe, [(0, k) for k in keys])
+    assert [x[0] for x in r] == keys and all(x[1:] == (0, 0, (0, 100, 100)) for x in r)
 
 
-def test_speed_steps_and_limits(exe):
-    r = seq(exe, [SEL] + [SEL | TRI, SEL] * 15 + [SEL | SQUARE, SEL] * 15 + [0])
-    assert r[-1][2] == (0, 20, 200)
+def test_opens_toggles_and_closes(exe):
+    r = seq(exe, [(1, 0)] + taps(RIGHT, DOWN, LEFT) + [(0, 0)])
+    assert [x[1] for x in r] == [DRAW, DRAW | SAVE, 0, DRAW, 0, DRAW | SAVE, 0, CLOSE]
+    assert r[-1][3] == (3, 100, 100) and all(x[0] == 0 for x in r)
 
 
-def test_select_alone_is_a_tap_on_release(exe):
-    r = seq(exe, [SEL, SEL, SEL] + [0] * 8)
-    assert [p for p, _, _ in r] == [0, 0, 0] + [SEL] * 6 + [0, 0]
-    assert r[-1][2] == (0, 100, 100) and all(x == 0 for _, x, _ in r)
+def test_rows_wrap_and_speeds_stop_at_limits(exe):
+    r = seq(exe, taps(UP) + taps(*[LEFT] * 15) + taps(UP) + taps(*[RIGHT] * 15))
+    assert r[-1][2:] == (2, (0, 20, 200))
+    assert r[-2][1] == DRAW                                   # at the limit: nothing to save
 
 
-def test_key_released_after_select_does_not_leak(exe):
-    r = seq(exe, [SEL, SEL | CROSS, CROSS, CROSS, 0, CROSS])
-    assert [p for p, _, _ in r] == [0, 0, 0, 0, 0, CROSS]
+def test_holding_counts_once(exe):
+    assert seq(exe, [(1, RIGHT)] * 20)[-1][3][0] == 1
 
 
-def test_other_buttons_untouched(exe):
-    assert [p for p, _, _ in seq(exe, [UP, UP | CROSS, OTHER, 0])] == [UP, UP | CROSS, OTHER, 0]
-    # a direction already held when SELECT goes down keeps going to the game and changes nothing
-    r = seq(exe, [UP, UP | SEL, UP | SEL, UP])
-    assert [p for p, _, _ in r][:3] == [UP, UP, UP] and r[-1][2][0] == 0
-
-
-def test_game_combinations_with_select(exe):
-    r = seq(exe, [OTHER, OTHER | SEL, OTHER | SEL | UP, 0, 0])
-    assert [p for p, _, _ in r] == [OTHER, OTHER | SEL, OTHER | SEL | UP, 0, 0] and r[-1][2] == (0, 100, 100)
+def test_direction_held_across_the_pause(exe):
+    # held when the pause starts: no change; held when it ends: hidden from the game until let go
+    r = seq(exe, [(0, UP), (1, UP), (1, 0), (1, DOWN), (0, DOWN), (0, 0), (0, DOWN)])
+    assert [x[0] for x in r] == [UP, 0, 0, 0, 0, 0, DOWN] and r[1][2] == 0

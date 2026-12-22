@@ -1,7 +1,7 @@
 /* vita_cam_main.c - host harness for hle/vita/hle_vita_cam.h (tests/cfg/test_vita_cam.py).
  *   vita_cam_t axis        every stick value: 100 % is the plain / the earlier --invert-rs arithmetic; centre stays
  *                          centre, order and direction kept at every speed
- *   vita_cam_t seq         stdin: the held buttons (CK_*, hex) of each frame -> "pass(hex) result invert sx sy" */
+ *   vita_cam_t seq         stdin: "paused dpad(CK_*, hex)" of each frame -> "pass(hex) result row invert sx sy" */
 #include <stdio.h>
 #include <string.h>
 #include "hle_vita_cam.h"
@@ -23,12 +23,13 @@ int main(int argc, char **argv)
         puts("axis ok");
         return 0;
     }
-    CamKeys k = {0};
+    CamMenu m = {0};
     CamOpt o = {0, 100, 100};
     unsigned d, pass;
-    while (scanf("%x", &d) == 1) {
-        int r = cam_keys(&k, &o, d, &pass);
-        printf("%x %d %d %d %d\n", pass, r, o.invert, o.sx, o.sy);
+    int p;
+    while (scanf("%d %x", &p, &d) == 2) {
+        int r = cam_menu(&m, &o, p, d, &pass);
+        printf("%x %d %d %d %d %d\n", pass, r, m.row, o.invert, o.sx, o.sy);
     }
     return 0;
 }

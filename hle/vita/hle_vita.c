@@ -284,55 +284,52 @@ int hle_vita_osd_save(const char *name)
         aspect_wide ? "16:9" : "4:3");
     return r;
 }
-/* a panel of a few lines over the picture for 2.5 s (the camera options), also with the status text hidden: two small
-   textures of its own, the one the screen does not use drawn, then switched to. Made at the first call. One caller at a
-   time (the pad read) */
-#define TOAST_W 480
-#define TOAST_LINES 4
-#define TOAST_H (TOAST_LINES * LH + 8)
-static uint32_t *toast_mem[2];
-static SceGxmTexture tex_toast[2];
-static volatile int toast_cur;
-static volatile uint32_t toast_end;                           /* process time (us, low word); 0 = none */
-void hle_vita_toast(const char *const *line, int n)
+/* a panel of a few lines over the picture (the camera menu), also with the status text hidden: line 0 the title, line
+   sel highlighted; n = 0 takes it away. Two small textures of its own, the one the screen does not use drawn, then
+   switched to. Made at the first call. One caller at a time (the pad read) */
+#define PANEL_W 480
+#define PANEL_LINES 7
+#define PANEL_H (PANEL_LINES * LH + 8)
+static uint32_t *panel_mem[2];
+static SceGxmTexture tex_panel[2];
+static volatile int panel_cur, panel_up;
+void hle_vita_panel(const char *const *line, int n, int sel)
 {
     static int failed;
+    if (n <= 0) { panel_up = 0; return; }
     if (!gpu_ok || failed) return;
-    if (!toast_mem[1]) {
+    if (!panel_mem[1]) {
         SceUID uid;
         for (int k = 0; k < 2; k++) {
-            toast_mem[k] = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, TOAST_W * TOAST_H * 4, &uid);
-            if (!toast_mem[k]) { failed = 1; LOG("VITA: no memory for the panel\n"); return; }
-            sceGxmTextureInitLinear(&tex_toast[k], toast_mem[k], SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, TOAST_W, TOAST_H, 0);
+            panel_mem[k] = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, PANEL_W * PANEL_H * 4, &uid);
+            if (!panel_mem[k]) { failed = 1; LOG("VITA: no memory for the panel\n"); return; }
+            sceGxmTextureInitLinear(&tex_panel[k], panel_mem[k], SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, PANEL_W, PANEL_H, 0);
         }
     }
-    int c = toast_cur ^ 1;
-    uint32_t *d = toast_mem[c];
-    if (n > TOAST_LINES) n = TOAST_LINES;
-    for (int i = 0; i < TOAST_W * TOAST_H; i++) d[i] = i < TOAST_W * (n * LH + 8) ? 0xC0000000u : 0;
-    for (int l = 0; l < n; l++)
-        for (int col = 0; line[l][col] && col < (TOAST_W - 16) / CW; col++) {
+    int c = panel_cur ^ 1;
+    uint32_t *d = panel_mem[c];
+    if (n > PANEL_LINES) n = PANEL_LINES;
+    for (int i = 0; i < PANEL_W * PANEL_H; i++) {
+        int y = i / PANEL_W;
+        d[i] = y >= n * LH + 8 ? 0 : sel > 0 && y >= 4 + sel * LH && y < 4 + (sel + 1) * LH ? 0xE0804020u : 0xD0000000u;
+    }
+    for (int l = 0; l < n; l++) {
+        const uint32_t col_ = l == 0 ? YELLOW : l == sel ? WHITE : 0xFFC0C0C0u;
+        for (int col = 0; line[l][col] && col < (PANEL_W - 24) / CW; col++) {
             const char *p = strchr(font_chars, line[l][col]);
             if (!p) continue;
             const uint8_t *g = font_rows[p - font_chars];
             for (int y = 0; y < 5 * SC; y++)
                 for (int x = 0; x < 3 * SC; x++)
-                    if (g[y / SC] & (4 >> (x / SC))) d[(6 + l * LH + y) * TOAST_W + 8 + col * CW + x] = l ? 0xFFFFFFFFu : 0xFF40FFFFu;
+                    if (g[y / SC] & (4 >> (x / SC))) d[(6 + l * LH + y) * PANEL_W + 12 + col * CW + x] = col_;
         }
-    __sync_synchronize();
-    toast_cur = c;
-    toast_end = (sceKernelGetProcessTimeLow() + 2500000u) | 1u;
-}
-/* what the present lays over the picture: the panel while it lasts, else the status text */
-static const SceGxmTexture *overlay_tex(void)
-{
-    uint32_t e = toast_end;
-    if (e) {
-        if ((int32_t)(e - sceKernelGetProcessTimeLow()) > 0) return &tex_toast[toast_cur];
-        toast_end = 0;
     }
-    return &tex_text[text_cur];
+    __sync_synchronize();
+    panel_cur = c;
+    panel_up = 1;
 }
+/* what the present lays over the picture: the panel while it is up, else the status text */
+static const SceGxmTexture *overlay_tex(void) { return panel_up ? &tex_panel[panel_cur] : &tex_text[text_cur]; }
 static uint32_t *game_px;                                     /* 640 x 512 RGBA: the software picture */
 #define GAME_W 640
 #define GAME_H 512

@@ -1,11 +1,8 @@
-/* hle_vita_cam.h - the right stick's camera options (hle_vita_pad.c): each axis inverted and scaled, and the keys that
- * change them while the game runs (--camkeys 1). No Vita calls in here: tests/cfg/test_vita_cam.py runs it on the PC.
+/* hle_vita_cam.h - the right stick's camera options (hle_vita_pad.c): each axis inverted and scaled, and the menu that
+ * changes them on the game's PAUSE screen. No Vita calls in here: tests/cfg/test_vita_cam.py runs it on the PC.
  *
- * With --camkeys 1, SELECT held turns the D-pad and the face buttons into camera keys; the game does not see them:
- *   Up or Down: vertical inverted on / off           Left or Right: horizontal inverted on / off
- *   Triangle / Cross: vertical speed + / - 10 %      Circle / Square: horizontal speed + / - 10 %
- * SELECT alone still works, but the game gets it when it is let go (CAM_TAP frames long), as only then is it known not
- * to start a camera key. SELECT pressed with L, R or START held goes to the game at once (its own combinations). */
+ * While the pack says the game is paused (hle_pack_paused), the menu is on the screen and has the D-pad: Up / Down
+ * choose a row, Left / Right change it. The game sees every other button as usual (START ends the pause). */
 #ifndef HLE_VITA_CAM_H
 #define HLE_VITA_CAM_H
 #include <stdint.h>
@@ -14,7 +11,6 @@ typedef struct { int invert, sx, sy; } CamOpt;                /* invert: 1 verti
 #define CAM_MIN 20
 #define CAM_MAX 200
 #define CAM_STEP 10
-#define CAM_TAP 6                                             /* ~0.1 s: the game sees the tap at any frame rate */
 
 static inline int cam_speed(int v) { return v < CAM_MIN ? CAM_MIN : v > CAM_MAX ? CAM_MAX : v; }
 /* one axis, 0x80 = centre: over 100 % full speed comes earlier on the stick (the game's own top speed stays) */
@@ -32,48 +28,39 @@ static inline void cam_apply(const CamOpt *o, uint8_t *rx, uint8_t *ry)
     *ry = cam_axis(*ry, o->invert & 1, o->sy);
 }
 
-enum { CK_SELECT = 1, CK_UP = 2, CK_DOWN = 4, CK_LEFT = 8, CK_RIGHT = 16, CK_TRIANGLE = 32, CK_CROSS = 64,
-       CK_CIRCLE = 128, CK_SQUARE = 256, CK_OTHER = 512 };    /* OTHER: L, R or START */
-#define CK_KEYS (CK_UP | CK_DOWN | CK_LEFT | CK_RIGHT | CK_TRIANGLE | CK_CROSS | CK_CIRCLE | CK_SQUARE)
-typedef struct { unsigned prev, eat; int mode, used, dirty, tap; } CamKeys;   /* mode: 1 SELECT held back, 2 passed on */
-enum { CAM_CHANGED = 1, CAM_SAVE = 2 };
+enum { CK_UP = 1, CK_DOWN = 2, CK_LEFT = 4, CK_RIGHT = 8 };
+enum { CAM_ROW_INV_V, CAM_ROW_INV_H, CAM_ROW_SPEED_V, CAM_ROW_SPEED_H, CAM_ROWS };
+typedef struct { unsigned prev, eat; int open, row; } CamMenu;
+enum { CAM_DRAW = 1, CAM_SAVE = 2, CAM_CLOSE = 4 };
 
-/* one game frame: `down` = the buttons held (CK_*); *pass = those the game gets. Returns CAM_CHANGED (an option changed)
-   and CAM_SAVE (SELECT let go after a change) */
-static inline int cam_keys(CamKeys *k, CamOpt *o, unsigned down, unsigned *pass)
+/* one game frame: paused = the game's PAUSE screen is up; down = the D-pad held (CK_*); *pass = what the game gets of
+   it. Returns CAM_DRAW (the menu opened or changed), CAM_SAVE (an option changed), CAM_CLOSE (the pause ended) */
+static inline int cam_menu(CamMenu *m, CamOpt *o, int paused, unsigned down, unsigned *pass)
 {
-    unsigned hit = down & ~k->prev;
+    unsigned hit = down & ~m->prev;
     int r = 0;
-    if (hit & CK_SELECT) { k->mode = down & CK_OTHER ? 2 : 1; k->used = 0; k->tap = 0; }
-    if (k->mode == 1 && down & CK_SELECT) {
-        unsigned h = hit & CK_KEYS;
-        if (h) {
+    m->prev = down;
+    if (paused && !m->open) r |= CAM_DRAW;
+    if (!paused && m->open) r |= CAM_CLOSE;
+    if (paused && hit) {
+        if (hit & CK_UP) m->row = (m->row + CAM_ROWS - 1) % CAM_ROWS;
+        if (hit & CK_DOWN) m->row = (m->row + 1) % CAM_ROWS;
+        int step = (hit & CK_RIGHT ? CAM_STEP : 0) - (hit & CK_LEFT ? CAM_STEP : 0);
+        if (step) {
             CamOpt was = *o;
-            if (h & (CK_UP | CK_DOWN)) o->invert ^= 1;
-            if (h & (CK_LEFT | CK_RIGHT)) o->invert ^= 2;
-            if (h & CK_TRIANGLE) o->sy = cam_speed(o->sy + CAM_STEP);
-            if (h & CK_CROSS) o->sy = cam_speed(o->sy - CAM_STEP);
-            if (h & CK_CIRCLE) o->sx = cam_speed(o->sx + CAM_STEP);
-            if (h & CK_SQUARE) o->sx = cam_speed(o->sx - CAM_STEP);
-            k->eat |= h;
-            k->used = 1;
-            if (was.invert != o->invert || was.sx != o->sx || was.sy != o->sy) k->dirty = 1;
-            r |= CAM_CHANGED;                                 /* (at a limit too: the panel shows it) */
+            switch (m->row) {
+            case CAM_ROW_INV_V: o->invert ^= 1; break;
+            case CAM_ROW_INV_H: o->invert ^= 2; break;
+            case CAM_ROW_SPEED_V: o->sy = cam_speed(o->sy + step); break;
+            case CAM_ROW_SPEED_H: o->sx = cam_speed(o->sx + step); break;
+            }
+            if (was.invert != o->invert || was.sx != o->sx || was.sy != o->sy) r |= CAM_SAVE;
         }
+        r |= CAM_DRAW;
     }
-    if (!(down & CK_SELECT)) {
-        if (k->mode == 1) {
-            if (!k->used) k->tap = CAM_TAP;
-            if (k->dirty) r |= CAM_SAVE;
-            k->dirty = 0;
-        }
-        k->mode = 0;
-    }
-    k->eat &= down;                                           /* a camera key stays hidden until it is let go */
-    *pass = down & ~k->eat;
-    if (k->mode == 1) *pass &= ~(unsigned)CK_SELECT;
-    if (k->tap > 0) { k->tap--; *pass |= CK_SELECT; }
-    k->prev = down;
+    m->open = paused;
+    m->eat = paused ? down : m->eat & down;                   /* held past the pause's end: hidden until let go */
+    *pass = down & ~m->eat;
     return r;
 }
 #endif

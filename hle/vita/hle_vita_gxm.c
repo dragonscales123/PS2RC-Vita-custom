@@ -730,7 +730,7 @@ void hle_gxm_present(const SceGxmTexture *game, float x0, float y0, float x1, fl
         quad(q + 4, &g, blit_fp, x0, y0, x1, y1, uv);
     }
     extern int hle_vita_overlay_on;
-    if (overlay && sceGxmTextureGetHeight(overlay) != DISP_H) {   /* a panel (hle_vita_toast): whole, whatever the toggle */
+    if (overlay && sceGxmTextureGetHeight(overlay) != DISP_H) {   /* a panel (hle_vita_panel): whole, whatever the toggle */
         float tw = (float)sceGxmTextureGetWidth(overlay), th = (float)sceGxmTextureGetHeight(overlay);
         float px = (float)(int)((DISP_W - tw) / 2);
         quad(q + 8, overlay, blit_fp_alpha, px, 24, px + tw, 24 + th, all);
