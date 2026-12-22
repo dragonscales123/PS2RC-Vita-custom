@@ -8,7 +8,7 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 UP, DOWN, LEFT, RIGHT = 1, 2, 4, 8
-DRAW, SAVE, CLOSE = 1, 2, 4
+DRAW, SAVE, CLOSE, OPEN = 1, 2, 4, 8
 
 
 @pytest.fixture(scope="module")
@@ -44,7 +44,7 @@ def test_not_paused_is_untouched(exe):
 
 def test_opens_toggles_and_closes(exe):
     r = seq(exe, [(1, 0)] + taps(RIGHT, DOWN, LEFT) + [(0, 0)])
-    assert [x[1] for x in r] == [DRAW, DRAW | SAVE, 0, DRAW, 0, DRAW | SAVE, 0, CLOSE]
+    assert [x[1] for x in r] == [DRAW | OPEN, DRAW | SAVE, 0, DRAW, 0, DRAW | SAVE, 0, CLOSE]
     assert r[-1][3] == (3, 100, 100) and all(x[0] == 0 for x in r)
 
 

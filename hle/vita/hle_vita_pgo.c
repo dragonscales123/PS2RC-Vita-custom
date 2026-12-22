@@ -8,6 +8,8 @@
  * section "gcov_info"; the linker gives its bounds as __start_gcov_info / __stop_gcov_info (weak here: in every other
  * build the section is absent and the bounds are 0).
  *
+ * Also each time the game is paused (hle_vita_pad.c: a player's session is closed from the LiveArea, without an end), the
+ * counts so far over the last file.
  * At the run's end (hle_plat_exit, before the netlog drains) hle_vita_pgo_dump serialises every unit with libgcov's
  * __gcov_info_to_gcda into one file, VITA_DATA_DIR/pgo.bin, which --netlog sends to the PC (FILE block):
  *   "PGO1" then per unit: u32 name length, the .gcda path as compiled (the build dir's obj/gen/<unit>.gcda), u32 data

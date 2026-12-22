@@ -31,16 +31,17 @@ static inline void cam_apply(const CamOpt *o, uint8_t *rx, uint8_t *ry)
 enum { CK_UP = 1, CK_DOWN = 2, CK_LEFT = 4, CK_RIGHT = 8 };
 enum { CAM_ROW_INV_V, CAM_ROW_INV_H, CAM_ROW_SPEED_V, CAM_ROW_SPEED_H, CAM_ROWS };
 typedef struct { unsigned prev, eat; int open, row; } CamMenu;
-enum { CAM_DRAW = 1, CAM_SAVE = 2, CAM_CLOSE = 4 };
+enum { CAM_DRAW = 1, CAM_SAVE = 2, CAM_CLOSE = 4, CAM_OPEN = 8 };
 
 /* one game frame: paused = the game's PAUSE screen is up; down = the D-pad held (CK_*); *pass = what the game gets of
-   it. Returns CAM_DRAW (the menu opened or changed), CAM_SAVE (an option changed), CAM_CLOSE (the pause ended) */
+   it. Returns CAM_DRAW (the menu opened or changed), CAM_SAVE (an option changed), CAM_CLOSE (the pause ended),
+   CAM_OPEN (it began) */
 static inline int cam_menu(CamMenu *m, CamOpt *o, int paused, unsigned down, unsigned *pass)
 {
     unsigned hit = down & ~m->prev;
     int r = 0;
     m->prev = down;
-    if (paused && !m->open) r |= CAM_DRAW;
+    if (paused && !m->open) r |= CAM_DRAW | CAM_OPEN;
     if (!paused && m->open) r |= CAM_CLOSE;
     if (paused && hit) {
         if (hit & CK_UP) m->row = (m->row + CAM_ROWS - 1) % CAM_ROWS;

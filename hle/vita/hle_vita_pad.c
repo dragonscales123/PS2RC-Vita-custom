@@ -310,6 +310,10 @@ static void cam_save(void)
     if (f && fclose(f)) ok = 0;
     LOG("pad: camera: invert %d, speed x %d%% y %d%%%s\n", cam.invert, cam.sx, cam.sy, ok ? "" : " (camera.cfg NOT saved)");
 }
+/* a PGO training build (hle_vita_pgo.c): the counts so far saved each time the game is paused - a player's session has no
+   end of its own - and the menu's title says so. Other builds: 0 units, nothing written */
+int hle_vita_pgo_dump(void);
+static int pgo_saved;
 static void cam_show(int row)
 {
     char t[CAM_ROWS][40];
@@ -317,7 +321,7 @@ static void cam_show(int row)
     snprintf(t[CAM_ROW_INV_H], sizeof t[0], "LEFT/RIGHT           %s", cam.invert & 2 ? "INVERTED" : "NORMAL");
     snprintf(t[CAM_ROW_SPEED_V], sizeof t[0], "UP/DOWN SPEED        %d%%", cam.sy);
     snprintf(t[CAM_ROW_SPEED_H], sizeof t[0], "LEFT/RIGHT SPEED     %d%%", cam.sx);
-    const char *l[CAM_ROWS + 2] = {"CAMERA OPTIONS", t[0], t[1], t[2], t[3], "D-PAD: CHOOSE AND CHANGE"};
+    const char *l[CAM_ROWS + 2] = {pgo_saved > 0 ? "TRAINING BUILD: PROFILE SAVED" : pgo_saved < 0 ? "TRAINING BUILD: SAVE FAILED" : "CAMERA OPTIONS", t[0], t[1], t[2], t[3], "D-PAD: CHOOSE AND CHANGE"};
     hle_vita_panel(l, CAM_ROWS + 2, 1 + row);
 }
 /* the held buttons as the game gets them: without the D-pad while the menu is up */
@@ -330,6 +334,7 @@ static unsigned cam_poll(unsigned held)
     for (int k = 0; k < 4; k++) if (held & b[k].vita) down |= b[k].ck;
     int r = cam_menu(&menu, &cam, hle_pack_paused() != 0, down, &pass);
     for (int k = 0; k < 4; k++) if (!(pass & b[k].ck)) held &= ~b[k].vita;
+    if (r & CAM_OPEN) pgo_saved = hle_vita_pgo_dump();
     if (r & CAM_DRAW) cam_show(menu.row);
     if (r & CAM_CLOSE) hle_vita_panel(NULL, 0, 0);
     if (r & CAM_SAVE) cam_save();
