@@ -326,7 +326,7 @@ static void cam_show(int row)
     snprintf(t[CAM_ROW_SPEED_H], sizeof t[0], "LEFT/RIGHT SPEED     %d%%", cam.sx);
     const char *l[CAM_ROWS + CHEATS_MAX + 3] = {pgo_saved > 0 ? "TRAINING BUILD: PROFILE SAVED" : pgo_saved < 0 ? "TRAINING BUILD: SAVE FAILED" : "CAMERA OPTIONS", t[0], t[1], t[2], t[3]};
     int n = 1 + CAM_ROWS;
-    if (ncheats) l[n++] = "CHEATS";
+    if (ncheats) l[n++] = "\1CHEATS";
     for (int k = 0; k < ncheats; k++) {
         const HlePackCheat *q = &hle_pack_cheats[k];
         int v = q->value();

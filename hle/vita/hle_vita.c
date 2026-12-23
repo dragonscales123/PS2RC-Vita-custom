@@ -284,8 +284,8 @@ int hle_vita_osd_save(const char *name)
         aspect_wide ? "16:9" : "4:3");
     return r;
 }
-/* a panel of a few lines over the picture (the camera menu), also with the status text hidden: line 0 the title, line
-   sel highlighted; n = 0 takes it away. Two small textures of its own, the one the screen does not use drawn, then
+/* a panel of a few lines over the picture (the camera menu), also with the status text hidden: line 0 the title (and any
+   line that starts with \1), line sel highlighted; n = 0 takes it away. Two small textures of its own, the one the screen does not use drawn, then
    switched to. Made at the first call. One caller at a time (the pad read) */
 #define PANEL_W 480
 #define PANEL_LINES 12
@@ -314,9 +314,10 @@ void hle_vita_panel(const char *const *line, int n, int sel)
         d[i] = y >= n * LH + 8 ? 0 : sel > 0 && y >= 4 + sel * LH && y < 4 + (sel + 1) * LH ? 0xE0804020u : 0xD0000000u;
     }
     for (int l = 0; l < n; l++) {
-        const uint32_t col_ = l == 0 ? YELLOW : l == sel ? WHITE : 0xFFC0C0C0u;
-        for (int col = 0; line[l][col] && col < (PANEL_W - 24) / CW; col++) {
-            const char *p = strchr(font_chars, line[l][col]);
+        const char *txt = line[l][0] == 1 ? line[l] + 1 : line[l];
+        const uint32_t col_ = l == 0 || txt != line[l] ? YELLOW : l == sel ? WHITE : 0xFFC0C0C0u;
+        for (int col = 0; txt[col] && col < (PANEL_W - 24) / CW; col++) {
+            const char *p = strchr(font_chars, txt[col]);
             if (!p) continue;
             const uint8_t *g = font_rows[p - font_chars];
             for (int y = 0; y < 5 * SC; y++)
