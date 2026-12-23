@@ -288,7 +288,7 @@ int hle_vita_osd_save(const char *name)
    sel highlighted; n = 0 takes it away. Two small textures of its own, the one the screen does not use drawn, then
    switched to. Made at the first call. One caller at a time (the pad read) */
 #define PANEL_W 480
-#define PANEL_LINES 7
+#define PANEL_LINES 12
 #define PANEL_H (PANEL_LINES * LH + 8)
 static uint32_t *panel_mem[2];
 static SceGxmTexture tex_panel[2];

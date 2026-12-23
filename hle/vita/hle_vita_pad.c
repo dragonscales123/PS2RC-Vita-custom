@@ -27,6 +27,7 @@
  * --cammenu N (default 1): the three above as a menu on the game's PAUSE screen (START), worked with the D-pad
  * (hle_vita_cam.h) and kept in camera.cfg in the data folder; editing them in args.txt takes over again. It needs a pack
  * that knows the game's pause (hle_pack_paused). 0 = no menu, args.txt only.
+ * --cheats N (default 1): the pack's cheats (hle_pack_cheats) as rows of that menu; 0 = without them.
  * --rear-lr 1 (default 0): the four front-touch bar buttons move to the rear panel's corners (RTL RTR RBL RBR, each
  * the outer 30 % of the width by 40 % of the height, so hands resting on the middle of the panel press nothing); the
  * front bars then do nothing. --pad-map after it still changes any zone.
@@ -314,15 +315,28 @@ static void cam_save(void)
    end of its own - and the menu's title says so. Other builds: 0 units, nothing written */
 int hle_vita_pgo_dump(void);
 static int pgo_saved;
+#define CHEATS_MAX 4
+static int ncheats, cheats_on = 1, cheat_net[CHEATS_MAX];     /* --cheats; net: added since the pause began */
 static void cam_show(int row)
 {
-    char t[CAM_ROWS][40];
+    char t[CAM_ROWS][40], u[CHEATS_MAX][40];
     snprintf(t[CAM_ROW_INV_V], sizeof t[0], "UP/DOWN              %s", cam.invert & 1 ? "INVERTED" : "NORMAL");
     snprintf(t[CAM_ROW_INV_H], sizeof t[0], "LEFT/RIGHT           %s", cam.invert & 2 ? "INVERTED" : "NORMAL");
     snprintf(t[CAM_ROW_SPEED_V], sizeof t[0], "UP/DOWN SPEED        %d%%", cam.sy);
     snprintf(t[CAM_ROW_SPEED_H], sizeof t[0], "LEFT/RIGHT SPEED     %d%%", cam.sx);
-    const char *l[CAM_ROWS + 2] = {pgo_saved > 0 ? "TRAINING BUILD: PROFILE SAVED" : pgo_saved < 0 ? "TRAINING BUILD: SAVE FAILED" : "CAMERA OPTIONS", t[0], t[1], t[2], t[3], "D-PAD: CHOOSE AND CHANGE"};
-    hle_vita_panel(l, CAM_ROWS + 2, 1 + row);
+    const char *l[CAM_ROWS + CHEATS_MAX + 3] = {pgo_saved > 0 ? "TRAINING BUILD: PROFILE SAVED" : pgo_saved < 0 ? "TRAINING BUILD: SAVE FAILED" : "CAMERA OPTIONS", t[0], t[1], t[2], t[3]};
+    int n = 1 + CAM_ROWS;
+    if (ncheats) l[n++] = "CHEATS";
+    for (int k = 0; k < ncheats; k++) {
+        const HlePackCheat *q = &hle_pack_cheats[k];
+        int v = q->value();
+        if (v < 0) snprintf(u[k], sizeof u[k], "%-12s NOT AVAILABLE YET", q->name);
+        else if (cheat_net[k]) snprintf(u[k], sizeof u[k], "%-12s %-9d ADDED %d", q->name, v, cheat_net[k]);
+        else snprintf(u[k], sizeof u[k], "%-12s %-9d STEP %d", q->name, v, q->step);
+        l[n++] = u[k];
+    }
+    l[n++] = "D-PAD: CHOOSE AND CHANGE";
+    hle_vita_panel(l, n, row < CAM_ROWS ? 1 + row : 2 + row);
 }
 /* the held buttons as the game gets them: without the D-pad while the menu is up */
 static unsigned cam_poll(unsigned held)
@@ -330,11 +344,25 @@ static unsigned cam_poll(unsigned held)
     static const struct { uint32_t vita; unsigned ck; } b[4] = {
         {SCE_CTRL_UP, CK_UP}, {SCE_CTRL_DOWN, CK_DOWN}, {SCE_CTRL_LEFT, CK_LEFT}, {SCE_CTRL_RIGHT, CK_RIGHT}};
     static CamMenu menu;
+    menu.cheats = ncheats;
     unsigned down = 0, pass;
     for (int k = 0; k < 4; k++) if (held & b[k].vita) down |= b[k].ck;
     int r = cam_menu(&menu, &cam, hle_pack_paused() != 0, down, &pass);
     for (int k = 0; k < 4; k++) if (!(pass & b[k].ck)) held &= ~b[k].vita;
-    if (r & CAM_OPEN) pgo_saved = hle_vita_pgo_dump();
+    if (r & CAM_OPEN) { pgo_saved = hle_vita_pgo_dump(); memset(cheat_net, 0, sizeof cheat_net); }
+    if (r & CAM_CHEAT) {
+        const int k = menu.row - CAM_ROWS;
+        const HlePackCheat *q = &hle_pack_cheats[k];
+        int d = menu.steps * q->step;
+        if (d < -cheat_net[k]) d = -cheat_net[k];             /* (Left: only what this pause added) */
+        if (d && q->value() >= 0) {
+            if (q->add(d)) cheat_net[k] += d;
+            else if ((d == q->step * 10) && q->add(q->step)) cheat_net[k] += q->step;   /* (near the limit) */
+        }
+    }
+    if (r & CAM_CLOSE)
+        for (int k = 0; k < ncheats; k++)
+            if (cheat_net[k]) LOG("cheats: %s: %d added (now %d)\n", hle_pack_cheats[k].name, cheat_net[k], hle_pack_cheats[k].value());
     if (r & CAM_DRAW) cam_show(menu.row);
     if (r & CAM_CLOSE) hle_vita_panel(NULL, 0, 0);
     if (r & CAM_SAVE) cam_save();
@@ -720,6 +748,7 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
     if (!strcmp(a, "--invert-rs")) { cam.invert = atoi(v) & 3; (*i)++; return 1; }
     if (!strcmp(a, "--camx")) { cam.sx = cam_speed(atoi(v)); (*i)++; return 1; }
     if (!strcmp(a, "--camy")) { cam.sy = cam_speed(atoi(v)); (*i)++; return 1; }
+    if (!strcmp(a, "--cheats")) { cheats_on = atoi(v) != 0; (*i)++; return 1; }
     if (!strcmp(a, "--cammenu")) { cam_menu_on = atoi(v) != 0; (*i)++; return 1; }
     if (!strcmp(a, "--pad")) pad_script(v);
     else if (!strcmp(a, "--input")) {
@@ -767,6 +796,8 @@ int hle_vita_pad_setup(void)
     static const char *const mn[] = {"?", "script", "live", "mix"};
     if (!hle_pack_paused) cam_menu_on = 0;
     if (cam_menu_on && live_on) cam_load();
+    if (cam_menu_on && cheats_on && hle_pack_cheats)
+        while (ncheats < CHEATS_MAX && hle_pack_cheats[ncheats].name) ncheats++;
     if (cam.invert || rear_lr) LOG("pad: --invert-rs %d, --rear-lr %d\n", cam.invert, rear_lr);
     LOG("pad: camera: invert %d, speed x %d%% y %d%%, menu on the pause screen %s\n", cam.invert, cam.sx, cam.sy,
         cam_menu_on ? "on" : "off");

@@ -8,7 +8,7 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 UP, DOWN, LEFT, RIGHT = 1, 2, 4, 8
-DRAW, SAVE, CLOSE, OPEN = 1, 2, 4, 8
+DRAW, SAVE, CLOSE, OPEN, CHEAT = 1, 2, 4, 8, 16
 
 
 @pytest.fixture(scope="module")
@@ -25,7 +25,7 @@ def exe(tmp_path_factory):
 def seq(exe, frames):
     """frames: (paused, D-pad) -> per frame (to the game, result, row, (invert, sx, sy))"""
     r = subprocess.run([exe, "seq"], input="\n".join("%d %x" % f for f in frames), capture_output=True, text=True, check=True)
-    return [(int(a, 16), int(b), int(w), (int(c), int(d), int(e))) for a, b, w, c, d, e in map(str.split, r.stdout.splitlines())]
+    return [(int(a, 16), int(b), int(w), (int(c), int(d), int(e))) for a, b, w, c, d, e, _ in map(str.split, r.stdout.splitlines())]
 
 
 def taps(*keys):
@@ -62,3 +62,32 @@ def test_direction_held_across_the_pause(exe):
     # held when the pause starts: no change; held when it ends: hidden from the game until let go
     r = seq(exe, [(0, UP), (1, UP), (1, 0), (1, DOWN), (0, DOWN), (0, 0), (0, DOWN)])
     assert [x[0] for x in r] == [UP, 0, 0, 0, 0, 0, DOWN] and r[1][2] == 0
+
+
+def cheat(exe, frames, rows=2):
+    """-> per frame (result, row, steps)"""
+    r = subprocess.run([exe, "seq", str(rows)], input="\n".join("%d %x" % f for f in frames), capture_output=True, text=True,
+                       check=True)
+    return [(int(x[1]), int(x[2]), int(x[6])) for x in map(str.split, r.stdout.splitlines())]
+
+
+def test_cheat_rows(exe):
+    r = cheat(exe, taps(UP, RIGHT, LEFT, UP, RIGHT, DOWN, DOWN, RIGHT))
+    assert [x[2] for x in r[::2]] == [0, 1, -1, 0, 1, 0, 0, 0]
+    assert [x[1] for x in r[::2]] == [5, 5, 5, 4, 4, 5, 0, 0]
+    assert r[2][0] == CHEAT | DRAW and r[-2][0] == DRAW | SAVE    # the camera rows as before
+    assert all(x[2] == 0 for x in r[1::2])
+
+
+def test_cheat_hold_repeats_then_tenfold(exe):
+    s = [x[2] for x in cheat(exe, taps(UP) + [(1, RIGHT)] * 120)][2:]
+    assert s[0] == 1 and s[1:24] == [0] * 23
+    assert sum(x == 1 for x in s) == 1 + (95 // 4 - 24 // 4) and [x for x in s if x > 1] == [10] * (120 // 4 - 95 // 4)
+
+
+def test_cheat_needs_a_press_in_this_pause(exe):
+    # Right held from the field into the pause, or while moving to the row: nothing
+    up = [(1, UP), (1, 0)]
+    assert not any(x[2] for x in cheat(exe, up + [(0, RIGHT)] * 3 + [(1, RIGHT)] * 60))
+    assert not any(x[2] for x in cheat(exe, [(1, RIGHT)] * 3 + [(1, RIGHT | UP)] * 60))
+    assert not any(x[2] for x in cheat(exe, up + [(0, RIGHT)] * 60))
