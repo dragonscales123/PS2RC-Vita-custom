@@ -24,7 +24,8 @@
  * --replay-input FILE, read for read (a host repro of a device session).
  * --invert-rs N (default 0): the right stick inverted (the camera in most games): 1 vertical, 2 horizontal, 3 both.
  * --camx N, --camy N (default 100): the right stick's horizontal / vertical speed in per cent, 20-200.
- * --cammenu N (default 1): the three above as a menu on the game's PAUSE screen (START), worked with the D-pad
+ * --sharp N (default 0): the picture's sharpening, 0 off to 3 high (hle_vita_gxm.c).
+ * --cammenu N (default 1): the ones above as a menu on the game's PAUSE screen (START), worked with the D-pad
  * (hle_vita_cam.h) and kept in camera.cfg in the data folder; editing them in args.txt takes over again. It needs a pack
  * that knows the game's pause (hle_pack_paused). 0 = no menu, args.txt only.
  * --cheats N (default 1): the pack's cheats (hle_pack_cheats) as rows of that menu; 0 = without them.
@@ -77,7 +78,7 @@
 
 enum { IN_DEFAULT, IN_SCRIPT, IN_LIVE, IN_MIX };
 static int in_mode = IN_DEFAULT, dead = 24, wide = 1, live_on, rear_lr;
-static CamOpt cam = {0, 100, 100}, cam_args;                  /* the camera options now; as args.txt gave them */
+static CamOpt cam = {0, 100, 100, 0}, cam_args;                  /* the camera options now; as args.txt gave them */
 static int cam_menu_on = 1;                                   /* --cammenu */
 static int ffwd_key = -1;                                     /* --ffwdkey: the source (S_*), -1 = none */
 static char ffwd_key_name[16] = "L";               /* the L shoulder (PS2 L1), as the International version (user 2026-11-20) */
@@ -292,9 +293,11 @@ static void cam_load(void)
     FILE *f = fopen(CAM_FILE, "r");
     if (!f) return;
     CamOpt o, a;
-    int n = fscanf(f, "invert %d x %d y %d args %d %d %d", &o.invert, &o.sx, &o.sy, &a.invert, &a.sx, &a.sy);
+    int n = fscanf(f, "invert %d x %d y %d args %d %d %d sharp %d args %d", &o.invert, &o.sx, &o.sy, &a.invert, &a.sx,
+                   &a.sy, &o.sharp, &a.sharp);
     fclose(f);
-    if (n != 6) { LOG("pad: camera.cfg not readable: args.txt's camera options\n"); return; }
+    if (n == 8 && a.sharp == cam.sharp && o.sharp >= 0 && o.sharp <= SHARP_MAX) cam.sharp = o.sharp;
+    if (n != 6 && n != 8) { LOG("pad: camera.cfg not readable: args.txt's camera options\n"); return; }
     if (a.invert != cam.invert || a.sx != cam.sx || a.sy != cam.sy) {
         LOG("pad: camera.cfg is older than args.txt's camera options: args.txt counts\n");
         return;
@@ -306,14 +309,15 @@ static void cam_load(void)
 static void cam_save(void)
 {
     FILE *f = fopen(CAM_FILE, "w");
-    int ok = f && fprintf(f, "invert %d x %d y %d args %d %d %d\n", cam.invert, cam.sx, cam.sy, cam_args.invert,
-                          cam_args.sx, cam_args.sy) > 0;
+    int ok = f && fprintf(f, "invert %d x %d y %d args %d %d %d sharp %d args %d\n", cam.invert, cam.sx, cam.sy,
+                          cam_args.invert, cam_args.sx, cam_args.sy, cam.sharp, cam_args.sharp) > 0;
     if (f && fclose(f)) ok = 0;
-    LOG("pad: camera: invert %d, speed x %d%% y %d%%%s\n", cam.invert, cam.sx, cam.sy, ok ? "" : " (camera.cfg NOT saved)");
+    LOG("pad: camera: invert %d, speed x %d%% y %d%%, sharpness %d%s\n", cam.invert, cam.sx, cam.sy, cam.sharp, ok ? "" : " (camera.cfg NOT saved)");
 }
 /* a PGO training build (hle_vita_pgo.c): the counts so far saved each time the game is paused - a player's session has no
    end of its own - and the menu's title says so. Other builds: 0 units, nothing written */
 int hle_vita_pgo_dump(void);
+extern int hle_vita_sharp;                                    /* hle_vita_gxm.c */
 static int pgo_saved;
 #define CHEATS_MAX 4
 static int ncheats, cheats_on = 1, cheat_net[CHEATS_MAX];     /* --cheats; net: added since the pause began */
@@ -324,8 +328,10 @@ static void cam_show(int row)
     snprintf(t[CAM_ROW_INV_H], sizeof t[0], "LEFT/RIGHT           %s", cam.invert & 2 ? "INVERTED" : "NORMAL");
     snprintf(t[CAM_ROW_SPEED_V], sizeof t[0], "UP/DOWN SPEED        %d%%", cam.sy);
     snprintf(t[CAM_ROW_SPEED_H], sizeof t[0], "LEFT/RIGHT SPEED     %d%%", cam.sx);
-    const char *l[CAM_ROWS + CHEATS_MAX + 3] = {pgo_saved > 0 ? "TRAINING BUILD: PROFILE SAVED" : pgo_saved < 0 ? "TRAINING BUILD: SAVE FAILED" : "CAMERA OPTIONS", t[0], t[1], t[2], t[3]};
-    int n = 1 + CAM_ROWS;
+    static const char *const sn[SHARP_MAX + 1] = {"OFF", "LOW", "MEDIUM", "HIGH"};
+    snprintf(t[CAM_ROW_SHARP], sizeof t[0], "SHARPNESS            %s", sn[cam.sharp]);
+    const char *l[CAM_ROWS + CHEATS_MAX + 4] = {pgo_saved > 0 ? "TRAINING BUILD: PROFILE SAVED" : pgo_saved < 0 ? "TRAINING BUILD: SAVE FAILED" : "CAMERA OPTIONS", t[0], t[1], t[2], t[3], "\1PICTURE", t[4]};
+    int n = 2 + CAM_ROWS;
     if (ncheats) l[n++] = "\1CHEATS";
     for (int k = 0; k < ncheats; k++) {
         const HlePackCheat *q = &hle_pack_cheats[k];
@@ -336,7 +342,7 @@ static void cam_show(int row)
         l[n++] = u[k];
     }
     l[n++] = "D-PAD: CHOOSE AND CHANGE";
-    hle_vita_panel(l, n, row < CAM_ROWS ? 1 + row : 2 + row);
+    hle_vita_panel(l, n, row < CAM_ROW_SHARP ? 1 + row : row == CAM_ROW_SHARP ? 2 + row : 3 + row);   /* (the title lines) */
 }
 /* the held buttons as the game gets them: without the D-pad while the menu is up */
 static unsigned cam_poll(unsigned held)
@@ -365,7 +371,7 @@ static unsigned cam_poll(unsigned held)
             if (cheat_net[k]) LOG("cheats: %s: %d added (now %d)\n", hle_pack_cheats[k].name, cheat_net[k], hle_pack_cheats[k].value());
     if (r & CAM_DRAW) cam_show(menu.row);
     if (r & CAM_CLOSE) hle_vita_panel(NULL, 0, 0);
-    if (r & CAM_SAVE) cam_save();
+    if (r & CAM_SAVE) { hle_vita_sharp = cam.sharp; cam_save(); }
     return held;
 }
 
@@ -749,6 +755,7 @@ int hle_vita_pad_arg(int argc, char **argv, int *i)
     if (!strcmp(a, "--camx")) { cam.sx = cam_speed(atoi(v)); (*i)++; return 1; }
     if (!strcmp(a, "--camy")) { cam.sy = cam_speed(atoi(v)); (*i)++; return 1; }
     if (!strcmp(a, "--cheats")) { cheats_on = atoi(v) != 0; (*i)++; return 1; }
+    if (!strcmp(a, "--sharp")) { int s = atoi(v); cam.sharp = s < 0 ? 0 : s > SHARP_MAX ? SHARP_MAX : s; (*i)++; return 1; }
     if (!strcmp(a, "--cammenu")) { cam_menu_on = atoi(v) != 0; (*i)++; return 1; }
     if (!strcmp(a, "--pad")) pad_script(v);
     else if (!strcmp(a, "--input")) {
@@ -796,6 +803,7 @@ int hle_vita_pad_setup(void)
     static const char *const mn[] = {"?", "script", "live", "mix"};
     if (!hle_pack_paused) cam_menu_on = 0;
     if (cam_menu_on && live_on) cam_load();
+    hle_vita_sharp = cam.sharp;
     if (cam_menu_on && cheats_on && hle_pack_cheats)
         while (ncheats < CHEATS_MAX && hle_pack_cheats[ncheats].name) ncheats++;
     if (cam.invert || rear_lr) LOG("pad: --invert-rs %d, --rear-lr %d\n", cam.invert, rear_lr);

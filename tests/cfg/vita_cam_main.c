@@ -2,7 +2,7 @@
  *   vita_cam_t axis        every stick value: 100 % is the plain / the earlier --invert-rs arithmetic; centre stays
  *                          centre, order and direction kept at every speed
  *   vita_cam_t seq         argv[2] = cheat rows; stdin: "paused dpad(CK_*, hex)" of each frame ->
- *                          "pass(hex) result row invert sx sy steps" */
+ *                          "pass(hex) result row invert sx sy steps sharp" */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,12 +27,12 @@ int main(int argc, char **argv)
     }
     CamMenu m = {0};
     m.cheats = argc > 2 ? atoi(argv[2]) : 0;
-    CamOpt o = {0, 100, 100};
+    CamOpt o = {0, 100, 100, 0};
     unsigned d, pass;
     int p;
     while (scanf("%d %x", &p, &d) == 2) {
         int r = cam_menu(&m, &o, p, d, &pass);
-        printf("%x %d %d %d %d %d %d\n", pass, r, m.row, o.invert, o.sx, o.sy, m.steps);
+        printf("%x %d %d %d %d %d %d %d\n", pass, r, m.row, o.invert, o.sx, o.sy, m.steps, o.sharp);
     }
     return 0;
 }

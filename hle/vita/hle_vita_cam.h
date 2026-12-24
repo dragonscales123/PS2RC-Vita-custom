@@ -3,13 +3,15 @@
  *
  * While the pack says the game is paused (hle_pack_paused), the menu is on the screen and has the D-pad: Up / Down
  * choose a row, Left / Right change it. The game sees every other button as usual (START ends the pause).
- * Below the camera rows: one row per cheat of the pack (hle_pack_cheats). Right adds its step, Left takes back what was
+ * The last of the camera rows is the picture's sharpness. Below the camera rows: one row per cheat of the pack (hle_pack_cheats). Right adds its step, Left takes back what was
  * added in this pause; held, both repeat, ten times the step after a while. */
 #ifndef HLE_VITA_CAM_H
 #define HLE_VITA_CAM_H
 #include <stdint.h>
 
-typedef struct { int invert, sx, sy; } CamOpt;                /* invert: 1 vertical, 2 horizontal; speeds in per cent */
+typedef struct { int invert, sx, sy, sharp; } CamOpt;         /* invert: 1 vertical, 2 horizontal; speeds in per cent;
+                                                                 sharp: the picture (--sharp), 0-3 */
+#define SHARP_MAX 3
 #define CAM_MIN 20
 #define CAM_MAX 200
 #define CAM_STEP 10
@@ -31,7 +33,7 @@ static inline void cam_apply(const CamOpt *o, uint8_t *rx, uint8_t *ry)
 }
 
 enum { CK_UP = 1, CK_DOWN = 2, CK_LEFT = 4, CK_RIGHT = 8 };
-enum { CAM_ROW_INV_V, CAM_ROW_INV_H, CAM_ROW_SPEED_V, CAM_ROW_SPEED_H, CAM_ROWS };
+enum { CAM_ROW_INV_V, CAM_ROW_INV_H, CAM_ROW_SPEED_V, CAM_ROW_SPEED_H, CAM_ROW_SHARP, CAM_ROWS };
 #define CHEAT_WAIT 24                                         /* samples held before a cheat row repeats, */
 #define CHEAT_EVERY 4                                         /* then one step each so many, */
 #define CHEAT_FAST 96                                         /* from here on tenfold */
@@ -62,8 +64,12 @@ static inline int cam_menu(CamMenu *m, CamOpt *o, int paused, unsigned down, uns
             case CAM_ROW_INV_H: o->invert ^= 2; break;
             case CAM_ROW_SPEED_V: o->sy = cam_speed(o->sy + step); break;
             case CAM_ROW_SPEED_H: o->sx = cam_speed(o->sx + step); break;
+            case CAM_ROW_SHARP:
+                o->sharp += step > 0 ? 1 : -1;
+                o->sharp = o->sharp < 0 ? 0 : o->sharp > SHARP_MAX ? SHARP_MAX : o->sharp;
+                break;
             }
-            if (was.invert != o->invert || was.sx != o->sx || was.sy != o->sy) r |= CAM_SAVE;
+            if (was.invert != o->invert || was.sx != o->sx || was.sy != o->sy || was.sharp != o->sharp) r |= CAM_SAVE;
         }
         r |= CAM_DRAW;
     }

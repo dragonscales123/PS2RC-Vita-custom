@@ -25,7 +25,7 @@ def exe(tmp_path_factory):
 def seq(exe, frames):
     """frames: (paused, D-pad) -> per frame (to the game, result, row, (invert, sx, sy))"""
     r = subprocess.run([exe, "seq"], input="\n".join("%d %x" % f for f in frames), capture_output=True, text=True, check=True)
-    return [(int(a, 16), int(b), int(w), (int(c), int(d), int(e))) for a, b, w, c, d, e, _ in map(str.split, r.stdout.splitlines())]
+    return [(int(a, 16), int(b), int(w), (int(c), int(d), int(e))) for a, b, w, c, d, e, *_ in map(str.split, r.stdout.splitlines())]
 
 
 def taps(*keys):
@@ -49,7 +49,7 @@ def test_opens_toggles_and_closes(exe):
 
 
 def test_rows_wrap_and_speeds_stop_at_limits(exe):
-    r = seq(exe, taps(UP) + taps(*[LEFT] * 15) + taps(UP) + taps(*[RIGHT] * 15))
+    r = seq(exe, taps(UP, UP) + taps(*[LEFT] * 15) + taps(UP) + taps(*[RIGHT] * 15))
     assert r[-1][2:] == (2, (0, 20, 200))
     assert r[-2][1] == DRAW                                   # at the limit: nothing to save
 
@@ -74,7 +74,7 @@ def cheat(exe, frames, rows=2):
 def test_cheat_rows(exe):
     r = cheat(exe, taps(UP, RIGHT, LEFT, UP, RIGHT, DOWN, DOWN, RIGHT))
     assert [x[2] for x in r[::2]] == [0, 1, -1, 0, 1, 0, 0, 0]
-    assert [x[1] for x in r[::2]] == [5, 5, 5, 4, 4, 5, 0, 0]
+    assert [x[1] for x in r[::2]] == [6, 6, 6, 5, 5, 6, 0, 0]
     assert r[2][0] == CHEAT | DRAW and r[-2][0] == DRAW | SAVE    # the camera rows as before
     assert all(x[2] == 0 for x in r[1::2])
 
@@ -91,3 +91,11 @@ def test_cheat_needs_a_press_in_this_pause(exe):
     assert not any(x[2] for x in cheat(exe, up + [(0, RIGHT)] * 3 + [(1, RIGHT)] * 60))
     assert not any(x[2] for x in cheat(exe, [(1, RIGHT)] * 3 + [(1, RIGHT | UP)] * 60))
     assert not any(x[2] for x in cheat(exe, up + [(0, RIGHT)] * 60))
+
+
+def test_sharpness_row(exe):
+    def sharp(keys):
+        r = subprocess.run([exe, "seq", "2"], input="\n".join("%d %x" % f for f in taps(*keys)), capture_output=True,
+                           text=True, check=True)
+        return [int(x.split()[7]) for x in r.stdout.splitlines()][::2]
+    assert sharp([DOWN] * 4 + [RIGHT] * 5 + [LEFT] * 5) == [0] * 4 + [1, 2, 3, 3, 3, 2, 1, 0, 0, 0]

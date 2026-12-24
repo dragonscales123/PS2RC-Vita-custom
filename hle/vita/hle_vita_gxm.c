@@ -510,7 +510,8 @@ static SceGxmVertexProgram *blit_vp;
 static SceGxmFragmentProgram *blit_fp, *blit_fp_alpha;
 static const SceGxmProgramParameter *blit_u_scr, *blit_u_tex;
 typedef struct { float x, y, u, v; } QuadV;
-static QuadV *quad_mem;                            /* per display buffer: 3 quads of 4 vertices */
+static QuadV *quad_mem;                            /* per display buffer: QUADS quads of 4 vertices */
+#define QUADS 4
 static uint16_t *quad_idx;
 static SceGxmTexture black_tex;
 
@@ -650,9 +651,9 @@ int hle_gxm_init(void)
         FAIL("screen fragment program (blended)", e);
     blit_u_scr = sceGxmProgramFindParameterByName(vs, "u_scr");
     blit_u_tex = sceGxmProgramFindParameterByName(fs, "u_tex");
-    quad_mem = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, DISP_N * 12 * sizeof(QuadV) + 4096, &uid);
+    quad_mem = hle_gxm_mem_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_NC_RW, DISP_N * QUADS * 4 * sizeof(QuadV) + 4096, &uid);
     if (!quad_mem) FAIL("quad memory", 0);
-    quad_idx = (uint16_t *)(quad_mem + DISP_N * 12);
+    quad_idx = (uint16_t *)(quad_mem + DISP_N * QUADS * 4);
     for (int i = 0; i < 4; i++) quad_idx[i] = (uint16_t)i;
     uint32_t *black = (uint32_t *)(quad_idx + 8);  /* 8 x 8, zero: opaque black needs alpha 255 */
     for (int i = 0; i < 64; i++) black[i] = 0xFF000000u;
@@ -677,6 +678,100 @@ static void quad(QuadV *q, const SceGxmTexture *t, const SceGxmFragmentProgram *
     sceGxmSetFragmentTexture(hle_gxm_ctx, sceGxmProgramParameterGetResourceIndex(blit_u_tex), t);
     sceGxmSetVertexStream(hle_gxm_ctx, 0, q);
     sceGxmDraw(hle_gxm_ctx, SCE_GXM_PRIMITIVE_TRIANGLE_STRIP, SCE_GXM_INDEX_FORMAT_U16, quad_idx, 4);
+}
+
+/* --sharp N (0 off, 1 low, 2 medium, 3 high; also the pause menu's SHARPNESS, hle_vita_pad.c): the game's picture,
+   stretched to the screen by a plain filtered copy, is sharpened in the same step: each pixel moves away from the mean
+   of its four neighbours one texel of the picture away, but never past the darkest / brightest of the five, so edges get
+   steeper without halos. Five texture reads a pixel, their places worked out per vertex (no dependent reads). 0: the
+   plain copy as ever, nothing of this is made. The two programs are compiled in the background at the first use (kept in
+   the shader cache); until then the plain copy. */
+int hle_vita_sharp;
+static const char *sharp_vs =
+    "void main(float2 a_pos, float2 a_uv, uniform float2 u_scr, uniform float2 u_tx, float4 out o_pos : POSITION,\n"
+    "          float2 out o_c : TEXCOORD0, float2 out o_l : TEXCOORD1, float2 out o_r : TEXCOORD2,\n"
+    "          float2 out o_u : TEXCOORD3, float2 out o_d : TEXCOORD4) {\n"
+    "  o_pos = float4(a_pos * u_scr - 1.0, 0.5, 1.0);\n"
+    "  o_c = a_uv;\n"
+    "  o_l = a_uv - float2(u_tx.x, 0.0);\n"
+    "  o_r = a_uv + float2(u_tx.x, 0.0);\n"
+    "  o_u = a_uv - float2(0.0, u_tx.y);\n"
+    "  o_d = a_uv + float2(0.0, u_tx.y);\n"
+    "}\n";
+static const char *sharp_fs =
+    "float4 main(float2 o_c : TEXCOORD0, float2 o_l : TEXCOORD1, float2 o_r : TEXCOORD2, float2 o_u : TEXCOORD3,\n"
+    "            float2 o_d : TEXCOORD4, uniform sampler2D u_tex, uniform float u_k) : COLOR {\n"
+    "  half3 c = tex2D(u_tex, o_c).rgb, l = tex2D(u_tex, o_l).rgb, r = tex2D(u_tex, o_r).rgb;\n"
+    "  half3 u = tex2D(u_tex, o_u).rgb, d = tex2D(u_tex, o_d).rgb;\n"
+    "  half3 mn = min(c, min(min(l, r), min(u, d))), mx = max(c, max(max(l, r), max(u, d)));\n"
+    "  half3 s = c + (c * 4.0 - l - r - u - d) * (half)u_k;\n"
+    "  return float4(clamp(s, mn, mx), 1.0);\n"
+    "}\n";
+static SceGxmVertexProgram *sharp_vp;
+static SceGxmFragmentProgram *sharp_fp;
+static const SceGxmProgramParameter *sharp_u_scr, *sharp_u_tx, *sharp_u_tex, *sharp_u_k;
+static int sharp_ready(void)
+{
+    static int st;                                 /* 0 not yet, 1 up, -1 failed: the plain copy */
+    static SceGxmProgram *vs, *fs;
+    if (st) return st > 0;
+    int pv = 0, pf = 0;
+    if (!vs) vs = hle_gxm_compile_async(sharp_vs, 0, "sharp", &pv);
+    if (vs && !fs) fs = hle_gxm_compile_async(sharp_fs, 1, "sharp", &pf);
+    if (pv || pf) return 0;
+    st = -1;
+    if (!vs || !fs) { LOG("GXM: --sharp: no shader: off\n"); return 0; }
+    SceGxmShaderPatcherId vid = hle_gxm_register(vs), fid = hle_gxm_register(fs);
+    if (!vid || !fid) { LOG("GXM: --sharp: shader not registered: off\n"); return 0; }
+    SceGxmVertexAttribute at[2];
+    SceGxmVertexStream sm = {sizeof(QuadV), SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
+    memset(at, 0, sizeof at);
+    at[0].offset = 0; at[0].format = SCE_GXM_ATTRIBUTE_FORMAT_F32; at[0].componentCount = 2;
+    at[0].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(vs, "a_pos"));
+    at[1].offset = 8; at[1].format = SCE_GXM_ATTRIBUTE_FORMAT_F32; at[1].componentCount = 2;
+    at[1].regIndex = (uint16_t)sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(vs, "a_uv"));
+    sharp_u_scr = sceGxmProgramFindParameterByName(vs, "u_scr");
+    sharp_u_tx = sceGxmProgramFindParameterByName(vs, "u_tx");
+    sharp_u_tex = sceGxmProgramFindParameterByName(fs, "u_tex");
+    sharp_u_k = sceGxmProgramFindParameterByName(fs, "u_k");
+    int e = sceGxmShaderPatcherCreateVertexProgram(hle_gxm_patcher, vid, at, 2, &sm, 1, &sharp_vp);
+    if (e >= 0) e = sceGxmShaderPatcherCreateFragmentProgram(hle_gxm_patcher, fid, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+                                                             SCE_GXM_MULTISAMPLE_NONE, NULL, vs, &sharp_fp);
+    if (e < 0 || !sharp_u_scr || !sharp_u_tx || !sharp_u_tex || !sharp_u_k) {
+        LOG("GXM: --sharp: programs %08x: off\n", (unsigned)e);
+        return 0;
+    }
+    LOG("GXM: --sharp %d: ready\n", hle_vita_sharp);
+    st = 1;
+    return 1;
+}
+/* over the plain copy, SHARP_IN pixels in from its sides: at the very border a neighbour would lie outside the picture */
+#define SHARP_IN 3.0f
+static void sharp_quad(QuadV *q, const SceGxmTexture *t, float x0, float y0, float x1, float y1, const float uv[4])
+{
+    static const float ks[4] = {0, 0.12f, 0.25f, 0.5f};
+    if (x1 - x0 < 16 || y1 - y0 < 16) return;
+    const float ux = (uv[2] - uv[0]) / (x1 - x0) * SHARP_IN, uy = (uv[3] - uv[1]) / (y1 - y0) * SHARP_IN;
+    x0 += SHARP_IN; x1 -= SHARP_IN; y0 += SHARP_IN; y1 -= SHARP_IN;
+    q[0] = (QuadV){x0, y0, uv[0] + ux, uv[1] + uy};
+    q[1] = (QuadV){x1, y0, uv[2] - ux, uv[1] + uy};
+    q[2] = (QuadV){x0, y1, uv[0] + ux, uv[3] - uy};
+    q[3] = (QuadV){x1, y1, uv[2] - ux, uv[3] - uy};
+    sceGxmSetVertexProgram(hle_gxm_ctx, sharp_vp);
+    sceGxmSetFragmentProgram(hle_gxm_ctx, sharp_fp);
+    void *ub, *fb;
+    const float scr[2] = {2.0f / DISP_W, 2.0f / DISP_H};
+    const float tx[2] = {1.0f / (float)sceGxmTextureGetWidth(t), 1.0f / (float)sceGxmTextureGetHeight(t)};
+    if (sceGxmReserveVertexDefaultUniformBuffer(hle_gxm_ctx, &ub) >= 0 &&
+        sceGxmReserveFragmentDefaultUniformBuffer(hle_gxm_ctx, &fb) >= 0) {
+        sceGxmSetUniformDataF(ub, sharp_u_scr, 0, 2, scr);
+        sceGxmSetUniformDataF(ub, sharp_u_tx, 0, 2, tx);
+        sceGxmSetUniformDataF(fb, sharp_u_k, 0, 1, &ks[hle_vita_sharp & 3]);
+        sceGxmSetFragmentTexture(hle_gxm_ctx, sceGxmProgramParameterGetResourceIndex(sharp_u_tex), t);
+        sceGxmSetVertexStream(hle_gxm_ctx, 0, q);
+        sceGxmDraw(hle_gxm_ctx, SCE_GXM_PRIMITIVE_TRIANGLE_STRIP, SCE_GXM_INDEX_FORMAT_U16, quad_idx, 4);
+    }
+    sceGxmSetVertexProgram(hle_gxm_ctx, blit_vp);   /* (the overlay's quad) */
 }
 
 void hle_gxm_present(const SceGxmTexture *game, float x0, float y0, float x1, float y1, const float uv[4],
@@ -721,13 +816,14 @@ void hle_gxm_present(const SceGxmTexture *game, float x0, float y0, float x1, fl
                                  SCE_GXM_STENCIL_OP_KEEP, 0xFF, 0xFF);
     }
     sceGxmSetVertexProgram(hle_gxm_ctx, blit_vp);
-    QuadV *q = quad_mem + disp_back * 12;
+    QuadV *q = quad_mem + disp_back * QUADS * 4;
     quad(q, &black_tex, blit_fp, 0, 0, DISP_W, DISP_H, all);
     if (game) {
         SceGxmTexture g = *game;                   /* scaled to the screen: filtered */
         sceGxmTextureSetMinFilter(&g, SCE_GXM_TEXTURE_FILTER_LINEAR);
         sceGxmTextureSetMagFilter(&g, SCE_GXM_TEXTURE_FILTER_LINEAR);
         quad(q + 4, &g, blit_fp, x0, y0, x1, y1, uv);
+        if (hle_vita_sharp > 0 && sharp_ready()) sharp_quad(q + 12, &g, x0, y0, x1, y1, uv);
     }
     extern int hle_vita_overlay_on;
     if (overlay && sceGxmTextureGetHeight(overlay) != DISP_H) {   /* a panel (hle_vita_panel): whole, whatever the toggle */
